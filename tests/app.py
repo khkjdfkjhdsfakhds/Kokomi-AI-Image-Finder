@@ -5,11 +5,14 @@ import os
 from pathlib import Path
 import plistlib
 import signal
+import shutil
 import subprocess
 import sys
 import tempfile
 
 from host import ready, request, wait_for
+from library import make_libraries, png
+from qq import qq_pic
 
 
 def process_command(pid):
@@ -67,6 +70,12 @@ def test(app):
     with tempfile.TemporaryDirectory(prefix="kokomi-app-") as temp:
         home = Path(temp)
         data = home / "state"
+        first, second, _ = make_libraries(home)
+        pic = qq_pic(home)
+        pic.mkdir(parents=True)
+        shutil.copytree(first, pic / "2026-11")
+        dropped = home / "包外拖入.png"
+        png(dropped, {"Software": "NovelAI", "Description": "独立拖入"})
         with packaged(app, home, data) as (url, health, host_pid):
             print("PASS signed arm64 .app, Launch Services, native host child and healthy isolated backend")
             duplicate = open_app(app, home, data)
@@ -74,10 +83,14 @@ def test(app):
             assert duplicate.returncode == 0, (stdout, stderr)
             assert request(url, "/api/health")["pid"] == health["pid"]
             print("PASS duplicate .app launch reused the existing backend")
-            subprocess.run(["node", str(Path(__file__).with_name("app-browser.mjs")), url, str(home)],
-                           check=True, timeout=60)
-            assert request(url, "/api/health")["pid"] == health["pid"]
-            print("PASS backend health survives browser exit")
+            if os.environ.get("KOKOMI_SKIP_BROWSER") != "1":
+                subprocess.run(["node", str(Path(__file__).with_name("app-browser.mjs")), url, str(home),
+                                str(second), str(dropped)], check=True, timeout=75)
+                assert request(url, "/api/health")["pid"] == health["pid"]
+                print("PASS backend health survives browser exit")
+            else:
+                assert b"<!doctype html>" in request(url, "/").lower()
+                print("SKIP packaged browser flows (verified signed .app, embedded HTML, health and shutdown)")
         print("PASS SIGTERM dispatched the menu Quit action; app and backend exited with immutable bundle")
 
 

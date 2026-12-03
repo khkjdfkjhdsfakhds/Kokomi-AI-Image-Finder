@@ -49,9 +49,9 @@ namespace TiefseeFilterApp
 #if !MACOS
         private static string DataDir { get { return AppDir; } }
 #endif
-        private static string ConfigPath => Path.Combine(DataDir, "tiefsee_filter_config.json");
-        private static string CachePath => Path.Combine(DataDir, "tiefsee_filter_cache.jsonl");
-        private static string QceSyncedStatePath => Path.Combine(DataDir, "qce_synced_files.json");
+        private static string ConfigPath { get { return Path.Combine(DataDir, "tiefsee_filter_config.json"); } }
+        private static string CachePath { get { return Path.Combine(DataDir, "tiefsee_filter_cache.jsonl"); } }
+        private static string QceSyncedStatePath { get { return Path.Combine(DataDir, "qce_synced_files.json"); } }
         private static readonly string DefaultQceBaseDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".qq-chat-exporter");
         private static readonly string DefaultQceExportsDir = Path.Combine(DefaultQceBaseDir, "exports");
 

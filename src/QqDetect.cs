@@ -236,7 +236,16 @@ namespace TiefseeFilterApp
                     foreach (string sub in new[] { "Ori", "Thumb" })
                     {
                         string sd = Path.Combine(d, sub);
-                        try { if (Directory.Exists(sd)) files += Directory.EnumerateFiles(sd).Count(); } catch { }
+                        try
+                        {
+                            if (!Directory.Exists(sd)) continue;
+#if MACOS
+                            files += Directory.EnumerateFiles(sd).Count(f => !IsAppleDouble(Path.GetFileName(f)) && ImageExts.Contains(Path.GetExtension(f)));
+#else
+                            files += Directory.EnumerateFiles(sd).Count();
+#endif
+                        }
+                        catch { }
                     }
                     int idx; indexed.TryGetValue(name, out idx);
                     total += files;

@@ -1,4 +1,5 @@
 """Launch the library-state regression in an isolated Chrome profile."""
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -10,6 +11,9 @@ from library import make_libraries
 
 
 def test(binary):
+    if os.environ.get("KOKOMI_SKIP_BROWSER") == "1":
+        print("SKIP library-state browser check (no local Chromium executable)")
+        return
     with tempfile.TemporaryDirectory(prefix="kokomi-library-browser-") as temp:
         home = Path(temp)
         a, b, _ = make_libraries(home)

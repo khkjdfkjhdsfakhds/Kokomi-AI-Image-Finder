@@ -88,6 +88,7 @@ namespace TiefseeFilterApp
         {
             if (sender is FileSystemWatcher watcher && watcher.IncludeSubdirectories &&
                 path.IndexOf(ViewDirName, StringComparison.OrdinalIgnoreCase) < 0 &&
+                !IsAppleDouble(Path.GetFileName(path)) &&
                 (deleted ? !IsWatchableImagePath(path) : Directory.Exists(path)))
                 Interlocked.Exchange(ref _watcherOverflow, 1);
         }
@@ -103,6 +104,9 @@ namespace TiefseeFilterApp
         private static bool IsWatchableImagePath(string fullPath)
         {
             if (string.IsNullOrEmpty(fullPath) || fullPath.IndexOf(ViewDirName, StringComparison.OrdinalIgnoreCase) >= 0) return false;
+#if MACOS
+            if (IsAppleDouble(Path.GetFileName(fullPath))) return false;
+#endif
             string ext = Path.GetExtension(fullPath);
             return !string.IsNullOrEmpty(ext) && ImageExts.Contains(ext);
         }
@@ -180,6 +184,9 @@ namespace TiefseeFilterApp
                 {
                     var fi = new FileInfo(fp);
                     if (!fi.Exists) { deletes.Add(fp); continue; }
+#if MACOS
+                    if ((fi.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+#endif
                     if (fi.Length > 0) readyInfos.Add(fi);
                 }
                 catch { }

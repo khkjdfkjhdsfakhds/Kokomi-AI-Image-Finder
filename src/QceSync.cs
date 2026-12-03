@@ -227,7 +227,7 @@ namespace TiefseeFilterApp
                                 if (string.IsNullOrEmpty(ext) || !ExportExts.Contains(ext)) continue;
                                 var fi = new FileInfo(fp);
 #if MACOS
-                                if ((fi.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                                if (IsAppleDouble(fi.Name) || (fi.Attributes & FileAttributes.ReparsePoint) != 0) continue;
 #endif
                                 if (fi.Length <= 0 || fi.LastWriteTimeUtc > safeCutoff) continue;
                                 string sig = fi.LastWriteTimeUtc.Ticks + "|" + fi.Length;

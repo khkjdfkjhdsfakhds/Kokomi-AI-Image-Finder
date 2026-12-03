@@ -58,8 +58,11 @@ def test(binary):
     with tempfile.TemporaryDirectory(prefix="kokomi-library-") as tmp:
         home = Path(tmp)
         a, b, nodes = make_libraries(home)
+        (a / "循环链接").symlink_to(a, target_is_directory=True)
+        (a / "图库外.png").symlink_to(b / "plain.png")
         with backend(binary, home, home / "state") as (_, url, data):
             records = scan(url, a)
+            assert len(records) == 5 and "图库外.png" not in records
             record = records["角色.png"]
             assert set(query(url, subdir="创作")) == {"角色.png"}, request(url, "/api/facets")
             assert {x["path"] for x in request(url, "/api/facets")["subdirs"]["items"]} >= {"创作", "创作/角色"}

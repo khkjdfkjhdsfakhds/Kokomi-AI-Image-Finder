@@ -37,8 +37,11 @@ backend="$app/Contents/Resources/Backend"
 mkdir -p "$backend" "$app/Contents/MacOS"
 cd "$project_dir"
 python3 scripts/check-web-js.py
-dotnet restore Kokomi.Mac.csproj -r osx-arm64 --locked-mode -p:SelfContained=true
-dotnet publish Kokomi.Mac.csproj --no-restore -c Release -r osx-arm64 --self-contained -p:DebugType=None -p:DebugSymbols=false -o "$backend"
+dotnet restore Kokomi.Mac.csproj -r osx-arm64 --locked-mode --artifacts-path "$stage/dotnet" -p:SelfContained=true
+dotnet publish Kokomi.Mac.csproj --no-restore -c Release -r osx-arm64 --self-contained \
+    --artifacts-path "$stage/dotnet" -p:UseSharedCompilation=false -p:DebugType=None -p:DebugSymbols=false -o "$backend"
+netcore_root="$(dotnet msbuild Kokomi.Mac.csproj -nologo -getProperty:NetCoreRoot)"
+python3 scripts/bundle-notices.py "$stage/dotnet/obj/Kokomi.Mac/project.assets.json" "$netcore_root" "$app/Contents/Resources"
 
 xcrun swiftc -parse-as-library -O -target arm64-apple-macos14.0 platform/macos/MenuBarHost.swift -o "$app/Contents/MacOS/KokomiMenu"
 xcrun swiftc -parse-as-library -O -target arm64-apple-macos14.0 platform/macos/DesktopBridge.swift -o "$backend/Kokomi.DesktopBridge"

@@ -77,7 +77,9 @@ def test(binary):
                 folder.mkdir()
                 for i in range(301):
                     shutil.copyfile(a / "中文.png", folder / f"entry-{i:03d}.png")
+                (folder / "._entry-000.png").write_bytes(bytes.fromhex("0005160700020000"))
                 scan(url, folder)
+                assert request(url, "/api/query", {})["total"] == 301
                 limited = queue(url, sort="old")
                 assert "300" in limited.get("error", "") and "301" in limited["error"], limited
                 assert not list((folder / ".tiefsee_filter_view").rglob("*.png"))

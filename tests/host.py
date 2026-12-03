@@ -11,11 +11,20 @@ import time
 from urllib.request import Request, urlopen
 
 
+def record_api_access(route):
+    evidence = os.environ.get("KOKOMI_API_EVIDENCE")
+    path = route.partition("?")[0]
+    if evidence and path.startswith("/api/"):
+        with open(evidence, "a") as out:
+            out.write(path + "\n")
+
+
 def request(url, route, body=None, timeout=3):
     payload = None if body is None else json.dumps(body).encode()
     req = Request(url + route, payload, {"Content-Type": "application/json"})
     with urlopen(req, timeout=timeout) as result:
         data = result.read()
+        record_api_access(route)
         return json.loads(data) if result.headers.get_content_type() == "application/json" else data
 
 

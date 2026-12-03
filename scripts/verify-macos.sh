@@ -1,0 +1,70 @@
+#!/bin/bash
+set -euo pipefail
+
+project_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$project_dir"
+python3 -c 'import PIL' || { echo "Install Pillow in the Python environment used for verification." >&2; exit 1; }
+
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/kokomi-verification.XXXXXX")"
+cleanup() {
+    python3 - "$scratch" <<'PY'
+import shutil
+import sys
+shutil.rmtree(sys.argv[1])
+PY
+}
+trap cleanup EXIT
+mkdir -p "$scratch/runtime"
+export TMPDIR="$scratch/runtime"
+export KOKOMI_API_EVIDENCE="$scratch/http-routes.txt"
+
+if [[ -n "${KOKOMI_CHROME:-}" ]]; then
+    if [[ ! -x "$KOKOMI_CHROME" ]]; then echo "KOKOMI_CHROME must point to an executable." >&2; exit 1; fi
+else
+    for browser in "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+        "/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta" \
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"; do
+        if [[ -x "$browser" ]]; then export KOKOMI_CHROME="$browser"; break; fi
+    done
+fi
+if [[ -z "${KOKOMI_CHROME:-}" ]]; then
+    export KOKOMI_SKIP_BROWSER=1
+    echo "SKIP Chrome/Edge UI automation (set KOKOMI_CHROME to a Chromium executable). HTTP, native and app lifecycle checks still run."
+fi
+
+./scripts/build-macos.sh "$scratch/output"
+app="$scratch/output/Kokomi-AI-Image-Finder.app"
+backend="$app/Contents/Resources/Backend/Kokomi.Backend"
+test_count=0
+run() {
+    echo "Running tests/$1.py"
+    /usr/bin/time -p python3 -u "tests/$1.py" "$2"
+    test_count=$((test_count + 1))
+}
+for test in host images library browser_library desktop viewer qq update contracts; do
+    run "$test" "$backend"
+done
+run app "$app"
+
+python3 - "$scratch" <<'PY'
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+scratch = Path(sys.argv[1])
+source = Path("src/HttpServer.cs").read_text(encoding="utf-8-sig")
+expected = set(re.findall(r'"/api/[\w/-]+"', source))
+expected = {route.strip('"') for route in expected}
+observed = set((scratch / "http-routes.txt").read_text().splitlines())
+missing = sorted(expected - observed)
+assert not missing, f"HTTP contracts without an observed response: {missing}"
+print(f"PASS {len(expected)} HTTP routes exercised against running backend processes")
+commands = subprocess.check_output(["ps", "-ax", "-o", "command="], text=True)
+for command in commands.splitlines():
+    if str(scratch) in command and re.search(r"Kokomi(?:Menu|\.Backend|\.DesktopBridge)(?:\s|$)", command):
+        raise SystemExit(f"Orphan test process: {command}")
+print("PASS zero orphaned Kokomi host, backend and native bridge processes")
+PY
+
+echo "PASS $test_count verification suites"

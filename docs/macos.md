@@ -1,0 +1,52 @@
+# macOS 使用说明
+
+Apple Silicon Mac，macOS 14 Sonoma 或更新版本。[.NET 10 系统支持说明](https://learn.microsoft.com/zh-cn/dotnet/core/install/macos)
+
+## 打开应用
+
+将 `Kokomi-AI-Image-Finder.app` 放进「应用程序」并双击。应用会打开本地网页，菜单栏图标提供「打开网页界面」「打开数据目录」「退出程序」。关掉浏览器标签页后，后台会继续扫描和监听。
+
+配置、图库索引、缩略图、星标、相似图指纹、QCE 来源和日志保存在 `~/Library/Application Support/Kokomi-AI-Image-Finder`。更新时先从菜单栏退出，再替换应用包。需要备份时，退出后备份数据目录。
+
+## 图库与看图
+
+- 第一次打开可选 QQ 聊天图片或任意图片文件夹。「已有图库」可以切换扫描过的目录，浏览器会记住各图库的筛选和选中图片。
+- 双击图片或按 Enter 打开大图。滚轮缩放，拖动平移，方向键翻页。可以把 Finder 或 QQ 里的图片拖进网页看参数，也可以从 Chrome 或 Edge 拖出带参数的图片。
+- 「绑定看图应用」可选 Preview、Pixea、XnView MP、LilyView、Phoenix Slides、qView 或其他 `.app`。默认使用「预览」。要在同一个预览窗口翻看一组图片，可在「预览 → 设置 → 图像」选择将同组文件在同一个窗口打开。[Apple 的预览窗口说明](https://support.apple.com/en-ae/guide/preview/prvw1085/mac)
+- 翻看队列按当前顺序创建，退出时清理。卷不支持硬链接时最多复制 300 张。硬链接与原图共享内容，外部看图应用对硬链接的原地编辑可能影响原图。
+- Finder 定位、图片复制和应用选择使用 macOS 原生接口。复制图片会同时提供文件 URL 和 PNG。用于粘贴的小番茄临时文件会在下次启动时清理。
+
+## QQ 和 QCE
+
+引导会检查 macOS QQ 容器和常见的 `Tencent Files` 位置。遇到只提供内部目录名的 NTQQ 版本时，引导会显示容器账号。也可以手选同步到 Mac 的数据目录。
+
+要识别图片发送者，在可用的 QCE 中导出含发送者 QQ 号和图片文件名或 MD5 的记录，然后复制到 Mac。在「QCE 设置」指定导出目录并开启自动同步，或用「手动导入」选择 JSON、JSONL、HTML、TXT、CSV。归属精度取决于导出文件包含的字段。部分 HTML/TXT 导出只有昵称，适合用带发送者号码的 JSON 重导。macOS 版使用导出文件同步，Windows 版 QCE/NapCat 的 QQ 开关和导出自动化留在 Windows 端。
+
+## 从源码构建与验证
+
+构建需要 Apple Silicon Mac 上的 .NET 10 SDK、Xcode 命令行工具、Node.js 和 Python 3。从仓库根目录运行：
+
+```sh
+./scripts/build-macos.sh
+```
+
+应用包位于 `dist/Kokomi-AI-Image-Finder.app`。构建脚本检查内联 JavaScript、锁定依赖、生成图标并进行本地签名。包内附带后端运行时和依赖许可。发布检查只查看本 fork 的 Releases。自动检查可以在网页「快捷键说明」的更新区关闭。[macOS fork Releases](https://github.com/khkjdfkjhdsfakhds/Kokomi-AI-Image-Finder/releases)
+
+验收还需要 Python 的 Pillow。可在独立虚拟环境中安装。运行：
+
+```sh
+python3 -m venv /tmp/kokomi-verify-venv
+source /tmp/kokomi-verify-venv/bin/activate
+python3 -m pip install Pillow
+./scripts/verify-macos.sh
+```
+
+脚本使用临时用户目录、合成图片与聊天记录、隔离剪贴板、临时 APFS/FAT32 卷和独立浏览器配置。验证脚本会选用本机 Chrome 或 Edge。也可通过 `KOKOMI_CHROME` 指定 Chromium 可执行文件。缺少浏览器时，输出会列出跳过的浏览器流程，并继续验证 HTTP、原生接口和应用生命周期。
+
+调试时可直接运行后端，使用 `--data-dir=绝对路径` 隔离数据，`--port=0` 选择空闲端口，`--no-browser` 关闭自动打开浏览器，`--dev` 优先读取当前目录的 `web/index.html`。完整验收脚本还会隔离用户目录，以免发现真实的 QQ 或 QCE 文件。
+
+## 许可与反馈
+
+原项目作者 **kokomichanchan**，负责需求、设计和测试。本 fork 保留 GPL-3.0。扣扣米形象图标及文档截图中的角色美术素材 仍归原作者，位于 GPL-3.0 授权范围之外。[许可证](../LICENSE) · [作者和第三方依赖说明](../NOTICE.md)
+
+请在本 fork 的 Issues 反馈。日志位于数据目录中的 `运行日志.log`，应用会对 QQ 号码、群标识和 macOS 用户名打码。[macOS fork Issues](https://github.com/khkjdfkjhdsfakhds/Kokomi-AI-Image-Finder/issues)

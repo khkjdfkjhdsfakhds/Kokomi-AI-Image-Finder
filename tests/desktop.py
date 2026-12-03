@@ -1,6 +1,7 @@
 """Verify AppKit pasteboard representations, picker cancellation and browser image data."""
 from pathlib import Path
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -62,8 +63,11 @@ def test(binary):
                 assert drag["name"] == "隐写.png" and drag["mime"] == "image/png", drag
                 assert request(url, f"/api/img?id={records[disguised.name]['id']}&dl=1") == disguised.read_bytes()
                 print("PASS drag-in isolation and metadata-bearing drag-out bytes with corrected PNG name/MIME")
-                subprocess.run(["node", str(Path(__file__).with_name("drag-browser.mjs")), url,
-                                str(home), str(scrambled), str(original), str(disguised)], check=True, timeout=70)
+                if os.environ.get("KOKOMI_SKIP_BROWSER") != "1":
+                    subprocess.run(["node", str(Path(__file__).with_name("drag-browser.mjs")), url,
+                                    str(home), str(scrambled), str(original), str(disguised)], check=True, timeout=70)
+                else:
+                    print("SKIP browser drag gestures (verified raw HTTP upload and download bytes)")
 
                 scrambled_copy = library / "还原源.png"
                 shutil.copyfile(scrambled, scrambled_copy)

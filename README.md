@@ -1,3 +1,7 @@
+> **macOS Apple Silicon 版** · [安装、构建和使用说明](docs/macos.md) · [macOS fork Releases](https://github.com/khkjdfkjhdsfakhds/Kokomi-AI-Image-Finder/releases)
+>
+> 在仓库根目录运行 `./scripts/build-macos.sh`，然后打开 `dist/Kokomi-AI-Image-Finder.app`。下方保留 Windows 原版参考说明。
+
 <p align="center"><img src="docs/images/banner.png" alt="扣扣米原图检索器"></p>
 
 <p align="center">
@@ -251,6 +255,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 -NoLaunch
 
 ## 反馈问题
 
-在本页 [Issues](https://github.com/kokomichanchan/Kokomi-AI-Image-Finder/issues) 提问时，请附上程序文件夹里的运行日志 `运行日志.log`（已自动打码，发之前也可以自己再看一眼）。
+在本页 [Issues](https://github.com/khkjdfkjhdsfakhds/Kokomi-AI-Image-Finder/issues) 提问时，请附上程序文件夹里的运行日志 `运行日志.log`（已自动打码，发之前也可以自己再看一眼）。
 
 <p align="center"><img src="docs/images/kokomi-tongue.jpg" width="150" alt=""><br>觉得好用的话，欢迎点右上角的 ⭐ Star</p>

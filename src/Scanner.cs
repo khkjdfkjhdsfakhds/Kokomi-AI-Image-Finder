@@ -203,7 +203,12 @@ namespace TiefseeFilterApp
                 try
                 {
                     foreach (var sub in dir.EnumerateDirectories())
+                    {
+#if MACOS
+                        if ((sub.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+#endif
                         if (!sub.Name.Equals(ViewDirName, StringComparison.OrdinalIgnoreCase)) stack.Push(sub);
+                    }
                 }
                 catch (Exception ex) { LogWarn("枚举目录失败 " + dir.FullName + "：" + ex.Message); }
             }
@@ -216,6 +221,9 @@ namespace TiefseeFilterApp
                 {
                     foreach (var fi in dirs[i].EnumerateFiles())
                     {
+#if MACOS
+                        if (IsAppleDouble(fi.Name) || (fi.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+#endif
                         string ext = fi.Extension;
                         if (!string.IsNullOrEmpty(ext) && ImageExts.Contains(ext) && fi.Length > 0) local.Add(fi);
                     }

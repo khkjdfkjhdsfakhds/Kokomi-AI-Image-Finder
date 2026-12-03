@@ -7,18 +7,20 @@ namespace TiefseeFilterApp
     {
 #if MACOS
         private const StringComparison PathComparison = StringComparison.Ordinal;
-        private static StringComparer PathComparer => StringComparer.Ordinal;
-        private static string PathKey(string path) => path ?? "";
+        private static StringComparer PathComparer { get { return StringComparer.Ordinal; } }
+        private static string PathKey(string path) { return path ?? ""; }
+        private static bool IsAppleDouble(string name) { return name.StartsWith("._", StringComparison.Ordinal); }
 #else
         private const StringComparison PathComparison = StringComparison.OrdinalIgnoreCase;
-        private static StringComparer PathComparer => StringComparer.OrdinalIgnoreCase;
-        private static string PathKey(string path) => (path ?? "").ToLowerInvariant();
+        private static StringComparer PathComparer { get { return StringComparer.OrdinalIgnoreCase; } }
+        private static string PathKey(string path) { return (path ?? "").ToLowerInvariant(); }
 #endif
 
         private static string TrimDirectoryEnd(string path)
-            => (path ?? "").TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        {
+            return (path ?? "").TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
 
-        private static string DirectoryPrefix(string path)
-            => TrimDirectoryEnd(path) + Path.DirectorySeparatorChar;
+        private static string DirectoryPrefix(string path) { return TrimDirectoryEnd(path) + Path.DirectorySeparatorChar; }
     }
 }

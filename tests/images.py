@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 
 from PIL import Image, ImageDraw, ImageOps
 
-from host import backend, request, wait_for
+from host import backend, record_api_access, request, wait_for
 
 
 def picture():
@@ -89,6 +89,7 @@ def drop(url, path, name=None):
     with urlopen(req, timeout=10) as result:
         response = json.load(result)
     assert response["ok"], response
+    record_api_access("/api/inspect_drop")
     return response["item"]
 
 
