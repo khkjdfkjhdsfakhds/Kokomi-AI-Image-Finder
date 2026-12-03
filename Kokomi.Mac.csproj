@@ -10,6 +10,10 @@
     <NoWarn>$(NoWarn);SYSLIB0014</NoWarn>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="SkiaSharp" Version="4.151.2" />
+    <PackageReference Include="SkiaSharp.NativeAssets.macOS" Version="4.151.2" />
+  </ItemGroup>
+  <ItemGroup>
     <Compile Include="src/*.cs" Exclude="src/NativeMethods.cs;src/PortGuard.cs;src/FolderPicker.cs;src/Dialogs.cs;src/ThumbWic.cs;src/ToolFinder.cs" />
     <Compile Include="platform/macos/*.cs" />
     <EmbeddedResource Include="web/index.html" LogicalName="TiefseeFilterApp.web.index.html" />

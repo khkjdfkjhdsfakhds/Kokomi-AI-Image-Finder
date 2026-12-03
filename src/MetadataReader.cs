@@ -108,7 +108,14 @@ namespace TiefseeFilterApp
 
         private static bool ShouldScanStealth(int w, int h, byte colorType, long fileSize, bool fastAlphaOnly)
         {
+#if MACOS
+            // PNG compression can make a valid Stealth PNG much smaller than the legacy size threshold.
+            // The signature precheck rejects ordinary PNGs before the full pixel decode.
+            long pixels = (long)w * h;
+            if (w <= 0 || h <= 0 || pixels < 64 || pixels > 4096L * 4096L) return false;
+#else
             if (fileSize < MinStealthPngBytes || w < MinStealthDimension || h < MinStealthDimension || (long)w * h > 4096L * 4096L) return false;
+#endif
             return fastAlphaOnly ? (colorType == 6) : (colorType == 6 || colorType == 2);
         }
 

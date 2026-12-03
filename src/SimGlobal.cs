@@ -45,7 +45,7 @@ namespace TiefseeFilterApp
                 foreach (var f in favs)
                 {
                     if (f == null || string.IsNullOrEmpty(f.path)) continue;
-                    roots.Add(f.path.Trim().TrimEnd('\\', '/') + "\\"); names.Add(string.IsNullOrEmpty(f.name) ? f.path : f.name);
+                    roots.Add(f.path.Trim().TrimEnd('\\', '/') + Path.DirectorySeparatorChar); names.Add(string.IsNullOrEmpty(f.name) ? f.path : f.name);
                 }
                 string sig = string.Join("|", roots.ToArray()).ToLowerInvariant();
                 if (_simGlobal != null && !force && !_simGlobalDirty && sig == _simGlobalRootsSig) return _simGlobal;

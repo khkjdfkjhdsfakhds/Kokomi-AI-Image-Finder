@@ -1,0 +1,199 @@
+"""Generate private, deterministic fixtures and test the browser-facing image routes."""
+from io import BytesIO
+import gzip
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+import tempfile
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+from PIL import Image, ImageDraw, ImageOps
+
+from host import backend, request, wait_for
+
+
+def picture():
+    image = Image.new("RGB", (512, 512), (208, 213, 201))
+    draw = ImageDraw.Draw(image)
+    for i in range(28):
+        x, y = (i * 97) % 440, (i * 173) % 430
+        color = ((i * 47 + 30) % 256, (i * 91 + 55) % 256, (i * 21 + 117) % 256)
+        draw.ellipse((x, y, x + 53 + i % 33, y + 73), fill=color)
+    draw.polygon([(5, 4), (90, 200), (230, 40)], fill=(31, 39, 81))
+    draw.rectangle((198, 369, 423, 480), fill=(110, 22, 56))
+    return image
+
+
+def stealth(image, alpha):
+    image = image.convert("RGBA" if alpha else "RGB")
+    pixels = image.load()
+    params = {"Software": "NovelAI", "Source": "NovelAI Diffusion V5",
+              "Description": "青空, test character", "Comment": json.dumps({"prompt": "青空, test character", "uc": "fog", "seed": 42})}
+    payload = gzip.compress(json.dumps(params).encode(), mtime=0)
+    message = (b"stealth_pngcomp" if alpha else b"stealth_rgbcomp") + struct.pack(">I", 8 * len(payload)) + payload
+    channels = (3,) if alpha else (0, 1, 2)
+    for i, bit in enumerate(bit for byte in message for bit in f"{byte:08b}"):
+        pixel, channel_index = divmod(i, len(channels))
+        x, y = divmod(pixel, image.height)
+        pixel_value = list(pixels[x, y])
+        channel = channels[channel_index]
+        pixel_value[channel] = (pixel_value[channel] & 254) | int(bit)
+        pixels[x, y] = tuple(pixel_value)
+    return image
+
+
+def hilbert_xy(n, order):
+    x = y = 0
+    size = 1
+    while size < n:
+        rx, ry = (order // 2) & 1, (order ^ (order // 2)) & 1
+        if ry == 0:
+            if rx == 1:
+                x, y = size - 1 - x, size - 1 - y
+            x, y = y, x
+        x, y = x + size * rx, y + size * ry
+        order //= 4
+        size *= 2
+    return x, y
+
+
+def scramble_square(image):
+    # Independent Hilbert reference for the power-of-two square case of Gilbert.
+    n = image.width
+    curve = [hilbert_xy(n, i) for i in range(n * n)]
+    # The Gilbert square starts in the top-left and ends at the top-right.
+    offset = round(len(curve) * (5 ** 0.5 - 1) / 2)
+    scrambled = Image.new(image.mode, image.size)
+    source, dest = image.load(), scrambled.load()
+    for i, point in enumerate(curve):
+        dest[curve[(i + offset) % len(curve)]] = source[point]
+    return scrambled
+
+
+def scan(url, folder, **options):
+    assert request(url, "/api/scan", {"folder": str(folder), **options})["ok"]
+    def finished():
+        status = request(url, "/api/scan_status")
+        assert not status.get("scan_error"), status
+        return not status["scanning"]
+    wait_for(finished)
+    return {item["name"]: item for item in request(url, "/api/query", {})["items"]}
+
+
+def drop(url, path, name=None):
+    req = Request(url + "/api/inspect_drop?name=" + quote(name or path.name), path.read_bytes(),
+                  {"Origin": url, "Content-Type": "application/octet-stream"})
+    with urlopen(req, timeout=10) as result:
+        response = json.load(result)
+    assert response["ok"], response
+    return response["item"]
+
+
+def thumbnail(url, record):
+    info = Image.open(BytesIO(request(url, f"/api/thumb?id={record['id']}")))
+    assert info.format == "JPEG", (record["name"], info.format)
+    return info
+
+
+def test(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-images-") as tmp:
+        home = Path(tmp)
+        a, b = home / "图库甲", home / "图库乙"
+        a.mkdir()
+        b.mkdir()
+        sprite = picture()
+        sprite.save(a / "original.png")
+        sprite.resize((340, 340), Image.Resampling.LANCZOS).save(b / "compressed.jpg", quality=76)
+        sprite.transpose(Image.Transpose.ROTATE_90).save(b / "rotated.png")
+        ImageOps.mirror(sprite).save(b / "flipped.webp", lossless=True)
+        alpha = stealth(sprite, True)
+        alpha.save(a / "alpha.png", compress_level=0)
+        stealth(sprite, False).save(a / "rgb.jpg", format="PNG", compress_level=0)
+        scramble_square(alpha).save(a / "scrambled.png", compress_level=0)
+        tall = Image.new("RGBA", (512, 2200), (255, 255, 255, 0))
+        ImageDraw.Draw(tall).rectangle((100, 1000, 400, 1200), fill=(210, 30, 150, 255))
+        tall.save(a / "tall.png")
+        orientation = Image.Exif()
+        orientation[274] = 6
+        sprite.resize((700, 500)).save(a / "oriented.jpg", exif=orientation)
+        sprite.save(a / "image.webp", lossless=True)
+        workload, next_library = home / "索引暂停", home / "切换扫描"
+        workload.mkdir()
+        next_library.mkdir()
+        for i in range(240):
+            os.link(a / "alpha.png", workload / f"index-{i}.png")
+        for i in range(900):
+            os.link(a / "alpha.png", next_library / f"scan-{i}.png")
+        frozen = {"alpha.png": (a / "alpha.png").read_bytes(),
+                  "scrambled.png": (a / "scrambled.png").read_bytes()}
+
+        with backend(binary, home, home / "state") as (_, url, data):
+            scan(url, b)
+            records = scan(url, a, fast_alpha=False)
+            for name in ("original.png", "oriented.jpg", "image.webp", "tall.png"):
+                thumb = thumbnail(url, records[name])
+                if name == "tall.png":
+                    assert thumb.height == thumb.width * 3, thumb.size
+                    assert all(abs(v - target) <= 3 for v, target in zip(thumb.getpixel((8, 8)), (19, 21, 44)))
+                if name == "oriented.jpg":
+                    assert thumb.height > thumb.width, thumb.size
+            assert len(list((data / "thumb_cache").rglob("*.jpg"))) >= 4
+            print("PASS cached JPEG thumbnails, WebP, EXIF, 3:1 crop and alpha background")
+
+            for name in ("alpha.png", "rgb.jpg"):
+                record = records[name]
+                assert record["source"] == "novelai", record
+                original = request(url, f"/api/prompt_detail?id={record['id']}")
+                exported = home / "export.png"
+                exported.write_bytes(request(url, f"/api/export_meta_png?id={record['id']}"))
+                assert Image.open(exported).text["Software"] == "NovelAI"
+                roundtrip = drop(url, exported)
+                detail = request(url, f"/api/prompt_detail?id={roundtrip['id']}")
+                assert detail["positive"] == original["positive"]
+            print("PASS alpha/RGB Stealth PNG, disguised extension and parameter export round-trip")
+
+            original_id = records["original.png"]["id"]
+            def similar():
+                result = request(url, "/api/query", {"similar_to": original_id, "similar_threshold": 91})
+                hits = {item["name"] for item in result["items"]}
+                return result if {"compressed.jpg", "rotated.png", "flipped.webp"} <= hits else None
+            wait_for(similar, seconds=25)
+            print("PASS >90% cross-library similarity for JPEG, rotation and mirror")
+
+            scrambled = records["scrambled.png"]
+            wait_for(lambda: request(url, "/api/query", {})["items"] and any(
+                item["id"] == scrambled["id"] and item.get("tomato")
+                for item in request(url, "/api/query", {})["items"]))
+            restored = Image.open(BytesIO(request(url, f"/api/img?id={scrambled['id']}")))
+            assert restored.convert("RGBA").tobytes() == alpha.tobytes()
+            restored_drop = drop(url, a / "scrambled.png")
+            assert restored_drop["source"] == "novelai" and restored_drop["untomato"], restored_drop
+            assert request(url, f"/api/prompt_detail?id={restored_drop['id']}")["positive"] == "青空, test character"
+            for name, before in frozen.items():
+                assert (a / name).read_bytes() == before
+            print("PASS background and drag-in Tomato restore, exact pixels, recovered Stealth and unchanged originals")
+
+            # The image is generated before it is handed to the native pasteboard adapter.
+            request(url, "/api/copy_tomato", {"id": records["alpha.png"]["id"]})
+            generated, = (data / "drop_cache/scrambled").glob("*.png")
+            assert Image.open(generated).tobytes() == Image.open(a / "scrambled.png").tobytes()
+            assert drop(url, generated)["untomato"]
+            print("PASS generated Tomato PNG matches independent Hilbert reference")
+
+            scan(url, workload)
+            assert request(url, "/api/set_options", {"sim_index": True})["ok"]
+            wait_for(lambda: request(url, "/api/scan_status")["sim_running"])
+            assert request(url, "/api/scan", {"folder": str(next_library)})["ok"]
+            def paused():
+                status = request(url, "/api/scan_status")
+                return status["scanning"] and not status["sim_running"]
+            wait_for(paused)
+            wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
+            print("PASS background similarity indexing paused while a new library was being scanned")
+
+
+if __name__ == "__main__":
+    test(Path(sys.argv[1]).resolve())

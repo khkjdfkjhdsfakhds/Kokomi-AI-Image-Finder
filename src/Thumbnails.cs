@@ -74,6 +74,16 @@ namespace TiefseeFilterApp
                 catch (IOException) { return null; }               // 原图正被写入 / 占用：这次先用原图，下次再试（不再永久退回原图，审查 H3）
                 catch (UnauthorizedAccessException) { return null; }
                 byte[] data;
+#if MACOS
+                try { data = RenderThumbJpeg(bytes); }
+                catch (Exception ex)
+                {
+                    int n = _thumbFailures.AddOrUpdate(tp, 1, (key, count) => count + 1);
+                    if (n >= 3) _thumbUseOriginal[tp] = 1;
+                    if (n == 1) LogWarn("生成缩略图失败 " + rec.path + "：" + ex.Message);
+                    return null;
+                }
+#else
                 try { data = RenderThumbJpegWic(bytes); }
                 catch (Exception wicEx)
                 {
@@ -87,6 +97,7 @@ namespace TiefseeFilterApp
                         return null;
                     }
                 }
+#endif
                 if (data == null) { _thumbUseOriginal[tp] = 1; return null; } // 本身就是小图
                 SaveThumbAtomic(tp, data);
                 return data;

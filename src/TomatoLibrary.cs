@@ -143,7 +143,11 @@ namespace TiefseeFilterApp
                 byte[] png = EncodeArgbPng(restored, w, h, alpha);
                 RememberTomatoPng(key, png);
                 byte[] thumb = null;
+#if MACOS
+                try { thumb = RenderThumbJpeg(png); } catch { }
+#else
                 try { thumb = RenderThumbJpegWic(png); } catch { try { thumb = RenderThumbJpeg(png); } catch { } }
+#endif
                 if (thumb != null) SaveThumbAtomic(GetThumbPath(r, "|tomato"), thumb);
             }
             catch (Exception ex) { LogWarn("生成混淆图的还原缩略图失败：" + ex.Message); }
@@ -203,7 +207,11 @@ namespace TiefseeFilterApp
             byte[] png = GetTomatoRestoredPng(r);
             if (png == null) return null;
             byte[] thumb = null;
+#if MACOS
+            try { thumb = RenderThumbJpeg(png); } catch { }
+#else
             try { thumb = RenderThumbJpegWic(png); } catch { try { thumb = RenderThumbJpeg(png); } catch { } }
+#endif
             if (thumb == null) { mime = "image/png"; return png; }
             SaveThumbAtomic(tp, thumb);
             return thumb;
