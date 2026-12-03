@@ -104,6 +104,15 @@
   .search-box { display: flex; align-items: stretch; flex: 1; min-width: 220px; }
   .search-box select { border-radius: var(--radius) 0 0 var(--radius); padding-right: 22px; font-size: 12px; background-color: var(--btn); }
   .search-box input { flex: 1; min-width: 0; border-radius: 0 var(--radius) var(--radius) 0; border-left: none; }
+  /* 输入框右边的 ×：有内容时才出现，点一下清空（搜索框、发送者框） */
+  .clr-wrap { position: relative; display: flex; align-items: stretch; min-width: 0; }
+  .search-box .clr-wrap { flex: 1; }
+  .clr-wrap > input { flex: 1; min-width: 0; width: 100%; padding-right: 28px; }
+  .clr-wrap > input::-webkit-calendar-picker-indicator { display: none !important; } /* 发送者框的下拉提示箭头会和 × 重叠；打字时照样弹出候选 */
+  .clr-x { position: absolute; right: 5px; top: 50%; transform: translateY(-50%); width: 20px; height: 20px; padding: 0; border-radius: 50%; background: transparent; color: var(--faint); display: none; }
+  .clr-x:hover { background: var(--btn-hover); color: var(--text); }
+  .clr-x:active { background: var(--btn-press); }
+  .clr-wrap > input:not(:placeholder-shown) ~ .clr-x { display: inline-flex; }
 
   /* QQ 收藏栏 */
   .fav-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding-top: 1px; }
@@ -142,6 +151,7 @@
   .ori-badge { position: absolute; top: 6px; right: 6px; font-size: 10.5px; font-weight: 600; line-height: 1.5; padding: 0 5px; border-radius: var(--radius-sm); background: var(--badge-bg); color: var(--faint); }
   .ori-badge.is-ori { color: var(--text); }
   /* 小番茄混淆图（公开 v1.0）：在 Ori / Thumb 角标下面 */
+  .badge .anim-tag { font-weight: 700; color: var(--accent); } /* 动图：接在来源角标后面（「无数据 · GIF」） */
   .tomato-badge { position: absolute; top: 28px; right: 6px; font-size: 10.5px; font-weight: 600; line-height: 1.5; padding: 0 5px; border-radius: var(--radius-sm); background: var(--badge-bg); color: var(--orange); }
   .grid.dense-grid .tomato-badge { top: 22px; right: 4px; font-size: 9.5px; padding: 0 4px; }
   .tomato-box { font-size: 12.5px; line-height: 1.7; color: var(--orange); background: color-mix(in srgb, var(--orange) 9%, transparent); border-radius: var(--radius); padding: 7px 10px; }
@@ -635,6 +645,7 @@
       <option value='comfyui'>ComfyUI</option>
       <option value='other_ai'>其它AI</option>
       <option value='none'>无数据</option>
+      <option value='anim'>动图（GIF / WebP）</option>
     </select>
     <select id='modelFilter' onchange='resetPageAndQuery()' title='按模型系列筛选：只列出当前来源里出现过的系列（NovelAI 按大型号，其它按 Anima / Krea 2 / MOSS 等系列）'>
       <option value=''>全部模型</option>
@@ -695,9 +706,9 @@
         <option value='neg'>搜负向</option>
         <option value='all'>正向+负向</option>
       </select>
-      <input id='promptInput' placeholder='搜索提示词或模型名，例：silver hair -nsfw（鼠标停在这里看写法）' title='空格或逗号分开 = 几个词都要有（例：silver hair）&#10;词前面加 - = 不要带这个词的图（例：-nsfw）&#10;加英文双引号 = 只找完整的标签（例："girl" 不会搜出 1girl）' />
+      <span class='clr-wrap'><input id='promptInput' placeholder='搜索提示词或模型名，例：silver hair -nsfw（鼠标停在这里看写法）' title='空格或逗号分开 = 几个词都要有（例：silver hair）&#10;词前面加 - = 不要带这个词的图（例：-nsfw）&#10;加英文双引号 = 只找完整的标签（例："girl" 不会搜出 1girl）' /><button type='button' class='clr-x' tabindex='-1' title='清空' onclick="clearInput('promptInput')"><svg class='i sm'><use href='#i-x'/></svg></button></span>
     </div>
-    <input id='qqInput' class='qq-only' style='width: 190px;' placeholder='发送者：QQ号 / 昵称 / 群名片' title='可输入 QQ 号、QQ 昵称、群名片或收藏备注（部分匹配，逗号分隔多个）' list='qqDatalist' />
+    <span class='clr-wrap qq-only' style='width: 190px;'><input id='qqInput' placeholder='发送者：QQ号 / 昵称 / 群名片' title='可输入 QQ 号、QQ 昵称、群名片或收藏备注（部分匹配，逗号分隔多个）' list='qqDatalist' /><button type='button' class='clr-x' tabindex='-1' title='清空' onclick="clearInput('qqInput')"><svg class='i sm'><use href='#i-x'/></svg></button></span>
     <datalist id='qqDatalist'></datalist>
     <button id='btnStarOnly' class='star-toggle' onclick='toggleStarOnly()' title='只看打了星标的图片（可与其他筛选叠加）'><svg class='i'><use href='#i-star'/></svg><span class='t' id='starOnlyText'>只看星标</span></button>
     <select id='presetSelect' onchange='onPresetSelect()' title='常用筛选：把当前的筛选组合存下来，下次一键套用'>
@@ -1136,7 +1147,7 @@ function senderLabel(it) {
   if (f) return f.note || it.sender_name || it.sender_qq;
   return it.sender_name || ('QQ ' + it.sender_qq);
 }
-const SOURCE_LABEL = { all: '全部来源', meta: '有元数据', novelai: 'NovelAI', comfyui: 'ComfyUI', other_ai: '其它AI', none: '无数据' };
+const SOURCE_LABEL = { all: '全部来源', meta: '有元数据', novelai: 'NovelAI', comfyui: 'ComfyUI', other_ai: '其它AI', none: '无数据', anim: '动图（GIF / WebP）' };
 const ORIGIN_LABEL = { ori: 'Ori 原图', thumb: 'Thumb 缩略图', '': '其他目录' };
 function senderTip(it) {
   const f = findFav(it.sender_qq), nm = (f && f.note) || it.sender_name || '';
@@ -1571,6 +1582,7 @@ async function bgSyncCheck() {
     if (st.fav_counts) { const j = JSON.stringify(st.fav_counts); if (j !== lastFavCountsJson) { lastFavCountsJson = j; favCounts = st.fav_counts; renderFavBar(); } }
     if (st.scan_error) setStatus(st.scan_error);
     if ('sim_total' in st) renderSimIndexStatus(st);
+    applyAnimStatus(st);
     if (typeof st.tomato_version === 'number' && st.tomato_version !== lastTomatoVersion) { lastTomatoVersion = st.tomato_version; refreshTomatoFlags(); }
     if (!st.scanning && applyLibraryMode(st.qq_library)) { resetPageAndQuery(); return; }
     if (!st.scanning && st.version && st.version !== lastDataVersion) {
@@ -2229,8 +2241,30 @@ function selectByPath(path) {
 }
 
 function updateSourceCounts(s) {
+  if (s) lastSourceStats = s; else s = lastSourceStats;
   const n = k => s[k] || 0, meta = n('meta') || Math.max(0, n('all') - n('none')); // 有元数据 = 全部 − 无数据
-  Array.from($('sourceFilter').options).forEach(o => { o.text = `${SOURCE_LABEL[o.value] || o.value} (${o.value === 'meta' ? meta : n(o.value)})`; });
+  Array.from($('sourceFilter').options).forEach(o => {
+    if (o.value === 'anim') { o.text = animOptionText(); return; }
+    o.text = `${SOURCE_LABEL[o.value] || o.value} (${o.value === 'meta' ? meta : n(o.value)})`;
+  });
+}
+// 动图（GIF / WebP）：后台按文件内容逐张识别，识别完之前张数后面标进度
+let lastSourceStats = {}, animInfo = { count: 0, done: 0, total: 0, running: false, version: -1 };
+function animIncomplete() { return animInfo.total > 0 && animInfo.done < animInfo.total; }
+function animOptionText() {
+  const pct = animInfo.total ? Math.floor(animInfo.done * 100 / animInfo.total) : 0;
+  return `${SOURCE_LABEL.anim} (${animInfo.count}${animIncomplete() ? ` · 识别中 ${pct}%` : ''})`;
+}
+function applyAnimStatus(st) {
+  if (!('anim_count' in st)) return;
+  const changed = st.anim_version !== animInfo.version;
+  const info = { count: st.anim_count || 0, done: st.anim_done || 0, total: st.anim_total || 0, running: !!st.anim_running, version: st.anim_version };
+  const labelChanged = info.count !== animInfo.count || info.done !== animInfo.done || info.total !== animInfo.total;
+  const first = animInfo.version === -1;
+  animInfo = info;
+  if (labelChanged || first) { const o = $('sourceFilter').querySelector("option[value='anim']"); if (o) o.text = animOptionText(); }
+  // 正在看「动图」：后台又认出了新的动图，列表跟着补上（保持滚动位置）
+  if (changed && !first && $('sourceFilter').value === 'anim' && !isScanning && !pageDragging) runQuery({ keepScroll: true });
 }
 
 function filterByQq(qq) { document.getElementById('qqInput').value = qq; renderFavBar(); resetPageAndQuery(); }
@@ -2239,6 +2273,12 @@ function filterBySelectedQq() { if (selectedItem && selectedItem.sender_qq) filt
 function filterByCardModel(idx) { const it = currentItems[idx]; if (it && it.family) setModelFilter(it.family); }
 function filterBySelectedModel() { if (selectedItem && selectedItem.family) setModelFilter(selectedItem.family); }
 function onQqInput() { renderFavBar(); scheduleQuery(); }
+// 输入框右边的 ×：清空后照常触发输入处理（重新查询、刷新 QQ 收藏栏），光标留在框里
+function clearInput(id) {
+  const el = $(id); if (!el) return;
+  if (el.value) { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); }
+  el.focus();
+}
 function resetFilters() {
   $('sourceFilter').value = 'all'; $('promptInput').value = ''; $('qqInput').value = '';
   renderModelOptions(); $('modelFilter').value = ''; $('originFilter').value = 'all'; lsSet('tf_origin', 'all');
@@ -2293,7 +2333,7 @@ function renderGrid(opts) {
   $('selBar').style.display = checkedIds.size > 0 ? 'flex' : 'none'; // 只有勾选了图片才显示，平时把空间让给图片
   if (currentItems.length === 0) {
     grid.innerHTML = ''; empty.style.display = 'block'; pager.style.display = 'none';
-    empty.textContent = similarState ? '没有找到相似的图：可以在上方把「相似程度」改成「宽松」试试；后台相似图索引没建完时，没算到的图也找不到' : activeFilterList().length ? '没有符合筛选条件的图片（可以在上方关掉几个筛选条件，或点「重置」）'
+    empty.textContent = $('sourceFilter').value === 'anim' && animIncomplete() ? `后台正在识别动图（已检查 ${animInfo.done} / ${animInfo.total} 张），认出来的会自动出现在这里` : similarState ? '没有找到相似的图：可以在上方把「相似程度」改成「宽松」试试；后台相似图索引没建完时，没算到的图也找不到' : activeFilterList().length ? '没有符合筛选条件的图片（可以在上方关掉几个筛选条件，或点「重置」）'
       : (lastScannedFolder ? '这个文件夹里没有找到图片（图片在子文件夹里的话，勾上「包含子目录」再点「扫描 / 刷新」）' : '还没有选图库：点左上角「选择图库目录」开始，或者把图片拖进来查看元数据');
     refreshCheckedUI(); return;
   }
@@ -2315,13 +2355,14 @@ function renderGrid(opts) {
     const qqTip = it.sender_qq ? senderTip(it) : '';
     const simBadge = it.is_target ? `<span class='sim-badge target' title='你是用这张图找的相似图'>本图</span>`
       : (typeof it.sim === 'number' ? `<span class='sim-badge' title='和本图的相似程度'>相似 ${it.sim}%</span>` : '');
+    const animTag = it.anim ? `<b class='anim-tag' title='${it.anim === 'webp' ? 'WebP' : 'GIF'} 动图（按文件内容识别，QQ 里扩展名常被改成 .jpg）：小图在网格里就会动，大图的缩略图是静止的，打开大图会动'> · ${it.anim === 'webp' ? 'WebP 动图' : 'GIF'}</b>` : '';
     const tomatoBadge = simBadge + (it.tomato ? `<span class='tomato-badge' title='小番茄混淆图：显示的是自动还原后的样子（原文件没有改动）'>混淆图</span>` : '');
     const oriBadge = tomatoBadge + (it.origin_tag === 'ori' ?`<span class='ori-badge is-ori' title='来自 Ori 原图目录'>Ori</span>` : (it.origin_tag === 'thumb' ? `<span class='ori-badge' title='来自 Thumb 缩略图目录（这张图在 Ori 里没有，用 Thumb 里的副本）'>Thumb</span>` : ''));
     const modelTip = esc(it.model) + (it.family ? '&#10;点击筛选同系列：' + esc(it.family) : '');
     const pb = prevBox[it.id];
     const cardStyle = pb && /^span \d+$/.test(pb.span) ? ` style='grid-row-end:${pb.span}'` : '';
     const boxAttr = pb && /^[\d.]+$/.test(pb.ar) ? ` style='--ar:${pb.ar}' data-ar='${pb.ar}'` : '';
-    return sep + `<div class='card ${selectedItem && selectedItem.id === it.id ? 'active' : ''} ${checkedIds.has(it.id) ? 'checked' : ''} ${starOnly && !it.starred ? 'unstarred' : ''} ${it.is_target ? 'sim-target' : ''}' data-id='${it.id}'${cardStyle} draggable='true' onclick='onCardClick(event, ${idx}, this)' ondblclick='onCardDblClick(event, ${idx}, this)'><div class='thumb-box'${boxAttr}><img src='${thumbUrl(it)}' loading='lazy' alt='' draggable='false' /><span class='sel-box' title='勾选 / 取消勾选' onclick='onSelBoxClick(event, ${idx})'></span><span class='star-badge ${it.starred ? 'on' : ''}' title='星标 / 取消星标' onclick='event.stopPropagation();toggleStarIdx(${idx})'>${ico('star')}</span><span class='badge b-${esc(it.source)}'>${SOURCE_LABEL[it.source] || esc(it.source)}</span>${oriBadge}${it.sender_qq ? `<span class='qq-badge ${fav ? 'is-fav' : ''}' title='${esc(qqTip)}' onclick='event.stopPropagation();filterByCardQq(${idx})'>${fav ? ico('pin', 'sm') : ''}${esc(senderLabel(it))}</span>` : ''}</div><div class='card-foot' title='${esc(it.path)}'>${esc(it.name)}</div>${it.lib ? `<div class='card-lib' title='这张图在图库「${esc(it.lib)}」里（不是现在打开的图库）'>${ico('folder', 'sm')}<span>${esc(it.lib)}</span></div>` : ''}${it.model ? `<div class='card-model' title='${modelTip}' onclick='event.stopPropagation();filterByCardModel(${idx})'>${ico('cube', 'sm')}<span>${esc(it.model)}</span></div>` : ''}</div>`;
+    return sep + `<div class='card ${selectedItem && selectedItem.id === it.id ? 'active' : ''} ${checkedIds.has(it.id) ? 'checked' : ''} ${starOnly && !it.starred ? 'unstarred' : ''} ${it.is_target ? 'sim-target' : ''}' data-id='${it.id}'${cardStyle} draggable='true' onclick='onCardClick(event, ${idx}, this)' ondblclick='onCardDblClick(event, ${idx}, this)'><div class='thumb-box'${boxAttr}><img src='${thumbUrl(it)}' loading='lazy' alt='' draggable='false' /><span class='sel-box' title='勾选 / 取消勾选' onclick='onSelBoxClick(event, ${idx})'></span><span class='star-badge ${it.starred ? 'on' : ''}' title='星标 / 取消星标' onclick='event.stopPropagation();toggleStarIdx(${idx})'>${ico('star')}</span><span class='badge b-${esc(it.source)}'>${SOURCE_LABEL[it.source] || esc(it.source)}${animTag}</span>${oriBadge}${it.sender_qq ? `<span class='qq-badge ${fav ? 'is-fav' : ''}' title='${esc(qqTip)}' onclick='event.stopPropagation();filterByCardQq(${idx})'>${fav ? ico('pin', 'sm') : ''}${esc(senderLabel(it))}</span>` : ''}</div><div class='card-foot' title='${esc(it.path)}'>${esc(it.name)}</div>${it.lib ? `<div class='card-lib' title='这张图在图库「${esc(it.lib)}」里（不是现在打开的图库）'>${ico('folder', 'sm')}<span>${esc(it.lib)}</span></div>` : ''}${it.model ? `<div class='card-model' title='${modelTip}' onclick='event.stopPropagation();filterByCardModel(${idx})'>${ico('cube', 'sm')}<span>${esc(it.model)}</span></div>` : ''}</div>`;
   }).join('');
   const totalPages = Math.max(1, Math.ceil(totalMatched / pageSize));
   pager.style.display = totalPages > 1 ? 'flex' : 'none';
@@ -2476,7 +2517,7 @@ function renderSubdirOptions() {
 function renderModelOptions(keep) {
   const sel = document.getElementById('modelFilter');
   const cur = keep === undefined ? sel.value : keep;
-  const srcRaw = document.getElementById('sourceFilter').value, src = srcRaw === 'meta' ? 'all' : srcRaw; // 有元数据：模型列表同全部来源
+  const srcRaw = document.getElementById('sourceFilter').value, src = srcRaw === 'meta' || srcRaw === 'anim' ? 'all' : srcRaw; // 有元数据 / 动图：模型列表同全部来源
   const list = (facets && facets.families) || [];
   let html = `<option value=''>全部模型</option>`;
   if (src === 'none') { sel.innerHTML = html; sel.value = ''; sel.disabled = true; return; }
