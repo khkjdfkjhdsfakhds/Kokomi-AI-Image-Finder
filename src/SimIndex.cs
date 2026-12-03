@@ -265,7 +265,7 @@ namespace TiefseeFilterApp
         {
             string m = r.md5;
             if (string.IsNullOrEmpty(m)) m = ExtractNtqqMd5Key(r.path);
-            return !string.IsNullOrEmpty(m) ? "m:" + m.ToLowerInvariant() : "p:" + (r.path ?? "").ToLowerInvariant() + "|" + r.mtime + "|" + r.size;
+            return !string.IsNullOrEmpty(m) ? "m:" + m.ToLowerInvariant() : "p:" + PathKey(r.path) + "|" + r.mtime + "|" + r.size;
         }
 
         private static void EnsureSimIndexLoadedLocked()

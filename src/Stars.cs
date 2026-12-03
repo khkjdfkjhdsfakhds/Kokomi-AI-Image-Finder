@@ -20,7 +20,7 @@ namespace TiefseeFilterApp
         private static string StarKeyOf(string path)
         {
             string md5 = ExtractNtqqMd5Key(path);
-            return !string.IsNullOrEmpty(md5) ? md5 : "path:" + (path ?? "").ToLowerInvariant();
+            return !string.IsNullOrEmpty(md5) ? md5 : "path:" + PathKey(path);
         }
 
         /// <summary>记录上已有 md5（载入时算好）就直接用，避免每次查询对几十万条记录跑正则（审查 P5）。</summary>
@@ -36,7 +36,7 @@ namespace TiefseeFilterApp
         {
             if (_stars != null) return _stars;
             if (DateTime.UtcNow < _starsRetryAt) return null;
-            var dict = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            var dict = new Dictionary<string, long>(PathComparer);
             int rc = LoadDataFile(StarsPath, "星标文件", delegate(string text)
             {
                 var obj = NewJson().DeserializeObject(text) as IDictionary<string, object>;
@@ -69,13 +69,13 @@ namespace TiefseeFilterApp
             lock (_starLock)
             {
                 var d = EnsureStarsLoadedLocked();
-                return d != null ? new HashSet<string>(d.Keys, StringComparer.OrdinalIgnoreCase) : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                return d != null ? new HashSet<string>(d.Keys, PathComparer) : new HashSet<string>(PathComparer);
             }
         }
 
         // 这次运行里刚取消的星标 → 原来的打星时间（只在内存里，最多 5000 条，v2.8）：
         // 只看星标时取消了星标的图仍按原来的位置排；重新点上星标时恢复原来的打星时间（等于撤销）
-        private static readonly Dictionary<string, long> _recentUnstarred = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, long> _recentUnstarred = new Dictionary<string, long>(PathComparer);
 
         /// <summary>星标键 → 加星标的时间（Unix 毫秒）的副本；按加星标时间排序用（v2.7）。includeRecent：也带上这次运行里刚取消的。</summary>
         private static Dictionary<string, long> GetStarTimesSnapshot(bool includeRecent = false)
@@ -83,7 +83,7 @@ namespace TiefseeFilterApp
             lock (_starLock)
             {
                 var d = EnsureStarsLoadedLocked();
-                var res = d != null ? new Dictionary<string, long>(d, StringComparer.OrdinalIgnoreCase) : new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+                var res = d != null ? new Dictionary<string, long>(d, PathComparer) : new Dictionary<string, long>(PathComparer);
                 if (includeRecent) foreach (var kv in _recentUnstarred) if (!res.ContainsKey(kv.Key)) res[kv.Key] = kv.Value;
                 return res;
             }

@@ -1331,11 +1331,13 @@ function updateSideQqPanel() {
   $('favSelectedText').textContent = fav ? '改备注' : '收藏此QQ';
 }
 
+let isMac = false;
 async function init() {
   initInputs();
   applyLibraryMode(lsGet('tf_qq_lib') !== '0'); // 先按上次的图库类型显示，扫描结果出来后再校正，避免闪一下
   const cfg = await api('/api/config');
   if (cfg.error) { setStatus('连不上后台程序'); renderBanners(); setTimeout(init, 3000); return; }
+  isMac = cfg.platform === 'macos';
   if (cfg.run_id) runId = cfg.run_id;
   bootBuild = cfg.build || ''; bootRunId = cfg.run_id || '';
   restoreSelect('scopeSelect', lsGet('tf_scope') || 'pos');
@@ -2078,6 +2080,7 @@ async function startScan() {
   if (!folder) { toast('请先选择图库目录', 'warn'); openGuide(); return; }
   hideScanGuide();
   const prevFolder = lastScannedFolder;
+  if (isMac && !isScanning && normPath(folder) !== normPath(prevFolder)) saveLastState();
   isScanning = true;
   const r = await api('/api/scan', {
     folder: folder, recursive: $('chkRecursive').checked,
@@ -2092,9 +2095,13 @@ async function startScan() {
     updateFolderFavButton(); renderMonthSelect();
     return toast(r.error + (r.error.indexOf('不存在') >= 0 ? '\n（U 盘拔掉了或文件夹被移走了？可以在「已有图库」里删掉它）' : ''), 'err', { timeout: 9000 });
   }
-  if (normPath(folder) !== normPath(prevFolder) && !firstLoadPending) $('subdirFilter').value = ''; // 换了图库：子文件夹筛选清空（同一个图库重扫、打开页面刚还原时保留）
-  lastScannedFolder = folder;
+  const scannedFolder = r.folder || folder;
+  const switchedLibrary = normPath(scannedFolder) !== normPath(prevFolder);
+  if (switchedLibrary && !firstLoadPending) $('subdirFilter').value = ''; // 换了图库：子文件夹筛选清空（同一个图库重扫、打开页面刚还原时保留）
+  lastScannedFolder = scannedFolder;
+  $('folderInput').value = scannedFolder;
   clearSelection();
+  if (isMac && switchedLibrary && prevFolder) restoreLastStateEarly(scannedFolder, true);
   checkedIds.clear(); starKeepIds.clear(); onlyChecked = false; anchorIdx = -1; detailCache.clear(); sourceCache.clear(); renderMonthSelect(); // 重扫后记录 id 全部重新分配
   dismissNotice();
   if (Array.isArray(r.folder_favs)) { folderFavs = r.folder_favs; updateFolderFavButton(); } // 扫描过的图库自动加入「已有图库」
@@ -2125,6 +2132,7 @@ async function pollScanStatus() {
 let restorePending = true;      // 还原之前不覆盖存档
 let firstLoadPending = false;   // 第一次显示图库：保留还原的页码，显示后选中上次那张图
 let pendingSelPath = '', famCheckPending = false;
+function libraryStateKey(folder) { return 'tf_library_state:' + normPath(folder); }
 function saveLastState() {
   if (restorePending || !lastScannedFolder) return;
   const st = {
@@ -2132,7 +2140,9 @@ function saveLastState() {
     subdir: $('subdirFilter').value, prompt: $('promptInput').value, scope: $('scopeSelect').value, qq: $('qqInput').value,
     page: currentPage, sel: selectedItem && !selectedItem.drop ? selectedItem.path : (firstLoadPending ? pendingSelPath : '')
   };
-  lsSet('tf_last_state', JSON.stringify(st));
+  const state = JSON.stringify(isMac ? { ...currentPresetState(), ...st } : st);
+  lsSet('tf_last_state', state);
+  if (isMac) lsSet(libraryStateKey(lastScannedFolder), state);
 }
 // 下拉框里还没有这个值（列表还没载入）：先加一个临时选项，让控件马上显示上次的选择
 function setSelectEarly(id, value, label) {
@@ -2142,10 +2152,14 @@ function setSelectEarly(id, value, label) {
   sel.value = value;
   if (id === 'subdirFilter') sel.style.display = '';
 }
-function restoreLastStateEarly(lastFolder) {
+function restoreLastStateEarly(lastFolder, switching = false) {
   restorePending = false;
   let s = null;
-  try { s = JSON.parse(lsGet('tf_last_state') || 'null'); } catch (e) { s = null; }
+  try {
+    const perLibrary = isMac && lastFolder ? lsGet(libraryStateKey(lastFolder)) : null;
+    s = JSON.parse(perLibrary || lsGet('tf_last_state') || 'null');
+  } catch (e) { s = null; }
+  if (switching && (!s || normPath(s.folder) !== normPath(lastFolder))) s = { folder: lastFolder, sort: 'new' };
   if (!s) return;
   const same = !!lastFolder && normPath(s.folder) === normPath(lastFolder); // 同一个图库才还原和图库有关的（模型、群、子文件夹、页码、选中的图）
   restoreSelect('sourceFilter', s.source || 'all');
@@ -2155,6 +2169,15 @@ function restoreLastStateEarly(lastFolder) {
   setSelectEarly('groupFilter', s.group || '', s.group === 'unknown' ? '（来源未知）' : '群 ' + (s.group || ''));
   setSelectEarly('subdirFilter', s.subdir || '', s.subdir === '.' ? '（只看最外层的图）' : s.subdir);
   $('qqInput').value = s.qq || '';
+  if (isMac && s.sort) {
+    restoreSelect('originFilter', s.origin || 'all');
+    $('dateFilter').value = s.date || '';
+    $('dateFrom').value = s.dateFrom || '';
+    $('dateTo').value = s.dateTo || '';
+    $('dateCustom').style.display = s.date === 'custom' ? 'inline' : 'none';
+    favOnly = !!s.fav; starOnly = !!s.star;
+    updateStarOnlyButton(); applyStarSortMode(); restoreSelect('sortSelect', s.sort);
+  }
   currentPage = Math.max(1, parseInt(s.page, 10) || 1);
   pendingSelPath = s.sel || ''; famCheckPending = !!s.family; firstLoadPending = true;
 }
@@ -2473,7 +2496,10 @@ function setModelFilter(family) {
   sel.value = family; resetPageAndQuery();
 }
 
-function normPath(p) { return String(p || '').trim().replace(/[\\/]+$/, '').toLowerCase(); }
+function normPath(p) {
+  const path = String(p || '').trim();
+  return isMac ? path.replace(/\/+$/, '') : path.replace(/[\\/]+$/, '').toLowerCase();
+}
 
 // ===== 卡片多选（Ctrl 单选 / Shift 连选，可跨页累计）=====
 // ===== 拖出原图（带元数据）=====

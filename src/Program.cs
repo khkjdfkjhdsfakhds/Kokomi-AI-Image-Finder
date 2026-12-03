@@ -112,7 +112,7 @@ namespace TiefseeFilterApp
         private static readonly HashSet<string> _createdViewRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         private static FileSystemWatcher _imgWatcher;
-        private static readonly ConcurrentDictionary<string, DateTime> _pendingImages = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private static readonly ConcurrentDictionary<string, DateTime> _pendingImages = new ConcurrentDictionary<string, DateTime>(PathComparer);
         private static System.Threading.Timer _bgTimer;
         private static int _qceSyncRunning = 0;
         private static int _imgFlushRunning = 0;

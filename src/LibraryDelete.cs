@@ -32,12 +32,23 @@ namespace TiefseeFilterApp
 
         private static string NormDir(string p)
         {
-            try { return Path.GetFullPath((p ?? "").Trim().Trim('"')).TrimEnd('\\', '/'); } catch { return (p ?? "").Trim().TrimEnd('\\', '/'); }
+            string value = (p ?? "").Trim().Trim('"');
+            if (value.Length == 0) return "";
+            try
+            {
+                string full = Path.GetFullPath(value);
+#if MACOS
+                if (Directory.Exists(full)) full = NativeMethods.ResolveExistingPath(full);
+#endif
+                string trimmed = TrimDirectoryEnd(full);
+                return trimmed.Length == 0 ? Path.GetPathRoot(full) : trimmed;
+            }
+            catch { return TrimDirectoryEnd(value); }
         }
 
         private static bool PathUnder(string path, string dirPrefix) // dirPrefix 以 \ 结尾
         {
-            return path != null && path.StartsWith(dirPrefix, StringComparison.OrdinalIgnoreCase);
+            return path != null && path.StartsWith(dirPrefix, PathComparison);
         }
 
         /// <summary>
@@ -55,7 +66,7 @@ namespace TiefseeFilterApp
                 lock (_stateLock)
                 {
                     if (_config.folder_favs == null) _config.folder_favs = new List<FolderFav>();
-                    var same = _config.folder_favs.FirstOrDefault(f => f != null && string.Equals(NormDir(f.path), p, StringComparison.OrdinalIgnoreCase));
+                    var same = _config.folder_favs.FirstOrDefault(f => f != null && string.Equals(NormDir(f.path), p, PathComparison));
                     if (same != null)
                     {
                         if (same.kind == "qq" && fav.kind == "qq" && same.name != fav.name && same.name.StartsWith("QQ " + same.qq + " · ", StringComparison.Ordinal) && !fav.name.StartsWith("QQ ", StringComparison.Ordinal))
@@ -78,7 +89,7 @@ namespace TiefseeFilterApp
             foreach (var f in _config.folder_favs)
             {
                 if (f == null || string.IsNullOrEmpty(f.path)) continue;
-                int i = res.FindIndex(x => string.Equals(NormDir(x.path), NormDir(f.path), StringComparison.OrdinalIgnoreCase));
+                int i = res.FindIndex(x => string.Equals(NormDir(x.path), NormDir(f.path), PathComparison));
                 if (i < 0) res.Add(f);
                 else if ((f.name ?? "").Length > (res[i].name ?? "").Length && (res[i].name ?? "").StartsWith("QQ ", StringComparison.Ordinal)) res[i] = f;
             }
@@ -88,24 +99,24 @@ namespace TiefseeFilterApp
         private static LibraryPurgePlan PlanLibraryPurge(string target, int thumbBudgetMs)
         {
             var plan = new LibraryPurgePlan { Target = NormDir(target) };
-            string prefix = plan.Target + "\\";
+            string prefix = DirectoryPrefix(plan.Target);
             string cur;
             List<FolderFav> favs;
             lock (_stateLock) { cur = _currentFolder ?? ""; favs = FolderFavsSnapshotLocked(); }
-            plan.IsCurrent = cur.Length > 0 && string.Equals(NormDir(cur), plan.Target, StringComparison.OrdinalIgnoreCase);
+            plan.IsCurrent = cur.Length > 0 && string.Equals(NormDir(cur), plan.Target, PathComparison);
             // 其它还在的图库（含正在打开的）：和它们重叠的数据保留
             var others = new List<KeyValuePair<string, string>>();   // (前缀, 名字)
             foreach (var f in favs)
             {
                 string d = NormDir(f.path);
-                if (!string.Equals(d, plan.Target, StringComparison.OrdinalIgnoreCase)) others.Add(new KeyValuePair<string, string>(d + "\\", f.name));
+                if (!string.Equals(d, plan.Target, PathComparison)) others.Add(new KeyValuePair<string, string>(DirectoryPrefix(d), f.name));
             }
-            if (cur.Length > 0 && !plan.IsCurrent && !others.Any(o => string.Equals(o.Key, NormDir(cur) + "\\", StringComparison.OrdinalIgnoreCase)))
-                others.Add(new KeyValuePair<string, string>(NormDir(cur) + "\\", "正在打开的图库"));
+            if (cur.Length > 0 && !plan.IsCurrent && !others.Any(o => string.Equals(o.Key, DirectoryPrefix(NormDir(cur)), PathComparison)))
+                others.Add(new KeyValuePair<string, string>(DirectoryPrefix(NormDir(cur)), "正在打开的图库"));
 
             var sharedNames = new HashSet<string>();
             var purgeMd5 = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var purgePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var purgePaths = new HashSet<string>(PathComparer);
             lock (_cacheFileLock)
             {
                 var mem = EnsureCacheLoadedLocked();
@@ -138,7 +149,7 @@ namespace TiefseeFilterApp
                 if (stars != null)
                 {
                     foreach (string m in purgeMd5) if (stars.ContainsKey(m)) plan.StarKeys.Add(m);
-                    foreach (string p in purgePaths) { string k = "path:" + p.ToLowerInvariant(); if (stars.ContainsKey(k)) plan.StarKeys.Add(k); }
+                    foreach (string p in purgePaths) { string k = StarKeyOf(p); if (stars.ContainsKey(k)) plan.StarKeys.Add(k); }
                 }
             }
             if (thumbBudgetMs >= 0) CountPlanThumbs(plan, thumbBudgetMs);
@@ -180,7 +191,7 @@ namespace TiefseeFilterApp
             string d = _deletingLibrary;
             if (string.IsNullOrEmpty(d)) return false;
             string f = NormDir(folder);
-            return string.Equals(f, d, StringComparison.OrdinalIgnoreCase) || PathUnder(f + "\\", d + "\\") || PathUnder(d + "\\", f + "\\");
+            return string.Equals(f, d, PathComparison) || PathUnder(DirectoryPrefix(f), DirectoryPrefix(d)) || PathUnder(DirectoryPrefix(d), DirectoryPrefix(f));
         }
 
         /// <summary>
@@ -192,10 +203,14 @@ namespace TiefseeFilterApp
         private static Dictionary<string, object> DeleteLibrary(string path)
         {
             string target = NormDir(path);
-            if (target.Length < 3 || !Path.IsPathRooted(target) || target[1] != ':' && !target.StartsWith("\\\\"))
+            if (target.Length == 0 || !Path.IsPathRooted(target) || target == Path.GetPathRoot(target)
+#if !MACOS
+                || target.Length < 3 || target[1] != ':' && !target.StartsWith(@"\\")
+#endif
+               )
                 return new Dictionary<string, object> { { "error", "路径不对：" + path } };
             bool inList;
-            lock (_stateLock) { inList = FolderFavsSnapshotLocked().Any(f => string.Equals(NormDir(f.path), target, StringComparison.OrdinalIgnoreCase)); }
+            lock (_stateLock) { inList = FolderFavsSnapshotLocked().Any(f => string.Equals(NormDir(f.path), target, PathComparison)); }
             if (!inList) return new Dictionary<string, object> { { "error", "「已有图库」里没有这个图库（可能已经删过了），请刷新页面。" } };
 
             DropWarmLibraryUnder(target);              // 10 分钟内记住的正好是这个图库：一起放掉（v3.4）
@@ -203,9 +218,10 @@ namespace TiefseeFilterApp
             var sw = Stopwatch.StartNew();
             lock (_stateLock)
             {
+                if (_deletingLibrary != null) return new Dictionary<string, object> { { "error", "另一个图库正在删除，请稍后再试。" } };
                 if (_scanning) return new Dictionary<string, object> { { "error", "正在扫描，等扫描结束再删除。" } };
                 string cur = _currentFolder ?? "";
-                if (cur.Length > 0 && string.Equals(NormDir(cur), target, StringComparison.OrdinalIgnoreCase))
+                if (cur.Length > 0 && string.Equals(NormDir(cur), target, PathComparison))
                     return new Dictionary<string, object> { { "error", "这是正在打开的图库，先切换到别的图库再删除。" } };
                 _deletingLibrary = target;
             }
@@ -235,8 +251,8 @@ namespace TiefseeFilterApp
                 lock (_stateLock)
                 {
                     if (_config.folder_favs != null)
-                        _config.folder_favs = _config.folder_favs.Where(f => f != null && !string.Equals(NormDir(f.path), target, StringComparison.OrdinalIgnoreCase)).ToList();
-                    if (string.Equals(NormDir(_config.last_folder), target, StringComparison.OrdinalIgnoreCase)) _config.last_folder = "";
+                        _config.folder_favs = _config.folder_favs.Where(f => f != null && !string.Equals(NormDir(f.path), target, PathComparison)).ToList();
+                    if (string.Equals(NormDir(_config.last_folder), target, PathComparison)) _config.last_folder = "";
                 }
                 SaveConfig();
                 // ③ 缩略图（可能比较慢，但这时已经不影响别的数据）

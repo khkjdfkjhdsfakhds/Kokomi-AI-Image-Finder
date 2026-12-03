@@ -121,7 +121,7 @@ namespace TiefseeFilterApp
         }
 
         // ---------- 批量复制 / 移动（2026-12-02：先选目标再确认、张数核对、移动可撤销，审查 F1 / D13 / 功能 6） ----------
-        private sealed class MoveUndoEntry { public string src = ""; public string dst = ""; }
+        private sealed class MoveUndoEntry { public string src = ""; public string dst = ""; public long size; public long mtime; }
         private sealed class MoveUndoLog { public string target_dir = ""; public string time = ""; public List<MoveUndoEntry> items = new List<MoveUndoEntry>(); }
         private static readonly object _moveLock = new object();
         private static string MoveUndoPath { get { return Path.Combine(DataDir, "last_move_undo.json"); } }
@@ -143,21 +143,26 @@ namespace TiefseeFilterApp
 
             lock (_moveLock)
             {
-                string normTarget = Path.GetFullPath(targetDir).TrimEnd('\\', '/');
+                string normTarget = NormDir(targetDir);
+                targetDir = normTarget;
                 int okCount = 0, skipCount = 0, failCount = 0;
                 var moves = new List<KeyValuePair<ImageRecord, string>>();
                 foreach (var rec in matched)
                 {
                     if (!File.Exists(rec.path)) { failCount++; continue; }
-                    string srcDir = Path.GetFullPath(Path.GetDirectoryName(rec.path) ?? "").TrimEnd('\\', '/');
-                    if (srcDir.Equals(normTarget, StringComparison.OrdinalIgnoreCase)) { skipCount++; continue; }
+                    string srcDir = NormDir(Path.GetDirectoryName(rec.path));
+                    if (srcDir.Equals(normTarget, PathComparison)) { skipCount++; continue; }
                     string dstPath = GetUniqueDestPath(targetDir, rec.name);
                     try
                     {
                         if (isMove)
                         {
+#if MACOS
+                            File.Move(rec.path, dstPath);
+#else
                             try { File.Move(rec.path, dstPath); }
                             catch { File.Copy(rec.path, dstPath, false); File.SetLastWriteTimeUtc(dstPath, new DateTime(rec.mtime, DateTimeKind.Utc)); File.Delete(rec.path); }
+#endif
                             moves.Add(new KeyValuePair<ImageRecord, string>(rec, dstPath));
                         }
                         else File.Copy(rec.path, dstPath, false);
@@ -170,7 +175,7 @@ namespace TiefseeFilterApp
                 {
                     // 先记下原路径（ApplyMovedRecords 会把留在图库里的记录改成新路径）
                     var log = new MoveUndoLog { target_dir = targetDir, time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") };
-                    foreach (var mv in moves) log.items.Add(new MoveUndoEntry { src = mv.Key.path, dst = mv.Value });
+                    foreach (var mv in moves) log.items.Add(new MoveUndoEntry { src = mv.Key.path, dst = mv.Value, size = mv.Key.size, mtime = File.GetLastWriteTimeUtc(mv.Value).Ticks });
                     ApplyMovedRecords(moves);
                     try { WriteTextAtomic(MoveUndoPath, NewJson().Serialize(log), false); canUndo = true; }
                     catch (Exception ex) { LogError("保存移动记录失败（无法撤销这次移动）", ex); }
@@ -191,7 +196,7 @@ namespace TiefseeFilterApp
             int ver = GetTargetCacheVer(_currentStealth, _currentFastAlpha);
             lock (_stateLock)
             {
-                string folder = (_currentFolder ?? "").TrimEnd('\\') + "\\";
+                string folder = DirectoryPrefix(_currentFolder);
                 foreach (var mv in moves)
                 {
                     var rec = mv.Key; string src = rec.path, dst = mv.Value;
@@ -199,7 +204,7 @@ namespace TiefseeFilterApp
                     _knownPaths.Remove(src);
                     ImageRecord cur;
                     bool listed = _recByPath.TryGetValue(src, out cur) && ReferenceEquals(cur, rec);
-                    bool inFolder = folder.Length > 1 && dst.StartsWith(folder, StringComparison.OrdinalIgnoreCase) && (_currentRecursive || string.Equals(Path.GetDirectoryName(dst).TrimEnd('\\') + "\\", folder, StringComparison.OrdinalIgnoreCase));
+                    bool inFolder = folder.Length > 1 && dst.StartsWith(folder, PathComparison) && (_currentRecursive || string.Equals(DirectoryPrefix(Path.GetDirectoryName(dst)), folder, PathComparison));
                     cacheAdds.Add(new CacheEntry { p = dst, t = rec.mtime, s = rec.size, v = ver, mv = CurrentModelVer, src = rec.source, mdl = rec.model, pr = rec.prompt, qq = rec.sender_qq });
                     if (!listed) continue;
                     if (inFolder)
@@ -229,22 +234,36 @@ namespace TiefseeFilterApp
                 if (log == null || log.items == null || log.items.Count == 0) return new Dictionary<string, object> { { "error", "没有可以撤销的移动。" } };
                 int ok = 0, missing = 0, conflict = 0, fail = 0;
                 var restored = new List<string>();
+                var retry = new List<MoveUndoEntry>();
                 foreach (var it in log.items)
                 {
                     if (string.IsNullOrEmpty(it.src) || string.IsNullOrEmpty(it.dst)) continue;
                     if (!File.Exists(it.dst)) { missing++; continue; }
-                    if (File.Exists(it.src)) { conflict++; continue; }
+                    if (File.Exists(it.src) || Directory.Exists(it.src)) { conflict++; retry.Add(it); continue; }
                     try
                     {
+                        var moved = new FileInfo(it.dst);
+                        if (it.mtime > 0 && (moved.Length != it.size || moved.LastWriteTimeUtc.Ticks != it.mtime))
+                        {
+                            fail++;
+                            retry.Add(it);
+                            continue;
+                        }
                         string dir = Path.GetDirectoryName(it.src);
                         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                         File.Move(it.dst, it.src);
                         ok++; restored.Add(it.src);
                         EnqueueDeletePath(it.dst);
                     }
-                    catch { fail++; }
+                    catch { fail++; retry.Add(it); }
                 }
-                try { File.Delete(MoveUndoPath); } catch { }
+                try
+                {
+                    if (retry.Count == 0) File.Delete(MoveUndoPath);
+                    else WriteTextAtomic(MoveUndoPath, NewJson().Serialize(new MoveUndoLog
+                        { target_dir = log.target_dir, time = log.time, items = retry }), false);
+                }
+                catch (Exception ex) { LogError("保存未撤销的移动记录失败", ex); }
                 // 移回来的文件交给新图收录流程（缓存里已有结果，秒过）；目标文件夹里的旧记录随删除事件移除
                 DateTime ready = DateTime.UtcNow.AddSeconds(-10);
                 foreach (string p in restored) _pendingImages[p] = ready;
@@ -272,9 +291,9 @@ namespace TiefseeFilterApp
         private static string GetUniqueDestPath(string targetDir, string fileName)
         {
             string candidate = Path.Combine(targetDir, fileName);
-            if (!File.Exists(candidate)) return candidate;
+            if (!File.Exists(candidate) && !Directory.Exists(candidate)) return candidate;
             string stem = Path.GetFileNameWithoutExtension(fileName), ext = Path.GetExtension(fileName);
-            for (int n = 1; n < 100000; n++) { candidate = Path.Combine(targetDir, stem + "_" + n + ext); if (!File.Exists(candidate)) return candidate; }
+            for (int n = 1; n < 100000; n++) { candidate = Path.Combine(targetDir, stem + "_" + n + ext); if (!File.Exists(candidate) && !Directory.Exists(candidate)) return candidate; }
             return Path.Combine(targetDir, stem + "_" + Guid.NewGuid().ToString("N").Substring(0, 8) + ext);
         }
     }

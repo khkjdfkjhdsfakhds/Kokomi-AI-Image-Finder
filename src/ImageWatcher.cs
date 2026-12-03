@@ -18,8 +18,8 @@ namespace TiefseeFilterApp
         //  · 处理删除 / 改名：被清理掉的图从列表移除，若它是去重后的代表，同一张图的其它副本自动顶上；
         //  · 收录时先查缓存；读不了的文件（正在写入）稍后重试，不写进缓存，不把已收录的 AI 记录覆盖成「无数据」；
         //  · 列表索引增量更新（以前每来一张图都在全局锁里把 33 万条索引重建一遍）；图片升级为更优副本时保留原 id，勾选不会失效。
-        private static readonly ConcurrentDictionary<string, DateTime> _pendingDeletes = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
-        private static readonly ConcurrentDictionary<string, int> _watchRetries = new ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private static readonly ConcurrentDictionary<string, DateTime> _pendingDeletes = new ConcurrentDictionary<string, DateTime>(PathComparer);
+        private static readonly ConcurrentDictionary<string, int> _watchRetries = new ConcurrentDictionary<string, int>(PathComparer);
         private static int _watcherOverflow = 0;
         private static readonly Dictionary<string, int> _reuseIdByMd5 = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase); // 在 _stateLock 内访问
         private static int _watchVersion = 0;      // 监控造成的数据变化次数（前端据此显示「有 N 张新图」而不是直接重排）
@@ -38,6 +38,9 @@ namespace TiefseeFilterApp
                     w.IncludeSubdirectories = recursive;
                     w.InternalBufferSize = 64 * 1024;
                     w.NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size;
+#if MACOS
+                    if (recursive) w.NotifyFilter |= NotifyFilters.DirectoryName;
+#endif
                     w.Created += OnImageFileEvent;
                     w.Changed += OnImageFileEvent;
                     w.Renamed += OnImageFileRenamed;
@@ -55,9 +58,41 @@ namespace TiefseeFilterApp
         {
             if (_imgWatcher != null) { try { _imgWatcher.EnableRaisingEvents = false; _imgWatcher.Dispose(); } catch { } _imgWatcher = null; }
         }
-        private static void OnImageFileEvent(object sender, FileSystemEventArgs e) { EnqueueWatchPath(e.FullPath); }
-        private static void OnImageFileRenamed(object sender, RenamedEventArgs e) { EnqueueDeletePath(e.OldFullPath); EnqueueWatchPath(e.FullPath); }
-        private static void OnImageFileDeleted(object sender, FileSystemEventArgs e) { EnqueueDeletePath(e.FullPath); }
+        private static void OnImageFileEvent(object sender, FileSystemEventArgs e)
+        {
+            EnqueueWatchPath(e.FullPath);
+#if MACOS
+            if (e.ChangeType == WatcherChangeTypes.Created) ReconcileDirectoryEvent(sender, e.FullPath, false);
+#endif
+        }
+
+        private static void OnImageFileRenamed(object sender, RenamedEventArgs e)
+        {
+            EnqueueDeletePath(e.OldFullPath); EnqueueWatchPath(e.FullPath);
+#if MACOS
+            ReconcileDirectoryEvent(sender, e.FullPath, false);
+#endif
+        }
+
+        private static void OnImageFileDeleted(object sender, FileSystemEventArgs e)
+        {
+            EnqueueDeletePath(e.FullPath);
+#if MACOS
+            ReconcileDirectoryEvent(sender, e.FullPath, true);
+#endif
+        }
+
+#if MACOS
+        // FSEvents can report a directory rename/removal without child file events.
+        private static void ReconcileDirectoryEvent(object sender, string path, bool deleted)
+        {
+            if (sender is FileSystemWatcher watcher && watcher.IncludeSubdirectories &&
+                path.IndexOf(ViewDirName, StringComparison.OrdinalIgnoreCase) < 0 &&
+                (deleted ? !IsWatchableImagePath(path) : Directory.Exists(path)))
+                Interlocked.Exchange(ref _watcherOverflow, 1);
+        }
+#endif
+
         private static void OnImageWatcherError(object sender, ErrorEventArgs e)
         {
             Exception ex = e.GetException();
@@ -93,8 +128,8 @@ namespace TiefseeFilterApp
             var sw = Stopwatch.StartNew();
             var files = EnumerateImagesSafe(folder, recursive);
             HashSet<string> known;
-            lock (_stateLock) { known = new HashSet<string>(_knownPaths, StringComparer.OrdinalIgnoreCase); }
-            var onDisk = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            lock (_stateLock) { known = new HashSet<string>(_knownPaths, PathComparer); }
+            var onDisk = new HashSet<string>(PathComparer);
             DateTime ready = DateTime.UtcNow.AddSeconds(-10);
             int added = 0, removed = 0;
             foreach (var fi in files)
@@ -140,7 +175,7 @@ namespace TiefseeFilterApp
             var readyInfos = new List<FileInfo>();
             foreach (string fp in ready)
             {
-                if (!fp.StartsWith(folder.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase)) continue; // 旧目录残留的事件
+                if (!fp.StartsWith(DirectoryPrefix(folder), PathComparison)) continue; // 旧目录残留的事件
                 try
                 {
                     var fi = new FileInfo(fp);
@@ -193,12 +228,12 @@ namespace TiefseeFilterApp
             }
             if (newCache.Count > 0) AppendCacheEntries(newCache);
             if (newRecs.Count > 0) ApplySourceArchive(newRecs);
-            if (dedupe && newRecs.Count > 1) { int skipDummy; newRecs = DeduplicateImageRecords(newRecs, out skipDummy); }
+            // Keep all paths here so the watcher can promote a hidden duplicate after deletion.
 
             var reevaluate = new List<string>();
             lock (_stateLock)
             {
-                if (_scanning || !folder.Equals(_currentFolder, StringComparison.OrdinalIgnoreCase)) return;
+                if (_scanning || !folder.Equals(_currentFolder, PathComparison)) return;
                 int addedCount = 0, upgradedCount = 0, removedCount = 0;
 
                 // 1) 删除 / 改名走的旧路径
@@ -226,6 +261,7 @@ namespace TiefseeFilterApp
                     }
                     if (dedupe && !string.IsNullOrEmpty(nr.md5) && _recByMd5.TryGetValue(nr.md5, out old))
                     {
+                        if (!wasKnown) _dedupedCount++;
                         if (IsBetterImageRecord(nr, old))
                         {
                             if (string.IsNullOrEmpty(nr.sender_qq) && !string.IsNullOrEmpty(old.sender_qq)) { nr.sender_qq = old.sender_qq; nr.sender_name = old.sender_name; nr.group_id = old.group_id; nr.source_kind = old.source_kind; }
@@ -235,7 +271,6 @@ namespace TiefseeFilterApp
                         else
                         {
                             if (string.IsNullOrEmpty(old.sender_qq) && !string.IsNullOrEmpty(nr.sender_qq)) { old.sender_qq = nr.sender_qq; AdjustQqCountLocked(nr.sender_qq, 1); }
-                            if (!wasKnown) _dedupedCount++;
                         }
                         continue;
                     }
@@ -265,7 +300,7 @@ namespace TiefseeFilterApp
             // 被删除的代表图：同一张图的其它副本（Ori / Thumb）重新参与收录
             if (reevaluate.Count > 0)
             {
-                var want = new HashSet<string>(reevaluate, StringComparer.OrdinalIgnoreCase);
+                var want = new HashSet<string>(reevaluate, PathComparer);
                 List<string> known;
                 lock (_stateLock) { known = _knownPaths.ToList(); }
                 foreach (string p in known) { string m = ExtractNtqqMd5Key(p); if (m.Length > 0 && want.Contains(m)) _pendingImages[p] = DateTime.UtcNow.AddSeconds(-10); }
@@ -295,7 +330,7 @@ namespace TiefseeFilterApp
         {
             nr.id = old.id;
             _recordsById[nr.id] = nr;
-            if (!string.Equals(old.path, nr.path, StringComparison.OrdinalIgnoreCase)) _recByPath.Remove(old.path);
+            if (!string.Equals(old.path, nr.path, PathComparison)) _recByPath.Remove(old.path);
             _recByPath[nr.path] = nr;
             if (!string.IsNullOrEmpty(old.md5)) { ImageRecord m; if (_recByMd5.TryGetValue(old.md5, out m) && ReferenceEquals(m, old)) _recByMd5.Remove(old.md5); }
             if (!string.IsNullOrEmpty(nr.md5)) _recByMd5[nr.md5] = nr;

@@ -27,7 +27,7 @@ namespace TiefseeFilterApp
         private const int TomatoMinPixels = 200000;                           // 约 450×450
         private static readonly LinkedList<KeyValuePair<string, byte[]>> _tomatoPngCache = new LinkedList<KeyValuePair<string, byte[]>>(); // 最近还原的几张大图
 
-        private static string TomatoKey(ImageRecord r) { return r.path.ToLowerInvariant() + "|" + r.mtime + "|" + r.size; }
+        private static string TomatoKey(ImageRecord r) { return PathKey(r.path) + "|" + r.mtime + "|" + r.size; }
 
         private static void EnsureTomatoIndexLoadedLocked()
         {

@@ -184,6 +184,9 @@ namespace TiefseeFilterApp
                     SendJson(ns, new Dictionary<string, object>
                     {
                         { "run_id", RunId }, { "pid", Process.GetCurrentProcess().Id }, { "version", AppVersionText }, { "build", KokomiBuild.BuildInfo.BuiltAt }, { "app_dir", AppDir }, { "data_dir", DataDir }, { "handle_noinherit", _listenerNoInherit }, { "tiefsee_exe", _config.tiefsee_exe ?? "" }, { "use_tiefsee", _config.use_tiefsee },
+#if MACOS
+                        { "platform", "macos" },
+#endif
                         { "page_size", ClampPageSize(_config.page_size) }, { "grid_cols", ClampGridCols(_config.grid_cols) },
                         { "last_folder", _config.last_folder ?? "" }, { "qq_map_path", _config.qq_map_path ?? "" },
                         { "qce_export_dir", _config.qce_export_dir ?? DefaultQceExportsDir }, { "qce_launcher_path", _config.qce_launcher_path ?? "" }, { "qce_dir", _config.qce_dir ?? "" },
@@ -443,6 +446,9 @@ namespace TiefseeFilterApp
                 {
                     string folder = GetBodyStr(body, "folder", "").Trim();
                     if (string.IsNullOrEmpty(folder) || !Directory.Exists(folder)) { SendJson(ns, new Dictionary<string, object> { { "error", "目录不存在" } }); return; }
+#if MACOS
+                    folder = NormDir(folder);
+#endif
                     if (IsLibraryBeingDeleted(folder)) { SendJson(ns, new Dictionary<string, object> { { "error", "这个图库正在删除，等删除完成再打开。" } }); return; }
                     bool fastAlpha = GetBodyBool(body, "fast_alpha", _config.fast_alpha_only), dedupe = GetBodyBool(body, "dedupe", _config.dedupe_ori_thumb);
                     bool recursive = GetBodyBool(body, "recursive", true), stealth = GetBodyBool(body, "stealth", true);
@@ -451,7 +457,7 @@ namespace TiefseeFilterApp
                     SaveConfig();
                     StartScan(folder, recursive, stealth, fastAlpha, dedupe);
                     AutoAddLibrary(folder); // 扫描过的图库自动加入「已有图库」（v2.4）
-                    SendJson(ns, new Dictionary<string, object> { { "ok", true }, { "folder_favs", FolderFavsSnapshot() } });
+                    SendJson(ns, new Dictionary<string, object> { { "ok", true }, { "folder", folder }, { "folder_favs", FolderFavsSnapshot() } });
                     return;
                 }
                 if (path == "/api/query") { SendJson(ns, QueryRecords(ParseFilterSpec(body), GetBodyInt(body, "page", 1), GetBodyInt(body, "page_size", _config.page_size), GetBodyStr(body, "jump_date", "").Trim(), GetBodyInt(body, "jump_id", -1))); return; }

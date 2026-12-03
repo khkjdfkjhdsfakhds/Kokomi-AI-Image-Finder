@@ -28,7 +28,7 @@ namespace TiefseeFilterApp
 
         private static readonly object _foreignLock = new object();
         private static readonly Dictionary<int, ImageRecord> _foreignRecords = new Dictionary<int, ImageRecord>();
-        private static readonly Dictionary<string, int> _foreignByPath = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, int> _foreignByPath = new Dictionary<string, int>(PathComparer);
         private static readonly Dictionary<int, string> _foreignLib = new Dictionary<int, string>();
         private static readonly List<int> _foreignOrder = new List<int>();
 
@@ -45,9 +45,9 @@ namespace TiefseeFilterApp
                 foreach (var f in favs)
                 {
                     if (f == null || string.IsNullOrEmpty(f.path)) continue;
-                    roots.Add(f.path.Trim().TrimEnd('\\', '/') + Path.DirectorySeparatorChar); names.Add(string.IsNullOrEmpty(f.name) ? f.path : f.name);
+                    roots.Add(DirectoryPrefix(f.path.Trim())); names.Add(string.IsNullOrEmpty(f.name) ? f.path : f.name);
                 }
-                string sig = string.Join("|", roots.ToArray()).ToLowerInvariant();
+                string sig = PathKey(string.Join("|", roots.ToArray()));
                 if (_simGlobal != null && !force && !_simGlobalDirty && sig == _simGlobalRootsSig) return _simGlobal;
 
                 var byKey = new Dictionary<string, SimEntry>(StringComparer.Ordinal);
@@ -58,10 +58,10 @@ namespace TiefseeFilterApp
                     {
                         string p = kv.Key; CacheEntry ce = kv.Value;
                         int li = -1;
-                        for (int i = 0; i < roots.Count; i++) if (p.StartsWith(roots[i], StringComparison.OrdinalIgnoreCase)) { li = i; break; }
+                        for (int i = 0; i < roots.Count; i++) if (p.StartsWith(roots[i], PathComparison)) { li = i; break; }
                         if (li < 0) continue;
                         string m = ExtractNtqqMd5Key(p);
-                        string key = !string.IsNullOrEmpty(m) ? "m:" + m.ToLowerInvariant() : "p:" + p.ToLowerInvariant() + "|" + ce.t + "|" + ce.s;
+                        string key = !string.IsNullOrEmpty(m) ? "m:" + m.ToLowerInvariant() : "p:" + PathKey(p) + "|" + ce.t + "|" + ce.s;
                         SimEntry e;
                         if (!byKey.TryGetValue(key, out e)) { byKey[key] = new SimEntry { Key = key, Path = p, Ce = ce, HashPath = p, HashSize = ce.s, Lib = li }; continue; }
                         if (ce.s < e.HashSize) { e.HashPath = p; e.HashSize = ce.s; }

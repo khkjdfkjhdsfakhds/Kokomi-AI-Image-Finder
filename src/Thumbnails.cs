@@ -38,7 +38,7 @@ namespace TiefseeFilterApp
 
         private static string GetThumbPath(ImageRecord rec, string variant = "")
         {
-            string raw = rec.path.ToLowerInvariant() + "|" + rec.mtime + "|" + rec.size + "|" + ThumbShortSide + "|v" + ThumbCacheVer + (variant ?? ""); // variant：小番茄混淆图的还原缩略图用 "|tomato"
+            string raw = PathKey(rec.path) + "|" + rec.mtime + "|" + rec.size + "|" + ThumbShortSide + "|v" + ThumbCacheVer + (variant ?? ""); // variant：小番茄混淆图的还原缩略图用 "|tomato"
             byte[] hash;
             using (var md5 = MD5.Create()) hash = md5.ComputeHash(Encoding.UTF8.GetBytes(raw));
             var sb = new StringBuilder(32);

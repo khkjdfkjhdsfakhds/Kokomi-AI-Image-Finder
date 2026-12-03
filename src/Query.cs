@@ -31,7 +31,7 @@ namespace TiefseeFilterApp
                 date_from = GetBodyStr(body, "date_from", "").Trim(),
                 date_to = GetBodyStr(body, "date_to", "").Trim(),
                 group = GetBodyStr(body, "group", "").Trim(),
-                subdir = GetBodyStr(body, "subdir", "").Trim().Trim('\\', '/')
+                subdir = GetBodyStr(body, "subdir", "").Trim().Trim(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
             };
             spec.similar_to = GetBodyInt(body, "similar_to", -1);
             spec.similar_level = GetBodyStr(body, "similar_level", "normal");
@@ -71,8 +71,8 @@ namespace TiefseeFilterApp
             // 「NAI V5*」= NAI V5 的全部型号（Full / Turbo / Curated / Inpainting / 其它），v2.1 模型下拉里的「NAI V5 全部」
             string familyPrefix = family.Length > 1 && family.EndsWith("*") ? family.Substring(0, family.Length - 1) : null;
             // 子文件夹筛选（v2.2）：相对当前图库目录
-            string subdir = (spec.subdir ?? "").Replace('/', '\\'), subRoot = null;
-            if (subdir.Length > 0) { string cur; lock (_stateLock) { cur = _currentFolder ?? ""; } if (cur.Length > 0) subRoot = cur.TrimEnd('\\', '/') + "\\"; }
+            string subdir = (spec.subdir ?? "").Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar), subRoot = null;
+            if (subdir.Length > 0) { string cur; lock (_stateLock) { cur = _currentFolder ?? ""; } if (cur.Length > 0) subRoot = DirectoryPrefix(cur); }
             var qqTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var favSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             List<QqFavorite> favSnap;
@@ -387,8 +387,8 @@ namespace TiefseeFilterApp
         /// <summary>文件相对图库目录所在的文件夹（"" = 最外层）；不在图库目录里时返回 null。</summary>
         private static string RelDirOf(string path, string rootPrefix)
         {
-            if (string.IsNullOrEmpty(path) || !path.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase)) return null;
-            int slash = path.LastIndexOf('\\');
+            if (string.IsNullOrEmpty(path) || !path.StartsWith(rootPrefix, PathComparison)) return null;
+            int slash = path.LastIndexOf(Path.DirectorySeparatorChar);
             return slash >= rootPrefix.Length ? path.Substring(rootPrefix.Length, slash - rootPrefix.Length) : "";
         }
 
@@ -398,8 +398,8 @@ namespace TiefseeFilterApp
             string rel = RelDirOf(path, rootPrefix);
             if (rel == null) return false;
             if (subdir == ".") return rel.Length == 0;
-            return rel.Equals(subdir, StringComparison.OrdinalIgnoreCase)
-                || (rel.Length > subdir.Length && rel[subdir.Length] == '\\' && rel.StartsWith(subdir, StringComparison.OrdinalIgnoreCase));
+            return rel.Equals(subdir, PathComparison)
+                || (rel.Length > subdir.Length && rel[subdir.Length] == Path.DirectorySeparatorChar && rel.StartsWith(subdir, PathComparison));
         }
 
         /// <summary>
@@ -410,8 +410,8 @@ namespace TiefseeFilterApp
             string cur; bool isQq;
             lock (_stateLock) { cur = _currentFolder ?? ""; isQq = _isQqLibrary; }
             if (isQq || cur.Length == 0) return null;
-            string rootPrefix = cur.TrimEnd('\\', '/') + "\\";
-            var direct = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            string rootPrefix = DirectoryPrefix(cur);
+            var direct = new Dictionary<string, int>(PathComparer);
             int rootCount = 0, total = 0;
             foreach (var r in snapshot)
             {
@@ -421,14 +421,14 @@ namespace TiefseeFilterApp
                 if (rel.Length == 0) { rootCount++; continue; }
                 int c; direct.TryGetValue(rel, out c); direct[rel] = c + 1;
             }
-            var all = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var all = new Dictionary<string, int>(PathComparer);
             foreach (var kv in direct)
             {
                 string d = kv.Key;
                 while (d.Length > 0)
                 {
                     int c; all.TryGetValue(d, out c); all[d] = c + kv.Value;
-                    int s = d.LastIndexOf('\\');
+                    int s = d.LastIndexOf(Path.DirectorySeparatorChar);
                     d = s > 0 ? d.Substring(0, s) : "";
                 }
             }
@@ -436,19 +436,19 @@ namespace TiefseeFilterApp
             // 按层级逐段比较排序（「a」紧跟在「a」后面，不会被「a b」插到中间）
             keys.Sort((x, y) =>
             {
-                string[] xa = x.Split('\\'), ya = y.Split('\\');
+                string[] xa = x.Split(Path.DirectorySeparatorChar), ya = y.Split(Path.DirectorySeparatorChar);
                 for (int i = 0; i < Math.Min(xa.Length, ya.Length); i++) { int c = string.Compare(xa[i], ya[i], StringComparison.OrdinalIgnoreCase); if (c != 0) return c; }
                 return xa.Length.CompareTo(ya.Length);
             });
             int maxDepth = int.MaxValue;
-            while (keys.Count(k => k.Count(ch => ch == '\\') < maxDepth) > 400 && maxDepth > 1) maxDepth = maxDepth == int.MaxValue ? 4 : maxDepth - 1;
+            while (keys.Count(k => k.Count(ch => ch == Path.DirectorySeparatorChar) < maxDepth) > 400 && maxDepth > 1) maxDepth = maxDepth == int.MaxValue ? 4 : maxDepth - 1;
             var list = new List<object>();
             foreach (string k in keys)
             {
-                int depth = k.Count(ch => ch == '\\');
+                int depth = k.Count(ch => ch == Path.DirectorySeparatorChar);
                 if (depth >= maxDepth) continue;
                 if (list.Count >= 400) break;
-                int s = k.LastIndexOf('\\');
+                int s = k.LastIndexOf(Path.DirectorySeparatorChar);
                 list.Add(new Dictionary<string, object> { { "path", k }, { "name", s >= 0 ? k.Substring(s + 1) : k }, { "depth", depth }, { "count", all[k] } });
             }
             return new Dictionary<string, object> { { "items", list }, { "root", rootCount }, { "total", total }, { "truncated", list.Count < keys.Count } };
@@ -556,7 +556,7 @@ namespace TiefseeFilterApp
             string baseDir = null;
             try
             {
-                string trimmed = cur.TrimEnd('\\', '/');
+                string trimmed = TrimDirectoryEnd(cur);
                 if (trimmed.Length > 0 && Directory.Exists(trimmed))
                 {
                     if (Directory.EnumerateDirectories(trimmed).Any(d => MonthDirRe.IsMatch(Path.GetFileName(d)))) baseDir = trimmed;
@@ -568,13 +568,13 @@ namespace TiefseeFilterApp
             if (string.IsNullOrEmpty(baseDir)) return new Dictionary<string, object> { { "base", "" }, { "months", months } };
 
             var indexed = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            string prefix = baseDir.TrimEnd('\\') + "\\";
+            string prefix = DirectoryPrefix(baseDir);
             lock (_cacheFileLock)
             {
                 foreach (var key in EnsureCacheLoadedLocked().Keys)
                 {
-                    if (!key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
-                    int slash = key.IndexOf('\\', prefix.Length);
+                    if (!key.StartsWith(prefix, PathComparison)) continue;
+                    int slash = key.IndexOf(Path.DirectorySeparatorChar, prefix.Length);
                     if (slash <= prefix.Length) continue;
                     string seg = key.Substring(prefix.Length, slash - prefix.Length);
                     int c; indexed.TryGetValue(seg, out c); indexed[seg] = c + 1;

@@ -94,7 +94,7 @@ namespace TiefseeFilterApp
         private static bool SameLibrarySettings(string f1, bool r1, bool s1, bool a1, bool d1, string f2, bool r2, bool s2, bool a2, bool d2)
         {
             if (string.IsNullOrEmpty(f1) || string.IsNullOrEmpty(f2)) return false;
-            return string.Equals(f1.Trim().TrimEnd('\\', '/'), f2.Trim().TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase) && r1 == r2 && s1 == s2 && a1 == a2 && d1 == d2;
+            return string.Equals(TrimDirectoryEnd(f1.Trim()), TrimDirectoryEnd(f2.Trim()), PathComparison) && r1 == r2 && s1 == s2 && a1 == a2 && d1 == d2;
         }
 
         /// <summary>10 分钟后还没切回来：放掉记住的图库，内存还给系统。</summary>
@@ -117,8 +117,8 @@ namespace TiefseeFilterApp
             {
                 var w = _warm;
                 if (w == null) return;
-                string a = w.Folder.Trim().TrimEnd('\\', '/') + "\\", b = (folder ?? "").Trim().TrimEnd('\\', '/') + "\\";
-                if (a.StartsWith(b, StringComparison.OrdinalIgnoreCase) || b.StartsWith(a, StringComparison.OrdinalIgnoreCase)) _warm = null;
+                string a = DirectoryPrefix(w.Folder.Trim()), b = DirectoryPrefix((folder ?? "").Trim());
+                if (a.StartsWith(b, PathComparison) || b.StartsWith(a, PathComparison)) _warm = null;
             }
         }
 
@@ -138,14 +138,14 @@ namespace TiefseeFilterApp
 
                 var files = EnumerateImagesSafe(folder, recursive);
                 HashSet<string> known;
-                var recInfo = new Dictionary<string, long[]>(StringComparer.OrdinalIgnoreCase); // 记录自己的修改时间和大小（别的图库这期间可能重读过同一个文件，比缓存更准）
+                var recInfo = new Dictionary<string, long[]>(PathComparer); // 记录自己的修改时间和大小（别的图库这期间可能重读过同一个文件，比缓存更准）
                 lock (_stateLock)
                 {
                     if (token != _scanToken) return;
-                    known = new HashSet<string>(_knownPaths, StringComparer.OrdinalIgnoreCase);
+                    known = new HashSet<string>(_knownPaths, PathComparer);
                     foreach (var r in _records) recInfo[r.path] = new long[] { r.mtime, r.size };
                 }
-                var onDisk = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var onDisk = new HashSet<string>(PathComparer);
                 DateTime ready = DateTime.UtcNow.AddSeconds(-10);
                 int added = 0, changed = 0, removed = 0;
                 var mine = new List<string>(); var mineDel = new List<string>();
@@ -246,7 +246,7 @@ namespace TiefseeFilterApp
         {
             if (_cacheMem != null) return _cacheMem;
             var sw = Stopwatch.StartNew();
-            var dict = new Dictionary<string, CacheEntry>(400000, StringComparer.OrdinalIgnoreCase);
+            var dict = new Dictionary<string, CacheEntry>(400000, PathComparer);
             int bad = 0, fallback = 0; long lines = 0;
             string loadPath = CachePath;
             // 正式缓存不存在但上次压缩留下了完整的 .tmp（替换前被结束）：用它
@@ -301,7 +301,7 @@ namespace TiefseeFilterApp
         /// <summary>返回缓存副本（首次调用时才读文件）。</summary>
         private static Dictionary<string, CacheEntry> LoadCache()
         {
-            lock (_cacheFileLock) { return new Dictionary<string, CacheEntry>(EnsureCacheLoadedLocked(), StringComparer.OrdinalIgnoreCase); }
+            lock (_cacheFileLock) { return new Dictionary<string, CacheEntry>(EnsureCacheLoadedLocked(), PathComparer); }
         }
 
         private static void AppendCacheEntries(IEnumerable<CacheEntry> entries)
@@ -614,7 +614,7 @@ namespace TiefseeFilterApp
                 if (allNewEntries.Count > 0) MaybeCompactCacheFile();
                 mark("解析新图");
 
-                var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var known = new HashSet<string>(PathComparer);
                 for (int i = 0; i < results.Length; i++) if (results[i] != null) known.Add(results[i].path);
 
                 int deduped = 0;
@@ -691,21 +691,21 @@ namespace TiefseeFilterApp
         }
 
         // ---------- 当前列表的索引（新图监控增量更新用，审查 P3）----------
-        private static HashSet<string> _knownPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // 本目录扫描到的全部文件（含去重时被合并掉的副本）
-        private static Dictionary<string, ImageRecord> _recByPath = new Dictionary<string, ImageRecord>(StringComparer.OrdinalIgnoreCase);
+        private static HashSet<string> _knownPaths = new HashSet<string>(PathComparer); // 本目录扫描到的全部文件（含去重时被合并掉的副本）
+        private static Dictionary<string, ImageRecord> _recByPath = new Dictionary<string, ImageRecord>(PathComparer);
         private static Dictionary<string, ImageRecord> _recByMd5 = new Dictionary<string, ImageRecord>(StringComparer.OrdinalIgnoreCase);
 
         private static void ResetRecordIndexLocked()
         {
-            _knownPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            _recByPath = new Dictionary<string, ImageRecord>(StringComparer.OrdinalIgnoreCase);
+            _knownPaths = new HashSet<string>(PathComparer);
+            _recByPath = new Dictionary<string, ImageRecord>(PathComparer);
             _recByMd5 = new Dictionary<string, ImageRecord>(StringComparer.OrdinalIgnoreCase);
             _reuseIdByMd5.Clear();
         }
 
         private static void RebuildRecordIndexLocked()
         {
-            var byPath = new Dictionary<string, ImageRecord>(_records.Count, StringComparer.OrdinalIgnoreCase);
+            var byPath = new Dictionary<string, ImageRecord>(_records.Count, PathComparer);
             var byMd5 = new Dictionary<string, ImageRecord>(_records.Count, StringComparer.OrdinalIgnoreCase);
             foreach (var r in _records)
             {
