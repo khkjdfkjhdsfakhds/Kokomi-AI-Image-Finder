@@ -54,6 +54,7 @@ namespace TiefseeFilterApp
         }
         private static int _srcRetryRunning = 0;
 
+#if !MACOS
         private static bool IsTcpPortOpen(int port, int timeoutMs)
         {
             try
@@ -137,9 +138,6 @@ namespace TiefseeFilterApp
         }
 
         /// <summary>实验功能「自动开关 QCE / 一键更新」是否打开（v3.1）。</summary>
-#if MACOS
-        private static bool QceAutoControlOn { get { return false; } }
-#else
         private static bool QceAutoControlOn { get { return _config.qce_auto_control == true; } }
 #endif
 
@@ -164,6 +162,22 @@ namespace TiefseeFilterApp
             catch (Exception ex) { LogError("保存 QCE 同步记录失败", ex); }
         }
 
+        private static string QceStatePath { get { return Path.Combine(DataDir, "qce_export_state.json"); } }
+
+        private static Dictionary<string, Dictionary<string, object>> LoadQceExportState()
+        {
+            var res = new Dictionary<string, Dictionary<string, object>>();
+            try
+            {
+                if (!File.Exists(QceStatePath)) return res;
+                var root = NewJson().DeserializeObject(File.ReadAllText(QceStatePath, Encoding.UTF8)) as IDictionary<string, object>;
+                var groups = JGet(root, "groups") as IDictionary<string, object>;
+                if (groups != null) foreach (var kv in groups) { var d = kv.Value as Dictionary<string, object>; if (d != null) res[kv.Key] = d; }
+            }
+            catch (Exception ex) { LogError("读取 QCE 导出进度失败", ex); }
+            return res;
+        }
+
         private static void ParseAnyQqExportFile(string filePath, Dictionary<string, string> extracted)
         {
             string ext = (Path.GetExtension(filePath) ?? "").ToLowerInvariant();
@@ -175,7 +189,7 @@ namespace TiefseeFilterApp
         // 写在 qce_synced_files.json 里的解析器版本（旧版 exe 会把它当成一个不存在的文件路径而忽略）。
         // v2：大文件逐行 JSON 解析，引用（回复）里的图片归属原发送者。升版后首次同步会重新解析全部导出文件。
         private const string QceParserVersionKey = "__qq_parser_version";
-        private const string QceParserVersion = "2";
+        private const string QceParserVersion = "3";
 
         private static Dictionary<string, object> SyncQceExportDir(bool forceReport)
         {
@@ -212,12 +226,21 @@ namespace TiefseeFilterApp
                                 string ext = Path.GetExtension(fp);
                                 if (string.IsNullOrEmpty(ext) || !ExportExts.Contains(ext)) continue;
                                 var fi = new FileInfo(fp);
+#if MACOS
+                                if ((fi.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+#endif
                                 if (fi.Length <= 0 || fi.LastWriteTimeUtc > safeCutoff) continue;
                                 string sig = fi.LastWriteTimeUtc.Ticks + "|" + fi.Length;
                                 string oldSig;
                                 if (reparseAll || !syncedState.TryGetValue(fi.FullName, out oldSig) || oldSig != sig) toImport.Add(fi);
                             }
-                            foreach (string sub in Directory.GetDirectories(cur)) stack.Push(sub);
+                            foreach (string sub in Directory.GetDirectories(cur))
+                            {
+#if MACOS
+                                if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0) continue;
+#endif
+                                stack.Push(sub);
+                            }
                         }
                         catch { }
                     }
@@ -244,7 +267,7 @@ namespace TiefseeFilterApp
                         if (SourcePendingRowCount() == 0) syncedState[fi.FullName] = fi.LastWriteTimeUtc.Ticks + "|" + fi.Length;
                         else notMarked++;
                     }
-                    catch (Exception ex) { LogError("解析 QCE 导出失败 " + fi.Name, ex); RecordSyncFile(fi.FullName, 0, 0, "解析失败：" + ex.Message, false); }
+                    catch (Exception ex) { LogQceFileError("解析 QCE 导出失败", fi.FullName, ex); RecordSyncFile(fi.FullName, 0, 0, "解析失败：" + ex.Message, false); }
                 }
                 if (notMarked > 0) LogWarn("来源档案写入失败，" + notMarked + " 个导出文件暂不标记为已同步，之后会自动补写 / 重新导入");
                 syncedState[QceParserVersionKey] = QceParserVersion;
@@ -282,15 +305,15 @@ namespace TiefseeFilterApp
             }
         }
 
-        private static Dictionary<string, object> ImportQqExportFiles()
+        private static Dictionary<string, object> ImportQqExportFiles(string[] files = null)
         {
-            string[] files = PickQqExportFilesOnUiThread();
+            if (files == null) files = PickQqExportFilesOnUiThread();
             if (files == null || files.Length == 0) return new Dictionary<string, object> { { "cancelled", true } };
             // 与自动同步共用同一把锁：两边同时写 qq_map.json / 来源档案会互相覆盖（审查 D10）
             lock (_qceSyncLock)
             {
                 var extracted = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                foreach (string fp in files) if (File.Exists(fp)) try { ParseAnyQqExportFile(fp, extracted); } catch (Exception ex) { LogError("手动导入解析失败 " + fp, ex); }
+                foreach (string fp in files) if (File.Exists(fp)) try { ParseAnyQqExportFile(fp, extracted); } catch (Exception ex) { LogQceFileError("手动导入解析失败", fp, ex); }
                 FlushDirectoriesIfDirty(true);
                 if (extracted.Count == 0) return new Dictionary<string, object> { { "error", "未识别到「图片文件名/MD5 + 发送者QQ号」的对应关系。" } };
                 int added, total;

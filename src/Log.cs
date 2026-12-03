@@ -67,6 +67,25 @@ namespace TiefseeFilterApp
         // 「QQ 号码」后面可以跟空格 / 标点；括号里的号码必须紧接着右括号（以前「（1755658 字节」这种大小也被当成 QQ 号打了码）
         private static readonly Regex LogQqWordRe = new Regex(@"(QQ ?)\d{5,12}(?=[）\)\s·:：,，]|$)|(?<=[（\(])\d{5,12}(?=[）\)])", RegexOptions.Compiled);
         private static readonly Regex LogMacUserRe = new Regex(@"/Users/[^/\\\r\n]+(?=/)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex LogMacAccountRe = new Regex(@"(/[1-9]\d{4,11})(?=/nt_qq(?:/|_))|(?<=/nt_qq_)[A-Za-z0-9_-]+(?=/)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static string QceLogFile(string path)
+        {
+#if MACOS
+            return "[已打码]" + Path.GetExtension(path);
+#else
+            return Path.GetFileName(path);
+#endif
+        }
+
+        private static void LogQceFileError(string context, string file, Exception ex)
+        {
+#if MACOS
+            LogWarn(context + " " + QceLogFile(file) + "：" + ex.GetType().Name);
+#else
+            LogError(context + " " + file, ex);
+#endif
+        }
+
         private static string _logProfile;
 
         private static string RedactLog(string msg)
@@ -81,6 +100,7 @@ namespace TiefseeFilterApp
                     while ((i = msg.IndexOf(_logProfile, StringComparison.OrdinalIgnoreCase)) >= 0) msg = msg.Substring(0, i) + "%USERPROFILE%" + msg.Substring(i + _logProfile.Length);
                 }
                 msg = LogMacUserRe.Replace(msg, "/Users/[user]");
+                msg = LogMacAccountRe.Replace(msg, match => match.Value.StartsWith("/") ? "/[QQ号]" : "[账号]");
                 msg = LogExportNameRe.Replace(msg, "$1_[已打码]_$2");
                 msg = LogTencentQqRe.Replace(msg, "$1[QQ号]");
                 msg = LogNapcatQqRe.Replace(msg, "$1[QQ号]");

@@ -48,7 +48,6 @@ namespace TiefseeFilterApp
         private static readonly Regex QceReadmeVerRe = new Regex(@"QCE\s*版本\s*[:：]\s*v?([\w\.\-]+)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex NapcatReadmeVerRe = new Regex(@"NapCat\s*版本\s*[:：]\s*(v?[\w\.\-]+)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex NapcatAccountCfgRe = new Regex(@"^napcat_(\d{5,12})\.json$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
-        private static string QceStatePath { get { return Path.Combine(DataDir, "qce_export_state.json"); } }
 
         // ---------- 识别 ----------
         private static QceInfo DetectQce(string dir)
@@ -365,20 +364,6 @@ namespace TiefseeFilterApp
                     }
                 if (!(JGet(data, "hasNext") is bool) || !(bool)JGet(data, "hasNext")) break;
             }
-            return res;
-        }
-
-        private static Dictionary<string, Dictionary<string, object>> LoadQceExportState()
-        {
-            var res = new Dictionary<string, Dictionary<string, object>>();
-            try
-            {
-                if (!File.Exists(QceStatePath)) return res;
-                var root = NewJson().DeserializeObject(File.ReadAllText(QceStatePath, Encoding.UTF8)) as IDictionary<string, object>;
-                var groups = JGet(root, "groups") as IDictionary<string, object>;
-                if (groups != null) foreach (var kv in groups) { var d = kv.Value as Dictionary<string, object>; if (d != null) res[kv.Key] = d; }
-            }
-            catch (Exception ex) { LogError("读取 QCE 导出进度失败", ex); }
             return res;
         }
 

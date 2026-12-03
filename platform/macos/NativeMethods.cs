@@ -84,5 +84,4 @@ internal static class NativeMethods
         return owners;
     }
 
-    internal static List<Tuple<int, int, string>> GetProcessTable() => new();
 }

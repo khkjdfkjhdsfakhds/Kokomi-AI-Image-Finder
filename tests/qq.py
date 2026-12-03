@@ -1,0 +1,126 @@
+"""Verify QQ and QCE against synthetic account trees, chat exports and log identifiers."""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+from host import backend, request, wait_for
+from images import scan
+from library import png, query
+
+
+MD5 = "cefb06378b9742d5983bff957d0713b7"
+OTHER = "a20720b827984aed9877a1db75a38fc2"
+TEXT = "bbd7160255d24b2895bb2035a8a4693a"
+CSV = "ddd796fbe67b43429b54aace144e9a9c"
+USER = "fixture-macos-user"
+ACCOUNT = "912340018"
+FIRST = "912345001"
+SECOND = "912345002"
+GROUPS = ("912340101", "912340102", "912340103", "912340104", "912340105")
+NAMES = ("隐私群甲", "隐私群乙", "隐私群丙", "隐私群丁", "隐私群戊")
+
+
+def qq_pic(root):
+    return root / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_fixturehash/nt_data/Pic"
+
+
+def make_chat(folder, group, group_name, qq, nick, image, time, indent=None):
+    filename = folder / f"group_{group_name}_{group}_20261112_123456.json"
+    text = {"chatInfo": {"type": "group", "peerUid": group, "name": group_name}, "messages": [
+        {"id": "fixture-" + group, "timestamp": time, "sender": {"uin": qq, "nickname": nick},
+         "content": {"elements": [{"type": "image", "data": {"md5": image, "filename": image + ".png"}}]}}]}
+    filename.write_text(json.dumps(text, ensure_ascii=False, indent=indent))
+    return filename
+
+
+def image_sources(url, record):
+    return request(url, "/api/image_sources?id=" + str(record["id"]))
+
+
+def test(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-qq-") as temp:
+        home = Path(temp)
+        pic = qq_pic(home)
+        tencent = home / "Documents/Tencent Files"
+        legacy = tencent / ACCOUNT / "nt_qq/nt_data/Pic/2026-10/Ori"
+        legacy.mkdir(parents=True)
+        ori, thumb = pic / "2026-11/Ori", pic / "2026-11/Thumb"
+        ori.mkdir(parents=True)
+        thumb.mkdir()
+        (pic / "2026-12").mkdir()
+        name = MD5 + ".png"
+        png(ori / name, {"Software": "NovelAI", "Description": "cloud, 鱼"})
+        png(thumb / (MD5 + "_720.png"), {})
+        for md5 in (OTHER, TEXT, CSV):
+            png(ori / (md5 + ".png"), {})
+        png(legacy / "legacy.png", {})
+        exports = home / "exports"
+        exports.mkdir()
+        data = home / "Users" / USER / "data"
+
+        with backend(binary, home, data) as (_, url, runtime):
+            detected = request(url, "/api/qq_detect")
+            by_root = {Path(item["root"]).resolve(): item["accounts"] for item in detected["roots"]}
+            assert pic.parents[2].resolve() in by_root and tencent.resolve() in by_root, detected
+            account, = by_root[pic.parents[2].resolve()]
+            assert Path(account["pic"]).resolve() == pic.resolve()
+            assert account["month_count"] == 2 and account["latest_month"] == "2026-12"
+            assert by_root[tencent.resolve()][0]["qq"] == ACCOUNT
+            print("PASS NTQQ sandbox account and synced Tencent Files account discovery")
+
+            assert "legacy.png" in scan(url, legacy)
+            records = scan(url, pic / "2026-11")
+            assert len(records) == 4 and records[name]["source"] == "novelai", records
+            assert request(url, "/api/scan_status")["qq_library"]
+            assert request(url, "/api/config")["folder_favs"][0]["kind"] == "qq"
+            months = request(url, "/api/qq_months", {"pic": str(pic)})
+            assert next(m for m in months["months"] if m["name"] == "2026-11")["indexed"] == 5, months
+            print("PASS metadata-first Ori/Thumb deduplication and month cache counts")
+
+            configured = request(url, "/api/qce/config", {"qce_export_dir": str(exports), "qce_auto_control": True})
+            assert configured.get("ok"), configured
+            make_chat(exports, GROUPS[0], NAMES[0], FIRST, "先发者", MD5, 1770000000)
+            make_chat(exports, GROUPS[1], NAMES[1], SECOND, "再发者", MD5, 1770000040, indent=2)
+            first = wait_for(lambda: (result if len((result := image_sources(url, records[name])).get("groups", [])) == 2 else None))
+            assert first["primary"]["qq"] == FIRST and first["primary"]["name"] == "先发者", first
+            assert {g["name"] for g in first["groups"]} == {NAMES[0], NAMES[1]}, first
+            assert set(query(url, group=GROUPS[0], qq=FIRST)) == {name}
+            assert request(url, "/api/save_favs", {"fav_qqs": [{"qq": FIRST, "note": "常用"}]})["ok"]
+            assert request(url, "/api/config")["fav_qqs"][0]["qq"] == FIRST
+            print("PASS background JSON sync, earliest sender, group/sender filtering, cross-group appearances and favorite")
+
+            html = exports / f"group_{NAMES[2]}_{GROUPS[2]}_20261112_123456.html"
+            html.write_text(f'<div data-qq="{SECOND}" data-nick="HTML昵称" data-time="2026-11-12 12:34:56"><img src="{OTHER}.png"></div>')
+            txt = exports / f"group_{NAMES[3]}_{GROUPS[3]}_20261112_123456.txt"
+            txt.write_text(f"2026-11-12 12:34:56 文本昵称({SECOND})\n[CQ:image,file={TEXT}.png]\n")
+            csv = exports / f"group_{NAMES[4]}_{GROUPS[4]}_20261112_123456.csv"
+            csv.write_text(f'time,sender_qq,nickname,content\n2026-11-12 12:35:42,{SECOND},"CSV,昵称",{CSV}.png\n')
+            for path in (html, txt, csv):
+                os.utime(path, (1770000000, 1770000000))
+            imported = request(url, "/api/import_qq_export", {"paths": [str(html), str(txt), str(csv)]})
+            assert imported.get("ok") and imported["files"] == 3, imported
+            assert request(url, "/api/sync_qce_now", {}).get("ok")
+            for md5, group, nick in zip((OTHER, TEXT, CSV), NAMES[2:], ("HTML昵称", "文本昵称", "CSV,昵称")):
+                sources = image_sources(url, records[md5 + ".png"])
+                assert sources["found"] and sources["primary"]["qq"] == SECOND and sources["primary"]["group"] == group, sources
+                assert sources["primary"]["time"], sources
+            assert request(url, "/api/sync_qce_now", {})["files"] == 0
+            print("PASS manual HTML, TXT and CSV source import with group and time, repeated sync is idempotent")
+
+            for action in ("start", "stop", "update", "cancel"):
+                response = request(url, "/api/qce/" + action, {"close_qq": True})
+                assert response.get("code") == "unsupported_platform" and "导出" in response["error"], response
+            status = request(url, "/api/qce/status")
+            assert not status["auto_control"] and status["edition"] == "manual", status
+            assert Path(status["export_dir"]).resolve() == exports.resolve()
+            log = (runtime / "运行日志.log").read_text()
+            for secret in (USER, ACCOUNT, FIRST, SECOND, *GROUPS, *NAMES):
+                assert secret not in log, secret
+            assert "/Users/[user]" in log and "[已打码]" in log
+            print("PASS structured Mac QCE guidance and redacted QQ IDs, group IDs/names and macOS username")
+
+
+if __name__ == "__main__":
+    test(Path(sys.argv[1]).resolve())

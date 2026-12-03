@@ -18,7 +18,11 @@ namespace TiefseeFilterApp
         private static readonly Regex QqAccountDirRe = new Regex(@"^[1-9]\d{4,11}$", RegexOptions.Compiled);
         private static readonly Regex TencentFilesInTextRe = new Regex(@"([A-Za-z]:(?:\\\\|\\|/)[^""'\r\n<>|*?]*?Tencent Files)(?=\\\\|\\|/|""|$)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
+#if MACOS
+        private static string PicDirOf(string root, string qq) { return MacPicDirOf(root, qq); }
+#else
         private static string PicDirOf(string root, string qq) { return Path.Combine(root, qq, "nt_qq", "nt_data", "Pic"); }
+#endif
 
         /// <summary>数据文件夹里有图片的 QQ 号（文件夹名是 QQ 号，且有 nt_qq\nt_data\Pic）。</summary>
         private static List<string> QqAccountsUnder(string root)
@@ -30,7 +34,11 @@ namespace TiefseeFilterApp
                 foreach (string d in Directory.GetDirectories(root))
                 {
                     string name = Path.GetFileName(d);
+#if MACOS
+                    if (IsMacQqAccount(name) && Directory.Exists(PicDirOf(root, name))) res.Add(name);
+#else
                     if (QqAccountDirRe.IsMatch(name) && Directory.Exists(PicDirOf(root, name))) res.Add(name);
+#endif
                 }
             }
             catch { }
@@ -40,6 +48,9 @@ namespace TiefseeFilterApp
         /// <summary>把用户选的或日志里找到的路径规范成数据文件夹：可以是 Tencent Files 本身、它下面的 QQ 号 / Pic / 月份文件夹，或它的上一级。</summary>
         private static string NormalizeQqRoot(string path)
         {
+#if MACOS
+            return NormalizeMacQqRoot(path);
+#else
             if (string.IsNullOrEmpty(path)) return null;
             try
             {
@@ -59,19 +70,23 @@ namespace TiefseeFilterApp
             }
             catch { }
             return null;
+#endif
         }
 
         private static Dictionary<string, object> DetectQqData()
         {
             var sw = Stopwatch.StartNew();
             var roots = new List<KeyValuePair<string, string>>();   // (数据文件夹, 怎么找到的)
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seen = new HashSet<string>(PathComparer);
             Action<string, string> add = (path, how) =>
             {
                 string r = NormalizeQqRoot(path);
                 if (r != null && seen.Add(r)) roots.Add(new KeyValuePair<string, string>(r, how));
             };
 
+#if MACOS
+            AddMacQqRoots(add);
+#else
             // ① QQ 自己的日志（最新的 20 个）
             string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             foreach (string logDir in new[] { Path.Combine(appData, "QQ", "log"), Path.Combine(appData, "QQ", "logs") })
@@ -111,11 +126,14 @@ namespace TiefseeFilterApp
                         if (line.StartsWith("UserDataSavePath=", StringComparison.OrdinalIgnoreCase)) add(line.Substring(17), "从旧版 QQ 的设置里找到");
             }
             catch { }
+#endif
             // ④ 上次用过的图库在 QQ 目录里
             if (!string.IsNullOrEmpty(_config.last_folder)) add(_config.last_folder, "上次用过的图库");
             foreach (var fav in FolderFavsSnapshot()) add(fav.path, "收藏的图库");
+#if !MACOS
             // ⑤ 都没找到：各个本地磁盘浅层搜索「Tencent Files」（最多 3 层、最多 5 秒）
             if (roots.Count == 0) SearchDrivesForTencentFiles(add, 5000);
+#endif
 
             var list = new List<object>();
             foreach (var kv in roots) list.Add(new Dictionary<string, object> { { "root", kv.Key }, { "how", kv.Value }, { "accounts", DescribeQqAccounts(kv.Key) } });
@@ -123,6 +141,7 @@ namespace TiefseeFilterApp
             return new Dictionary<string, object> { { "ok", true }, { "roots", list } };
         }
 
+#if !MACOS
         private static void SearchDrivesForTencentFiles(Action<string, string> add, int budgetMs)
         {
             var sw = Stopwatch.StartNew();
@@ -151,6 +170,7 @@ namespace TiefseeFilterApp
                 }
             }
         }
+#endif
 
         private static readonly Regex PicMonthRe = new Regex(@"^\d{4}-\d{2}$", RegexOptions.Compiled);
 
@@ -172,6 +192,9 @@ namespace TiefseeFilterApp
                 string nick = QqNickOf(qq);
                 res.Add(new Dictionary<string, object>
                 {
+                    #if MACOS
+                    { "account_label", MacQqAccountLabel(qq, nick) },
+#endif
                     { "qq", qq }, { "nick", nick }, { "pic", pic }, { "month_count", months.Count },
                     { "first_month", months.Count > 0 ? months[0] : "" }, { "latest_month", months.Count > 0 ? months[months.Count - 1] : "" },
                     { "last_used", last == DateTime.MinValue ? "" : last.ToString("yyyy-MM-dd") }
@@ -187,13 +210,16 @@ namespace TiefseeFilterApp
             var months = new List<object>();
             if (string.IsNullOrEmpty(pic) || !Directory.Exists(pic)) return new Dictionary<string, object> { { "error", "找不到这个 QQ 号的图片文件夹：" + pic } };
             var indexed = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            string prefix = pic.TrimEnd('\\') + "\\";
+#if MACOS
+            pic = NormDir(pic);
+#endif
+            string prefix = DirectoryPrefix(pic);
             lock (_cacheFileLock)
             {
                 foreach (var key in EnsureCacheLoadedLocked().Keys)
                 {
-                    if (!key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
-                    int slash = key.IndexOf('\\', prefix.Length);
+                    if (!key.StartsWith(prefix, PathComparison)) continue;
+                    int slash = key.IndexOf(Path.DirectorySeparatorChar, prefix.Length);
                     if (slash <= prefix.Length) continue;
                     string seg = key.Substring(prefix.Length, slash - prefix.Length);
                     int c; indexed.TryGetValue(seg, out c); indexed[seg] = c + 1;
@@ -227,12 +253,16 @@ namespace TiefseeFilterApp
         /// <summary>是不是「QQ号\nt_qq\nt_data\Pic」或其下某个月份；是的话给出 QQ 号与月份（全部月份时 month = ""）。</summary>
         private static bool ParseQqPicPath(string path, out string qq, out string month)
         {
+#if MACOS
+            return ParseMacQqPicPath(path, out qq, out month);
+#else
             qq = ""; month = "";
             if (string.IsNullOrEmpty(path)) return false;
             var m = QqPicPathRe.Match(path.Trim());
             if (!m.Success) return false;
             qq = m.Groups[1].Value; month = m.Groups[2].Success ? m.Groups[2].Value : "";
             return true;
+#endif
         }
 
         private static string QqNickOf(string qq)
@@ -258,7 +288,11 @@ namespace TiefseeFilterApp
             if (ParseQqPicPath(p, out qq, out month))
             {
                 string nick = QqNickOf(qq);
+#if MACOS
+                return new FolderFav { path = p, kind = "qq", qq = qq, name = MacQqAccountLabel(qq, nick) + " · " + (month.Length > 0 ? month : "全部月份") };
+#else
                 return new FolderFav { path = p, kind = "qq", qq = qq, name = (nick.Length > 0 ? nick + "（" + qq + "）" : "QQ " + qq) + " · " + (month.Length > 0 ? month : "全部月份") };
+#endif
             }
             string name = Path.GetFileName(p);
             if (string.IsNullOrEmpty(name)) name = p;

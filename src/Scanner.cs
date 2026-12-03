@@ -740,6 +740,9 @@ namespace TiefseeFilterApp
         private static bool IsQqLibraryFolder(string folder)
         {
             if (string.IsNullOrEmpty(folder)) return false;
+#if MACOS
+            if (ParseMacQqPicPath(folder, out _, out _)) return true;
+#endif
             string f = folder.Replace('/', '\\');
             return f.IndexOf("\\nt_qq\\", StringComparison.OrdinalIgnoreCase) >= 0 || f.IndexOf("Tencent Files", StringComparison.OrdinalIgnoreCase) >= 0;
         }

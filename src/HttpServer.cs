@@ -349,6 +349,20 @@ namespace TiefseeFilterApp
 #endif
                 if (path == "/api/pick_qqmap") { string p = PickPathOnUiThread("json", "", ""); if (!string.IsNullOrEmpty(p)) { _config.qq_map_path = p; SaveConfig(); } SendJson(ns, new Dictionary<string, object> { { "path", p } }); return; }
                 if (path == "/api/pick_qce_dir") { string p = PickPathOnUiThread("qce_dir", _config.qce_export_dir, ""); if (!string.IsNullOrEmpty(p)) { _config.qce_export_dir = p; SaveConfig(); } SendJson(ns, new Dictionary<string, object> { { "path", p } }); return; }
+#if MACOS
+                if (path == "/api/open_qce" || path == "/api/pick_qce_launcher" || path == "/api/qce/start" ||
+                    path == "/api/qce/stop" || path == "/api/qce/update" || path == "/api/qce/cancel")
+                { SendJson(ns, MacQceUnsupported()); return; }
+                if (path == "/api/qce/config") { SendJson(ns, SaveQceSettings(body)); return; }
+                if (path == "/api/qce/detect") { SendJson(ns, GetQceStatus()); return; }
+                if (path == "/api/qce/open_dir") { SendJson(ns, OpenMacPath(_config.qce_export_dir, false)); return; }
+                if (path == "/api/qce/pick_dir" || path == "/api/qce/pick_export_dir")
+                {
+                    string picked = PickPathOnUiThread("qce_dir", _config.qce_export_dir, "");
+                    SendJson(ns, new Dictionary<string, object> { { "path", picked }, { "edition", "manual" } });
+                    return;
+                }
+#else
                 if (path == "/api/pick_qce_launcher") { string p = PickPathOnUiThread("qce_launcher", "", ""); if (!string.IsNullOrEmpty(p)) { _config.qce_launcher_path = p; SaveConfig(); } SendJson(ns, new Dictionary<string, object> { { "path", p } }); return; }
                 if (path == "/api/open_qce") { SendJson(ns, OpenQceWebOrLauncher(true)); return; }
                 if (path == "/api/qce/pick_dir")
@@ -392,6 +406,7 @@ namespace TiefseeFilterApp
                     return;
                 }
                 if (path == "/api/qce/cancel") { SendJson(ns, CancelQceUpdate()); return; }
+#endif
                 if (path == "/api/sync_qce_now") { SendJson(ns, SyncQceExportDir(true)); return; }
                 if (path == "/api/save_favs")
                 {
@@ -433,7 +448,21 @@ namespace TiefseeFilterApp
                     SendJson(ns, new Dictionary<string, object> { { "ok", true } });
                     return;
                 }
+#if MACOS
+                if (path == "/api/import_qq_export")
+                {
+                    if (!body.ContainsKey("paths")) { SendJson(ns, ImportQqExportFiles()); return; }
+                    var selected = JGet(body, "paths") as System.Collections.IList;
+                    string[] files = selected?.Cast<object>().OfType<string>().ToArray();
+                    if (files == null || files.Length != selected.Count || files.Any(file =>
+                        !Path.IsPathRooted(file) || !File.Exists(file) || !ExportExts.Contains(Path.GetExtension(file))))
+                    { SendJson(ns, new Dictionary<string, object> { { "error", "请选择本机可读取的 QQ 聊天记录导出文件。" } }); return; }
+                    SendJson(ns, ImportQqExportFiles(files.Distinct(PathComparer).ToArray()));
+                    return;
+                }
+#else
                 if (path == "/api/import_qq_export") { SendJson(ns, ImportQqExportFiles()); return; }
+#endif
                 if (path == "/api/thumb_cache_clear") { SendJson(ns, ClearThumbCache()); return; }
                 if (path == "/api/star") { SendJson(ns, SetStars(GetBodyIntList(body, "ids"), GetBodyBool(body, "starred", true))); return; }
                 if (path == "/api/copy_image" || path == "/api/copy_tomato")

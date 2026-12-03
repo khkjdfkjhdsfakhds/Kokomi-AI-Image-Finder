@@ -21,15 +21,35 @@ namespace TiefseeFilterApp
     {
         private static void ParseQqJsonExport(string filePath, Dictionary<string, string> extracted)
         {
-            // QCE 导出是「每条消息一行」：逐行按 JSON 解析（不整体反序列化大文件），
-            // 同时写入旧映射（qq_map）和图片来源档案。引用里的图片按 senderUin 归属原发送者。
-            if (ParseQqJsonByLines(filePath, extracted)) return;
-            var fi = new FileInfo(filePath);
-            if (fi.Length <= 25 * 1024 * 1024)
+            // Parse a bounded ordinary JSON document first. Compact QCE exports keep all messages on one line.
+            var info = new FileInfo(filePath);
+            if (info.Length <= 25 * 1024 * 1024)
             {
-                try { WalkQqJson(NewJson().DeserializeObject(ReadFileAutoEncoding(filePath)), "", extracted); return; } catch { }
+                object document = null;
+                try { document = NewJson().DeserializeObject(ReadFileAutoEncoding(filePath)); }
+                catch { }
+                if (document != null)
+                {
+                    var source = BeginSourceImport(filePath);
+                    WalkQqJson(document, "", extracted);
+                    ImportQceJson(source, document);
+                    CommitSourceImport(source, filePath);
+                    return;
+                }
             }
-            ParseQqTextOrHtmlExport(filePath, extracted);
+            if (!ParseQqJsonByLines(filePath, extracted)) ParseQqTextOrHtmlExport(filePath, extracted);
+        }
+
+        private static void ImportQceJson(SourceImport source, object document)
+        {
+            var wrapper = document as IDictionary<string, object>;
+            SourceImportChatInfo(source, JGet(wrapper, "chatInfo") as IDictionary<string, object>);
+            var messages = document as IList ?? JGet(wrapper, "messages") as IList;
+            if (messages != null)
+            {
+                foreach (object message in messages) SourceImportMessage(source, message as IDictionary<string, object>, 0, null, 0);
+            }
+            else SourceImportMessage(source, wrapper, 0, null, 0);
         }
 
         /// <summary>逐行解析「一行一个 JSON 对象」的导出文件（行尾逗号会被忽略）。返回是否至少解析出一行。</summary>
@@ -58,14 +78,14 @@ namespace TiefseeFilterApp
                     {
                         object obj = jss.DeserializeObject(t);
                         WalkQqJson(obj, "", extracted);
-                        SourceImportMessage(src, obj as IDictionary<string, object>, 0, null, 0);
+                        ImportQceJson(src, obj);
                     }
                     catch { failed++; parsed--; }
                 }
             }
             if (parsed > 0)
             {
-                LogInfo("QQ 导出逐行解析 " + Path.GetFileName(filePath) + "：" + parsed + " 条消息" + (failed > 0 ? "，失败 " + failed : ""));
+                LogInfo("QQ 导出逐行解析 " + QceLogFile(filePath) + "：" + parsed + " 条消息" + (failed > 0 ? "，失败 " + failed : ""));
                 CommitSourceImport(src, filePath);
             }
             return parsed > 0;
@@ -73,6 +93,7 @@ namespace TiefseeFilterApp
 
         private static void ParseQqJsonlExport(string filePath, Dictionary<string, string> extracted)
         {
+            if (ParseQqJsonByLines(filePath, extracted)) return;
             var jss = NewJson();
             using (var sr = OpenReaderAutoEncoding(filePath))
             {
@@ -140,6 +161,9 @@ namespace TiefseeFilterApp
 
         private static void ParseQqTextOrHtmlExport(string filePath, Dictionary<string, string> extracted)
         {
+#if MACOS
+            ParseMacQceText(filePath, extracted);
+#else
             string currentQq = "";
             bool inScriptOrStyle = false;
             using (var sr = OpenReaderAutoEncoding(filePath))
@@ -166,6 +190,7 @@ namespace TiefseeFilterApp
                     if (!string.IsNullOrEmpty(currentQq)) ExtractImageKeysFromString(line, currentQq, extracted);
                 }
             }
+#endif
         }
 
         private static void ExtractImageKeysFromString(string text, string qq, Dictionary<string, string> extracted)
@@ -209,8 +234,7 @@ namespace TiefseeFilterApp
 
         private static string ReadFileAutoEncoding(string path)
         {
-            byte[] bytes = File.ReadAllBytes(path);
-            try { return new UTF8Encoding(false, true).GetString(bytes); } catch { return Encoding.Default.GetString(bytes); }
+            using (var reader = OpenReaderAutoEncoding(path)) return reader.ReadToEnd();
         }
 
         private static StreamReader OpenReaderAutoEncoding(string path)
@@ -222,7 +246,14 @@ namespace TiefseeFilterApp
             // 否则整份 UTF-8 文件会被误判为 GBK，中文乱码并导致约一半的行 JSON 解析失败
             int valid = TrimIncompleteUtf8Tail(sample, n);
             Encoding enc;
-            try { new UTF8Encoding(false, true).GetString(sample, 0, valid); enc = Encoding.UTF8; } catch { enc = Encoding.Default; }
+            try { new UTF8Encoding(false, true).GetString(sample, 0, valid); enc = Encoding.UTF8; } catch
+            {
+#if MACOS
+                enc = Encoding.GetEncoding(936);
+#else
+                enc = Encoding.Default;
+#endif
+            }
             return new StreamReader(path, enc, true);
         }
 

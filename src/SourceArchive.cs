@@ -42,7 +42,7 @@ namespace TiefseeFilterApp
         private static HashSet<long> _srcKeys;
         private static Dictionary<long, PersonInfo> _people;
         private static Dictionary<long, GroupInfo> _groups;
-        private static readonly Regex QceFileGroupRe = new Regex(@"^(group|friend|private|c2c)_.*_(\d{5,12})_\d{8}_\d+\.json$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex QceFileGroupRe = new Regex(@"^(group|friend|private|c2c)_(.*)_(\d{5,12})_\d{8}_\d+\.(?:jsonl?|html?|txt|csv)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly HashSet<string> ImageFileExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".jfif" };
 
         private static string SourcesTsvPath { get { return Path.Combine(DataDir, "image_sources.tsv"); } }
@@ -257,7 +257,11 @@ namespace TiefseeFilterApp
             if (m.Success)
             {
                 ctx.IsGroup = m.Groups[1].Value.Equals("group", StringComparison.OrdinalIgnoreCase);
-                if (ctx.IsGroup) long.TryParse(m.Groups[2].Value, out ctx.Group);
+                if (ctx.IsGroup)
+                {
+                    long.TryParse(m.Groups[3].Value, out ctx.Group);
+                    ctx.GroupName = m.Groups[2].Value;
+                }
             }
             return ctx;
         }
@@ -269,9 +273,9 @@ namespace TiefseeFilterApp
             string type = JStr(chatInfo, "type");
             if (type.Length > 0) ctx.IsGroup = type.Equals("group", StringComparison.OrdinalIgnoreCase);
             long g;
-            if (ctx.IsGroup && long.TryParse(JStr(chatInfo, "peerUid"), out g) && g > 0) ctx.Group = g;
+            if (ctx.IsGroup && long.TryParse(FirstNonEmpty(JStr(chatInfo, "peerUid"), JStr(chatInfo, "groupId"), JStr(chatInfo, "groupCode")), out g) && g > 0) ctx.Group = g;
             if (!ctx.IsGroup) ctx.Group = 0;
-            ctx.GroupName = JStr(chatInfo, "name");
+            ctx.GroupName = FirstNonEmpty(JStr(chatInfo, "name"), JStr(chatInfo, "groupName"), ctx.GroupName);
         }
 
         private static long ParseMsgTime(IDictionary<string, object> msg)
@@ -413,7 +417,7 @@ namespace TiefseeFilterApp
                 if ((DateTime.UtcNow - _directoriesSavedAt).TotalSeconds >= 30) SaveDirectoriesLocked();
             }
             RecordSyncFile(filePath, ctx.Messages, ctx.NewRows.Count, SourcePendingRowCount() > 0 ? "来源记录暂时没写进磁盘（会自动重试）" : null, false);
-            if (ctx.NewRows.Count > 0) LogInfo("来源档案导入 " + Path.GetFileName(filePath) + "：新增 " + ctx.NewRows.Count + " 条出现记录（" + ctx.Messages + " 条含图消息）");
+            if (ctx.NewRows.Count > 0) LogInfo("来源档案导入 " + QceLogFile(filePath) + "：新增 " + ctx.NewRows.Count + " 条出现记录（" + ctx.Messages + " 条含图消息）");
             return ctx.NewRows.Count;
         }
 
