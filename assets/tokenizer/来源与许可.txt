@@ -1,0 +1,13 @@
+这个文件夹里的两份分词表用于在右侧信息栏显示提示词的 token 数（只用来计数，不做其它用途）。
+
+clip_merges.txt.gz
+  CLIP（OpenAI）的 BPE 合并表，原文件 bpe_simple_vocab_16e6 / merges.txt。
+  许可：MIT License，Copyright (c) 2021 OpenAI。https://github.com/openai/CLIP
+  用于：Stable Diffusion / SDXL / Illustrious / Pony / NoobAI / NovelAI V3 等用 CLIP 文本编码器的模型。
+
+t5_vocab.txt.gz
+  T5 v1.1（Google）的 SentencePiece 词表（32100 个词片及分数），原文件 spiece.model / tokenizer.json。
+  许可：Apache License 2.0，Copyright Google。https://github.com/google-research/text-to-text-transfer-transformer
+  用于：NovelAI V4 / V4.5 / V5、FLUX 等用 T5 文本编码器的模型。
+
+两份都是从本机 ComfyUI 自带的 comfy/sd1_tokenizer 和 comfy/text_encoders/t5_tokenizer 转存（只改了存储格式）。
