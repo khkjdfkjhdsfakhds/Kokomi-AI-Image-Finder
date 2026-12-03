@@ -337,7 +337,16 @@ namespace TiefseeFilterApp
                 if (path == "/api/folder_favs") { SendJson(ns, SaveFolderFavs(JGet(body, "folder_favs"))); return; }
                 if (path == "/api/library_delete_preview") { SendJson(ns, PreviewLibraryDelete(GetBodyStr(body, "path", ""))); return; }
                 if (path == "/api/library_delete") { SendJson(ns, DeleteLibrary(GetBodyStr(body, "path", ""))); return; }
+#if MACOS
+                if (path == "/api/pick_tiefsee")
+                {
+                    string picked = PickPathOnUiThread("exe", "", "");
+                    SendJson(ns, string.IsNullOrEmpty(picked) ? new Dictionary<string, object> { { "path", "" } } : SetTiefseePath(picked));
+                    return;
+                }
+#else
                 if (path == "/api/pick_tiefsee") { string p = PickPathOnUiThread("exe", "", ""); if (!string.IsNullOrEmpty(p)) { _config.tiefsee_exe = p; SaveConfig(); } SendJson(ns, new Dictionary<string, object> { { "path", p } }); return; }
+#endif
                 if (path == "/api/pick_qqmap") { string p = PickPathOnUiThread("json", "", ""); if (!string.IsNullOrEmpty(p)) { _config.qq_map_path = p; SaveConfig(); } SendJson(ns, new Dictionary<string, object> { { "path", p } }); return; }
                 if (path == "/api/pick_qce_dir") { string p = PickPathOnUiThread("qce_dir", _config.qce_export_dir, ""); if (!string.IsNullOrEmpty(p)) { _config.qce_export_dir = p; SaveConfig(); } SendJson(ns, new Dictionary<string, object> { { "path", p } }); return; }
                 if (path == "/api/pick_qce_launcher") { string p = PickPathOnUiThread("qce_launcher", "", ""); if (!string.IsNullOrEmpty(p)) { _config.qce_launcher_path = p; SaveConfig(); } SendJson(ns, new Dictionary<string, object> { { "path", p } }); return; }

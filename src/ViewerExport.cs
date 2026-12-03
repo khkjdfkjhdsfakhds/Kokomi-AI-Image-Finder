@@ -12,6 +12,7 @@ namespace TiefseeFilterApp
 {
     internal static partial class Program
     {
+#if !MACOS
         // 硬链接建不了（exFAT / 网络盘 / 退到系统盘临时目录）时最多复制这么多张，避免一下复制几万张原图（审查 D12）
         private const int MaxViewerCopyFallback = 300;
 
@@ -98,10 +99,6 @@ namespace TiefseeFilterApp
 
         private static bool LaunchViewer(string filePath, bool useTiefsee)
         {
-#if MACOS
-            MacOpen(filePath);
-            return false;
-#else
             string exe = useTiefsee ? (EnsureTiefseeExe() ?? "") : ""; // 还没绑定时先自动找一次（v2.3）
             if (useTiefsee && !string.IsNullOrEmpty(exe) && File.Exists(exe))
             {
@@ -116,9 +113,9 @@ namespace TiefseeFilterApp
             }
             Process.Start(new ProcessStartInfo(filePath) { UseShellExecute = true });
             return false;
-#endif
         }
 
+#endif
         private static string SanitizeFileName(string name)
         {
             foreach (char c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '_');

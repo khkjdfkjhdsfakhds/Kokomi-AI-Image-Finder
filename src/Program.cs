@@ -109,7 +109,9 @@ namespace TiefseeFilterApp
         }
 
         private static Dictionary<string, int> _stats = NewEmptyStats();
+#if !MACOS
         private static readonly HashSet<string> _createdViewRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+#endif
 
         private static FileSystemWatcher _imgWatcher;
         private static readonly ConcurrentDictionary<string, DateTime> _pendingImages = new ConcurrentDictionary<string, DateTime>(PathComparer);
@@ -163,8 +165,8 @@ namespace TiefseeFilterApp
         private static void StartupBackgroundWork()
         {
             try { RunAutoBackup(); } catch (Exception ex) { LogError("自动备份", ex); }
-            try { CleanupLeftoverViewDirsOnStartup(); } catch (Exception ex) { LogError("清理翻看队列", ex); }
 #if !MACOS
+            try { CleanupLeftoverViewDirsOnStartup(); } catch (Exception ex) { LogError("清理翻看队列", ex); }
             CleanupDropDir(); // 上次拖进网页查看的临时图片
 #endif
             try
@@ -254,14 +256,13 @@ namespace TiefseeFilterApp
             if (!got) LogWarn("退出时等待" + what + "写入超时（" + timeoutMs + " ms），直接退出");
         }
 
+#if !MACOS
         /// <summary>清理「Tiefsee 翻看」硬链接队列。budgetMs &gt; 0 时最多花这么久（退出时用），没删完的留给下次启动。</summary>
         private static void CleanupViewDirs(int budgetMs)
         {
             List<string> roots;
             lock (_createdViewRoots) { roots = new List<string>(_createdViewRoots); }
-#if !MACOS
             roots.Add(Path.Combine(Path.GetTempPath(), "TiefseeFilterView"));
-#endif
             var sw = Stopwatch.StartNew();
             var pending = new List<string>();
             foreach (string root in roots)
@@ -354,7 +355,6 @@ namespace TiefseeFilterApp
             catch { return !Directory.Exists(dir); }
         }
 
-#if !MACOS
         /// <summary>托盘图标：编译时嵌入的 assets\app.ico（按系统小图标尺寸取最合适的一帧），缺失时退回系统默认图标。</summary>
         private static Icon LoadAppIcon()
         {
