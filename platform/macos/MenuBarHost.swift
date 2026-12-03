@@ -87,14 +87,17 @@ final class MenuBarHost: NSObject, NSApplicationDelegate {
     private func receivedOutput(_ chunk: Data) {
         guard webURL == nil else { return }
         output += String(decoding: chunk, as: UTF8.self)
-        guard let end = output.firstIndex(of: "\n") else { return }
-        let line = output[..<end].trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: line), url.scheme == "http", url.host == "127.0.0.1",
-              let port = url.port, (1...65535).contains(port) else { return }
-        webURL = url
-        webItem?.isEnabled = true
-        statusItem?.button?.toolTip = "扣扣米原图检索器 · 运行中"
-        if openOnReady { openWeb() }
+        while let end = output.firstIndex(of: "\n") {
+            let line = output[..<end].trimmingCharacters(in: .whitespacesAndNewlines)
+            output.removeSubrange(...end)
+            guard let url = URL(string: line), url.scheme == "http", url.host == "127.0.0.1",
+                  let port = url.port, (1...65535).contains(port) else { continue }
+            webURL = url
+            webItem?.isEnabled = true
+            statusItem?.button?.toolTip = "扣扣米原图检索器 · 运行中"
+            if openOnReady { openWeb() }
+            return
+        }
     }
 
     @objc private func openWeb() {
@@ -125,6 +128,9 @@ final class MenuBarHost: NSObject, NSApplicationDelegate {
     }
 
     private func backendDidExit(status: Int32) {
+        stdout.fileHandleForReading.readabilityHandler = nil
+        let remaining = stdout.fileHandleForReading.readDataToEndOfFile()
+        if !remaining.isEmpty { receivedOutput(remaining) }
         if terminationPending || status == 0 {
             // A healthy existing instance serves the URL when this launch is a duplicate.
             DispatchQueue.main.async { NSApp.terminate(nil) }

@@ -154,6 +154,7 @@ internal static partial class Program
             }
             Directory.Delete(session);
             try { Directory.Delete(owner); } catch (IOException) { }
+            try { Directory.Delete(container); } catch (IOException) { }
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

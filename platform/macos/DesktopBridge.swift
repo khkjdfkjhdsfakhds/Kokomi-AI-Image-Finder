@@ -50,7 +50,8 @@ func pick(_ mode: String, initialDirectory: String, title: String) throws {
         }
         RunLoop.main.add(timer, forMode: .modalPanel)
     } else {
-        app.activate()
+        NSRunningApplication.current.activate(options: [.activateAllWindows])
+        panel.orderFrontRegardless()
     }
     let response = panel.runModal()
     try writeJSON(["paths": response == .OK ? panel.urls.map(\.path) : [],
