@@ -36,7 +36,7 @@
 
 每张图都标出**来源和模型**：自动识别 **NovelAI、ComfyUI、WebUI（A1111 / Forge）** 和 API 生图，可以按来源、模型系列（「NAI V5 全部」「Illustrious」「FLUX」……）、时间、文件夹筛选。
 
-不看文件扩展名，按文件内容识别：`.jpg` 里装的 PNG、**藏在像素里的 NovelAI 元数据**（隐写）都能读出来。
+不看文件扩展名，按文件内容识别：`.jpg` 里装的 PNG、**藏在像素里的 NovelAI 元数据**（隐写）都能读出来。来源下拉里还能只看**动图**（GIF / WebP，同样按文件内容识别，QQ 改成 `.jpg` 的也认得）。
 
 ![卡片上标出来源和模型](docs/images/grid.png)
 
