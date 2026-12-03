@@ -151,7 +151,8 @@ namespace TiefseeFilterApp
                     if (!File.Exists(rec.path)) { failCount++; continue; }
                     string srcDir = Path.GetFullPath(Path.GetDirectoryName(rec.path) ?? "").TrimEnd('\\', '/');
                     if (srcDir.Equals(normTarget, StringComparison.OrdinalIgnoreCase)) { skipCount++; continue; }
-                    string dstPath = GetUniqueDestPath(targetDir, rec.name);
+                    // 复制出去时按真实格式改正扩展名（QQ 把 GIF 动图存成 .jpg）；移动保留原名（撤销移动按原路径搬回）
+                    string dstPath = GetUniqueDestPath(targetDir, isMove ? rec.name : RealFileName(rec));
                     try
                     {
                         if (isMove)

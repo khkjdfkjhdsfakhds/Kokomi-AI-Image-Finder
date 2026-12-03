@@ -48,7 +48,8 @@ namespace TiefseeFilterApp
         private static readonly string DefaultQceBaseDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".qq-chat-exporter");
         private static readonly string DefaultQceExportsDir = Path.Combine(DefaultQceBaseDir, "exports");
 
-        private static readonly HashSet<string> ImageExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".png", ".jpg", ".jpeg", ".webp", ".jfif" };
+        // v1.3 起加上 .gif：普通文件夹里扩展名就是 .gif 的动图也能收进图库（「动图」筛选才完整）；QQ 改成 .jpg 的动图本来就在
+        private static readonly HashSet<string> ImageExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".png", ".jpg", ".jpeg", ".webp", ".jfif", ".gif" };
         private static readonly HashSet<string> ExportExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".json", ".jsonl", ".html", ".htm", ".txt", ".csv" };
 
         private static readonly Regex QqExplicitRe = new Regex(@"(?:qq[_\-]?|[\[\(])([1-9]\d{4,10})(?:[\]\)_\-\.])", RegexOptions.Compiled | RegexOptions.IgnoreCase);

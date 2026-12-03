@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -111,7 +111,8 @@ namespace TiefseeFilterApp
                 try
                 {
                     todo.Sort((a, b) => b.mtime.CompareTo(a.mtime)); // 最新的先识别
-                    LogInfo("动图识别：开始在后台检查 " + todo.Count + " 张图（已识别 " + _animDone + " 张）");
+                    bool logIt = todo.Count >= 20; // 新图监控每收一两张就会跑一次：少量的不写日志，免得刷屏
+                    if (logIt) LogInfo("动图识别：开始在后台检查 " + todo.Count + " 张图（已识别 " + _animDone + " 张）");
                     for (int i = 0; i < todo.Count; i++)
                     {
                         if (my != _animToken || !_running) break;
@@ -134,7 +135,7 @@ namespace TiefseeFilterApp
                         }
                         if ((i & 63) == 63) Thread.Sleep(1); // 给前台读图留点余地
                     }
-                    LogInfo("动图识别：这次检查了 " + checkedNow + " 张，找到 " + found + " 张动图，用时 " + sw.Elapsed.TotalSeconds.ToString("F0") + " 秒" + (checkedNow < todo.Count ? "（中途停下，之后接着识别）" : ""));
+                    if (logIt) LogInfo("动图识别：这次检查了 " + checkedNow + " 张，找到 " + found + " 张动图，用时 " + sw.Elapsed.TotalSeconds.ToString("F0") + " 秒" + (checkedNow < todo.Count ? "（中途停下，之后接着识别）" : ""));
                 }
                 finally
                 {

@@ -38,6 +38,7 @@ namespace TiefseeFilterApp
                 if (!Directory.Exists(DropDir)) return;
                 foreach (string f in Directory.GetFiles(DropDir, "drop_*")) { try { File.Delete(f); } catch { } }
                 if (Directory.Exists(TomatoOutDir)) foreach (string f in Directory.GetFiles(TomatoOutDir, "*.png")) { try { File.Delete(f); } catch { } } // 「复制混淆图」和混淆图还原后留下的
+                if (Directory.Exists(CopyTempDir)) foreach (string f in Directory.GetFiles(CopyTempDir)) { try { File.Delete(f); } catch { } } // 「复制图片」时改正扩展名的副本
             }
             catch { }
         }

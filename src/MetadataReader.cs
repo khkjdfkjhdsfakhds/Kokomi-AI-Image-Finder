@@ -532,8 +532,13 @@ namespace TiefseeFilterApp
                 if (bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47) return "image/png";
                 if (bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46 && bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50) return "image/webp";
                 if (bytes[0] == 0xFF && bytes[1] == 0xD8) return "image/jpeg";
+                // GIF（QQ 常把动图存成 .jpg）、BMP：拖出 / 另存 / 复制时据此把扩展名改回来
+                if (bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8') return "image/gif";
+                if (bytes[0] == 'B' && bytes[1] == 'M') return "image/bmp";
             }
             string ext = (Path.GetExtension(filePath) ?? "").ToLowerInvariant();
+            if (ext == ".gif") return "image/gif";
+            if (ext == ".bmp") return "image/bmp";
             return ext == ".png" ? "image/png" : (ext == ".webp" ? "image/webp" : "image/jpeg");
         }
     }
