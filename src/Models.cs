@@ -1,0 +1,154 @@
+﻿using System;
+using System.Collections;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+
+namespace TiefseeFilterApp
+{
+    public class QqFavorite
+    {
+        public string qq = "";
+        public string note = "";
+    }
+
+    /// <summary>图库收藏（v2.1，2026-12-03）：顶栏路径框右边的收藏下拉。kind = qq（QQ 聊天图片，qq = QQ 号）/ folder（普通图片文件夹）。</summary>
+    public class FolderFav
+    {
+        public string path = "";
+        public string name = "";
+        public string kind = "folder";
+        public string qq = "";
+    }
+
+    public class AppConfig
+    {
+        public string tiefsee_exe = "";
+        public bool use_tiefsee = true;
+        public int page_size = 100;
+        public int grid_cols = 0;
+        public string last_folder = "";
+        public string qq_map_path = "";
+        public string qce_export_dir = "";
+        public string qce_launcher_path = "";
+        public bool auto_sync_qce = true;
+        public bool auto_watch_images = true;
+        public bool fast_alpha_only = true;
+        public bool dedupe_ori_thumb = true;
+        public List<QqFavorite> fav_qqs = new List<QqFavorite>();
+        // 新增字段（2026-12）：旧版 exe 读取时会忽略未知字段，向后兼容
+        // （目录书签 folder_bookmarks 已于 2026-12-01 按用户要求移除，旧配置里的该字段读取时会被忽略）
+        public int thumb_cache_limit_mb = 2048; // 缩略图缓存上限（MB），0 = 不限
+        // QCE 集成（2026-12）
+        public string qce_dir = "";                                   // QCE 所在目录（自动识别 Framework / Shell 版）
+        public List<string> qce_export_groups = new List<string>();   // 「一键更新」要导出的群号
+        public bool qce_groups_set = false;                           // 用户在设置里保存过群列表；false 时默认用来源档案里已知的群
+        public int qce_new_group_days = 30;                           // 从未导出过的群首次导出最近多少天（0 = 全部历史）
+        public bool qce_auto_close = false;                           // 一键更新完成后自动关闭 QCE（Framework 版会恢复普通 QQ）
+        // 实验功能（v3.1，审查 A1）：让检索器自动开关 QCE / 一键更新（会结束并重启 QQ）。null = 旧配置：载入时按「之前设置过 QCE 目录」决定，之后固定
+        public bool? qce_auto_control = null;
+        // 检查更新（v3.2）：启动后读 GitHub 上的最新版本号；skip_update_version = 用户选了「这个版本不再提示」的版本
+        public bool auto_check_update = true;
+        public bool sim_index = true;           // 后台给图片算相似图指纹（SimIndex.cs）；false = 不在后台算，只在找相似图时当场算目标那一张
+        public string skip_update_version = "";
+        // 2026-12-02：启动时就在后台载入上次的图库（打开网页即可用），需要记住上次扫描的两个选项
+        public bool last_recursive = true;
+        public bool last_stealth = true;
+        // 提示词中文翻译（2026-12-02，审查功能建议 15）：「英文标签 → 中文」词典文件的位置；运行时读取，不复制进程序目录
+        // 图库收藏（v2.1）：QQ 号 / 图片文件夹，方便切换；首次打开的引导只在 last_folder 和收藏都为空时出现
+        public List<FolderFav> folder_favs = new List<FolderFav>();
+    }
+
+    /// <summary>前端筛选条件（/api/query、连续翻页、批量导出共用）。</summary>
+    public class FilterSpec
+    {
+        public string source = "all";
+        public string prompt = "";
+        public string prompt_scope = "pos"; // 搜索范围：pos 只搜正向（默认）/ neg 只搜负向 / all 全部（2026-12-02，审查 S5）
+        public List<int> only_ids = new List<int>(); // 非空时只看这些记录（「只看已勾选」）
+        public List<int> keep_ids = new List<int>(); // 只看星标时：这次刚取消星标、但还要留在列表里的图（退出只看星标后才消失，v2.8）
+        public string qq = "";
+        public string model = "";     // 精确匹配（忽略大小写）；"__none__" = 有 AI 来源但未识别出模型名（旧参数，界面已改用 family）
+        public string family = "";    // 模型系列（ModelFamily.cs，如「NAI V5 Full」「Anima」）；"__none__" = 未识别出模型名
+        public string origin = "all"; // all / ori / thumb / other
+        public string sort = "new";   // new / old / size_desc / size_asc / star_new / star_old（按加星标时间，v2.7）
+        public bool fav_only = false; // 仅看已收藏 QQ
+        public bool starred_only = false; // 仅看星标图片
+        public string date_from = ""; // 本地日期 yyyy-MM-dd（含当天），空 = 不限
+        public string date_to = "";   // 本地日期 yyyy-MM-dd（含当天），空 = 不限
+        public string group = "";     // 群号：图片在该群出现过；"unknown" = 来源档案里没有记录；空 = 不限
+        public string subdir = "";    // 子文件夹（相对当前图库目录，含它下面的子文件夹）；"." = 只看最外层；空 = 不限（v2.2，非 QQ 图库用）
+        public int similar_to = -1;   // 找相似图：目标图 id（图库里的或拖入查看的）；设了就忽略其它筛选条件，按相似度排序
+        public string similar_level = "normal"; // strict / normal / loose
+        public string similar_scope = "all";    // all = 「已有图库」里的全部图片（默认）/ current = 只在当前图库
+        public int similar_threshold = 90;      // 相似度下限（百分比，50~100）
+        public bool similar_rot = true;         // 也找旋转过 90° / 180° / 270° 的
+        public bool similar_flip = true;        // 也找左右 / 上下翻转过的
+    }
+
+    public class ImageRecord
+    {
+        public int id;
+        public string path = "";
+        public string name = "";
+        public string source = "none";
+        public string model = "";
+        public string model_lower = "";
+        public string prompt = "";
+        public string prompt_lower = "";   // 搜索用小写文本：正向在前，若有负向则以 \u0001 分隔接在后面（见 BuildSearchLower）
+        public int neg_start = -1;         // prompt_lower 中负向部分的起点；-1 = 没有可识别的负向
+        public string sender_qq = "";
+        public string origin_tag = "";
+        public long mtime;
+        public long size;
+        // 来源档案补充（不进缓存，每次载入时按档案计算）
+        public string md5 = "";          // NTQQ 文件名里的 32 位 MD5
+        public string sender_name = "";  // 群名片优先，其次 QQ 昵称
+        public long group_id = -1;       // 首发所在群；-1 = 档案里没有记录（来源未知）；0 = 私聊
+        public string source_kind = "";  // d 直接发送 / f 合并转发原作者 / q 被引用的原发送者 / legacy 旧映射 / 空 = 无
+        // 相似图指纹（不进缓存，存在 image_hashes.tsv；internal = 不会被序列化）
+        internal ulong simP, simD;
+        internal bool simHashed, simFailed;
+    }
+
+    public class CacheEntry
+    {
+        public string p = "";
+        public long t;
+        public long s;
+        public int v;
+        public int mv;
+        public string src = "none";
+        public string mdl = "";
+        public string pr = "";
+        public string qq = "";
+        // 只在内存里（v3.4）：整理好的搜索用小写文本，下次用这条缓存建记录时直接拿来用（不写进缓存文件）
+        internal string lowerFor;     // 算 lower 时用的 pr（同一个字符串对象才算命中）
+        internal string lower;
+        internal int negStart;
+    }
+
+    public class MetaResult
+    {
+        public string Source = "none";
+        public string Model = "";
+        public string Prompt = "";
+        public Dictionary<string, string> Chunks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        /// <summary>文件打不开 / 读到一半出错（被占用、正在写入、权限）。为 true 时调用方不得把结果写进缓存，也不得覆盖已有记录（审查 D9）。</summary>
+        public bool ReadFailed = false;
+    }
+}
