@@ -77,7 +77,7 @@
 
 ## 下载与安装
 
-1. 到 **[Releases](https://github.com/kokomichanchan/Kokomi-AI-Image-Finder/releases/latest)** 下载最新的 `扣扣米原图检索器_安装升级_v版本号.exe`。
+1. 到 **[Releases](https://github.com/kokomichanchan/Kokomi-AI-Image-Finder/releases/latest)** 下载最新的 `Kokomi-AI-Image-Finder-Setup-v版本号.exe`（安装 / 升级程序）。
 2. 双击运行，选择安装位置（默认 `%LOCALAPPDATA%\Programs\扣扣米原图检索器`，可以改），点「安装」。
 3. 桌面和开始菜单会出现「扣扣米原图检索器」快捷方式。
 
