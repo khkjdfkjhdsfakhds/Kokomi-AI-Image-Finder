@@ -1,0 +1,31 @@
+# 编译输出
+obj/
+发布/
+*.exe
+*.exe.bak
+*.exe.new
+
+# 运行数据（每个人自己电脑上的图库索引、配置、星标、聊天记录档案等，不要提交）
+tiefsee_filter_*
+image_sources.tsv
+image_stars.json
+image_hashes.tsv
+tomato_checked.tsv
+qq_map.json
+qq_people.json
+qq_groups.json
+qce_synced_files.json
+qce_export_state.json
+last_move_undo.json
+*.bak
+*.tmp
+*.corrupt-*
+thumb_cache/
+backup/
+backup_auto/
+运行日志.log*
+tiefsee_filter.log*
+
+# 开发用的本地文件
+CLAUDE.md
+legacy/
