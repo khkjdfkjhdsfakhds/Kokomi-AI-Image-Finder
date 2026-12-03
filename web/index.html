@@ -1197,8 +1197,56 @@ function layoutMasonry() {
   // ② 统一读高度，再统一写跨行数（读写分开，避免反复重排）
   const hs = kids.map(el => el.getBoundingClientRect().height);
   kids.forEach((el, i) => { el.style.gridRowEnd = 'span ' + Math.max(1, Math.ceil((hs[i] + gap) / MASONRY_ROW)); });
+  if (scrollKeep) {
+    const w = document.querySelector('.gallery-wrap');
+    // 过了时间，或滚动位置被别的操作改过（用户拖滚动条、翻页、回到顶部等）：不再对齐
+    if (!w || Date.now() > scrollKeep.until || Math.abs(w.scrollTop - scrollKeep.top) > 2) scrollKeep = null;
+    else { applyScrollAnchor(scrollKeep.a); scrollKeep.top = w.scrollTop; }
+  }
 }
+
+// ===== 新图自动刷新时保持滚动位置：不跳回顶部，新图插在前面，正在看的图留在原来的屏幕位置 =====
+// 以前整页重画时，瀑布流的卡片在算出高度前全是 2px，网格被压扁、滚动条被挤回最上面；方格里则是整页往后挪一格。
+let scrollKeep = null; // { a: 锚点, until: 时间 }：瀑布流里新卡片的缩略图加载完高度才定，几秒内每次重排都再对齐
+function captureScrollAnchor() {
+  const wrap = document.querySelector('.gallery-wrap'), grid = $('grid');
+  if (!wrap || !grid) return null;
+  if (wrap.scrollTop < 8) return { atTop: true }; // 本来就在最上面：留在最上面，新图直接出现在第一个
+  const wt = wrap.getBoundingClientRect().top, anchors = [];
+  for (const el of grid.querySelectorAll('.card')) {
+    const r = el.getBoundingClientRect();
+    if (r.bottom <= wt + 1) continue; // 已经滚出视野上方的不算
+    anchors.push({ id: el.dataset.id, off: r.top - wt });
+    if (anchors.length >= 8) break; // 记几张备用：第一张被挤到下一页或删掉时用后面的
+  }
+  return anchors.length ? { anchors } : null;
+}
+function applyScrollAnchor(a) {
+  const wrap = document.querySelector('.gallery-wrap'), grid = $('grid');
+  if (!a || !wrap || !grid) return;
+  if (a.atTop) { wrap.scrollTop = 0; return; }
+  const wt = wrap.getBoundingClientRect().top;
+  for (const k of a.anchors) {
+    const el = grid.querySelector(`.card[data-id='${k.id}']`);
+    if (!el) continue;
+    const d = (el.getBoundingClientRect().top - wt) - k.off;
+    if (Math.abs(d) >= 1) wrap.scrollTop += d;
+    return;
+  }
+}
+function keepScrollAfterRender(a) {
+  scrollKeep = null; // 普通的重画（换筛选、翻页）也会结束上一次的对齐
+  if (!a) return;
+  applyScrollAnchor(a);
+  const w = document.querySelector('.gallery-wrap');
+  if (isMasonry() && w) scrollKeep = { a, until: Date.now() + 5000, top: w.scrollTop };
+}
+function stopScrollKeep() { scrollKeep = null; } // 用户自己滚动 / 点击 / 按键后不再替他对齐
+
 function initMasonry() {
+  const wrap = document.querySelector('.gallery-wrap');
+  if (wrap) ['wheel', 'touchstart', 'mousedown'].forEach(ev => wrap.addEventListener(ev, stopScrollKeep, { passive: true }));
+  document.addEventListener('keydown', stopScrollKeep, true);
   const grid = document.getElementById('grid');
   grid.addEventListener('load', e => { if (e.target.tagName === 'IMG' && !e.target.classList.contains('drag-src')) scheduleMasonry(); }, true);
   if (window.ResizeObserver) new ResizeObserver(entries => {
@@ -1536,7 +1584,7 @@ async function bgSyncCheck() {
         // 只是监控收录了新图、且用户选了「先提示」：不打乱正在看的页面，在网格上方提示「有 N 张新图」（审查功能建议 8）
         watchPendingAdded += Math.max(0, added); watchPendingChanges += watchDelta;
         renderNoticeBar();
-      } else if (!pageDragging) { sourceCache.clear(); await runQuery(); }
+      } else if (!pageDragging) { sourceCache.clear(); await runQuery({ keepScroll: true }); } // 保持滚动位置，新图插在前面
       else lastDataVersion = st.version - 1; // 正在拖图：等拖完再刷新，免得拖到一半网格被重建（审查 F8）
     }
     refreshThumbCacheInfo();
@@ -1553,7 +1601,7 @@ function setWatchAuto(on) { $('chkWatchAuto').checked = on; onWatchAutoChange();
 function onWatchAutoChange() {
   const on = $('chkWatchAuto').checked;
   lsSet('tf_watch_auto', on ? '1' : '0');
-  if (on && watchPendingChanges) { dismissNotice(); sourceCache.clear(); runQuery(); } // 切到直接显示：把已经提示过的新图马上显示出来（停在当前页）
+  if (on && watchPendingChanges) { dismissNotice(); sourceCache.clear(); runQuery({ keepScroll: true }); } // 切到直接显示：把已经提示过的新图马上显示出来（停在当前页）
   toast(on ? '新收录的图会直接出现在列表里' : '新图到来时先在上方提示，点一下再刷新', 'ok', { timeout: 2500 });
 }
 function applyNotice() { watchPendingAdded = 0; watchPendingChanges = 0; renderNoticeBar(); sourceCache.clear(); currentPage = 1; runQuery(); document.querySelector('.gallery-wrap').scrollTop = 0; }
@@ -2228,15 +2276,20 @@ async function runQuery(opts) {
   }
   setStatus(formatStatusCount(totalMatched));
   renderSimilarBar(res.similar || null);
-  renderGrid();
+  renderGrid(opts);
   updateBrowseTips();
   saveLastState();
   if (watchPendingChanges && currentPage === 1) dismissNotice(); // 已经刷新到第一页，新图已在眼前
   return res;
 }
 
-function renderGrid() {
+function renderGrid(opts) {
+  opts = opts || {};
   const grid = $('grid'), empty = $('emptyHint'), pager = $('pager');
+  // keepScroll（新图自动刷新）：记下正在看的位置；瀑布流里已有的卡片沿用原来的跨行数和比例，重画时不会先被压扁
+  const anchor = opts.keepScroll ? captureScrollAnchor() : null;
+  const prevBox = {};
+  if (opts.keepScroll && isMasonry()) grid.querySelectorAll('.card').forEach(el => { const tb = el.querySelector('.thumb-box'); prevBox[el.dataset.id] = { span: el.style.gridRowEnd || '', ar: (tb && tb.dataset.ar) || '' }; });
   $('selBar').style.display = checkedIds.size > 0 ? 'flex' : 'none'; // 只有勾选了图片才显示，平时把空间让给图片
   if (currentItems.length === 0) {
     grid.innerHTML = ''; empty.style.display = 'block'; pager.style.display = 'none';
@@ -2265,7 +2318,10 @@ function renderGrid() {
     const tomatoBadge = simBadge + (it.tomato ? `<span class='tomato-badge' title='小番茄混淆图：显示的是自动还原后的样子（原文件没有改动）'>混淆图</span>` : '');
     const oriBadge = tomatoBadge + (it.origin_tag === 'ori' ?`<span class='ori-badge is-ori' title='来自 Ori 原图目录'>Ori</span>` : (it.origin_tag === 'thumb' ? `<span class='ori-badge' title='来自 Thumb 缩略图目录（这张图在 Ori 里没有，用 Thumb 里的副本）'>Thumb</span>` : ''));
     const modelTip = esc(it.model) + (it.family ? '&#10;点击筛选同系列：' + esc(it.family) : '');
-    return sep + `<div class='card ${selectedItem && selectedItem.id === it.id ? 'active' : ''} ${checkedIds.has(it.id) ? 'checked' : ''} ${starOnly && !it.starred ? 'unstarred' : ''} ${it.is_target ? 'sim-target' : ''}' data-id='${it.id}' draggable='true' onclick='onCardClick(event, ${idx}, this)' ondblclick='onCardDblClick(event, ${idx}, this)'><div class='thumb-box'><img src='${thumbUrl(it)}' loading='lazy' alt='' draggable='false' /><span class='sel-box' title='勾选 / 取消勾选' onclick='onSelBoxClick(event, ${idx})'></span><span class='star-badge ${it.starred ? 'on' : ''}' title='星标 / 取消星标' onclick='event.stopPropagation();toggleStarIdx(${idx})'>${ico('star')}</span><span class='badge b-${esc(it.source)}'>${SOURCE_LABEL[it.source] || esc(it.source)}</span>${oriBadge}${it.sender_qq ? `<span class='qq-badge ${fav ? 'is-fav' : ''}' title='${esc(qqTip)}' onclick='event.stopPropagation();filterByCardQq(${idx})'>${fav ? ico('pin', 'sm') : ''}${esc(senderLabel(it))}</span>` : ''}</div><div class='card-foot' title='${esc(it.path)}'>${esc(it.name)}</div>${it.lib ? `<div class='card-lib' title='这张图在图库「${esc(it.lib)}」里（不是现在打开的图库）'>${ico('folder', 'sm')}<span>${esc(it.lib)}</span></div>` : ''}${it.model ? `<div class='card-model' title='${modelTip}' onclick='event.stopPropagation();filterByCardModel(${idx})'>${ico('cube', 'sm')}<span>${esc(it.model)}</span></div>` : ''}</div>`;
+    const pb = prevBox[it.id];
+    const cardStyle = pb && /^span \d+$/.test(pb.span) ? ` style='grid-row-end:${pb.span}'` : '';
+    const boxAttr = pb && /^[\d.]+$/.test(pb.ar) ? ` style='--ar:${pb.ar}' data-ar='${pb.ar}'` : '';
+    return sep + `<div class='card ${selectedItem && selectedItem.id === it.id ? 'active' : ''} ${checkedIds.has(it.id) ? 'checked' : ''} ${starOnly && !it.starred ? 'unstarred' : ''} ${it.is_target ? 'sim-target' : ''}' data-id='${it.id}'${cardStyle} draggable='true' onclick='onCardClick(event, ${idx}, this)' ondblclick='onCardDblClick(event, ${idx}, this)'><div class='thumb-box'${boxAttr}><img src='${thumbUrl(it)}' loading='lazy' alt='' draggable='false' /><span class='sel-box' title='勾选 / 取消勾选' onclick='onSelBoxClick(event, ${idx})'></span><span class='star-badge ${it.starred ? 'on' : ''}' title='星标 / 取消星标' onclick='event.stopPropagation();toggleStarIdx(${idx})'>${ico('star')}</span><span class='badge b-${esc(it.source)}'>${SOURCE_LABEL[it.source] || esc(it.source)}</span>${oriBadge}${it.sender_qq ? `<span class='qq-badge ${fav ? 'is-fav' : ''}' title='${esc(qqTip)}' onclick='event.stopPropagation();filterByCardQq(${idx})'>${fav ? ico('pin', 'sm') : ''}${esc(senderLabel(it))}</span>` : ''}</div><div class='card-foot' title='${esc(it.path)}'>${esc(it.name)}</div>${it.lib ? `<div class='card-lib' title='这张图在图库「${esc(it.lib)}」里（不是现在打开的图库）'>${ico('folder', 'sm')}<span>${esc(it.lib)}</span></div>` : ''}${it.model ? `<div class='card-model' title='${modelTip}' onclick='event.stopPropagation();filterByCardModel(${idx})'>${ico('cube', 'sm')}<span>${esc(it.model)}</span></div>` : ''}</div>`;
   }).join('');
   const totalPages = Math.max(1, Math.ceil(totalMatched / pageSize));
   pager.style.display = totalPages > 1 ? 'flex' : 'none';
@@ -2275,6 +2331,7 @@ function renderGrid() {
   $('jumpDate').disabled = !(sortVal2 === 'new' || sortVal2 === 'old');
   refreshCheckedUI();
   if (isMasonry()) layoutMasonry();
+  keepScrollAfterRender(anchor);
 }
 // 双击卡片看大图；双击落在勾选框 / 星标 / 发送者 / 模型名上时不算（快速点两下勾选框以前会弹出大图，审查 F7）
 function onCardDblClick(e, idx, el) {
