@@ -164,7 +164,9 @@ namespace TiefseeFilterApp
         {
             try { RunAutoBackup(); } catch (Exception ex) { LogError("自动备份", ex); }
             try { CleanupLeftoverViewDirsOnStartup(); } catch (Exception ex) { LogError("清理翻看队列", ex); }
+#if !MACOS
             CleanupDropDir(); // 上次拖进网页查看的临时图片
+#endif
             try
             {
                 string folder = (_config.last_folder ?? "").Trim();
@@ -390,6 +392,9 @@ namespace TiefseeFilterApp
             if (Interlocked.Exchange(ref _shutdownStarted, 1) == 1) return;
             LogInfo("收到退出请求，正在关闭");
             _running = false;
+#if MACOS
+            StopDesktopProcesses();
+#endif
 #if !MACOS
             // 先把托盘图标去掉（v3.3）：后面等数据写完最多要几秒，部署脚本 / 安装包等不及会强制结束进程，
             // 那样托盘里会留下一个已经退出的旧版本图标（要鼠标移上去才消失）

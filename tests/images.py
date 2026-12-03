@@ -178,7 +178,7 @@ def test(binary):
 
             # The image is generated before it is handed to the native pasteboard adapter.
             request(url, "/api/copy_tomato", {"id": records["alpha.png"]["id"]})
-            generated, = (data / "drop_cache/scrambled").glob("*.png")
+            generated, = (data / "drop_cache/scrambled").rglob("*.png")
             assert Image.open(generated).tobytes() == Image.open(a / "scrambled.png").tobytes()
             assert drop(url, generated)["untomato"]
             print("PASS generated Tomato PNG matches independent Hilbert reference")

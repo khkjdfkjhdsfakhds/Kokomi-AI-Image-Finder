@@ -62,7 +62,10 @@ namespace TiefseeFilterApp
 
         private static bool IsTomatoCandidate(ImageRecord r)
         {
-            if (r == null || r.source != "none" || r.size < 30 * 1024 || r.origin_tag == "drop") return false;
+            if (r == null || r.source != "none" || r.origin_tag == "drop") return false;
+#if !MACOS
+            if (r.size < 30 * 1024) return false;
+#endif
             return !r.path.EndsWith(".gif", StringComparison.OrdinalIgnoreCase);
         }
 
@@ -243,11 +246,20 @@ namespace TiefseeFilterApp
         {
             byte[] png = GetTomatoRestoredPng(r);
             if (png == null) return null;
-            Directory.CreateDirectory(TomatoOutDir);
+#if MACOS
+            string directory = Path.Combine(TomatoOutDir, r.id.ToString());
+#else
+            string directory = TomatoOutDir;
+#endif
+            Directory.CreateDirectory(directory);
             string stem = Path.GetFileNameWithoutExtension(string.IsNullOrEmpty(r.name) ? r.path : r.name);
             foreach (char c in Path.GetInvalidFileNameChars()) stem = stem.Replace(c, '_');
-            string file = Path.Combine(TomatoOutDir, (stem.Length == 0 ? "image" : stem) + "_已还原.png");
+            string file = Path.Combine(directory, (stem.Length == 0 ? "image" : stem) + "_已还原.png");
+#if MACOS
+            WriteImageAtomic(file, png);
+#else
             File.WriteAllBytes(file, png);
+#endif
             return file;
         }
 

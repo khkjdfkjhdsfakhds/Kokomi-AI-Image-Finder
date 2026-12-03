@@ -42,7 +42,11 @@ namespace TiefseeFilterApp
             {
                 if (!Directory.Exists(DropDir)) return;
                 foreach (string f in Directory.GetFiles(DropDir, "drop_*")) { try { File.Delete(f); } catch { } }
+#if MACOS
+                if (Directory.Exists(TomatoOutDir)) Directory.Delete(TomatoOutDir, true);
+#else
                 if (Directory.Exists(TomatoOutDir)) foreach (string f in Directory.GetFiles(TomatoOutDir, "*.png")) { try { File.Delete(f); } catch { } } // 「复制混淆图」和混淆图还原后留下的
+#endif
             }
             catch { }
         }

@@ -235,6 +235,8 @@ namespace TiefseeFilterApp
             string name = rec == null ? "" : (string.IsNullOrEmpty(rec.name) ? Path.GetFileName(rec.path ?? "") : rec.name);
             if (string.IsNullOrEmpty(name)) name = "image";
             string want = mime == "image/png" ? ".png" : (mime == "image/webp" ? ".webp" : ".jpg");
+            if (mime == "image/gif") want = ".gif";
+            if (mime == "image/bmp") want = ".bmp";
             string ext = (Path.GetExtension(name) ?? "").ToLowerInvariant();
             bool ok = want == ".jpg" ? (ext == ".jpg" || ext == ".jpeg") : ext == want;
             if (!ok) name = Path.GetFileNameWithoutExtension(name) + want;

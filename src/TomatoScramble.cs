@@ -236,13 +236,23 @@ namespace TiefseeFilterApp
             byte[] png;
             try
             {
-                Directory.CreateDirectory(TomatoOutDir);
+#if MACOS
+                string directory = Path.Combine(TomatoOutDir, rec.id.ToString());
+#else
+                string directory = TomatoOutDir;
+#endif
+                Directory.CreateDirectory(directory);
                 string stem = Path.GetFileNameWithoutExtension(string.IsNullOrEmpty(rec.name) ? rec.path : rec.name);
                 foreach (char c in Path.GetInvalidFileNameChars()) stem = stem.Replace(c, '_');
                 if (stem.Length > 80) stem = stem.Substring(0, 80);
-                outFile = Path.Combine(TomatoOutDir, (stem.Length == 0 ? "image" : stem) + "_混淆.png");
+                outFile = Path.Combine(directory, (stem.Length == 0 ? "image" : stem) + "_混淆.png");
+#if MACOS
+                png = EncodeArgbPng(outPx, w, h, hasAlpha);
+                WriteImageAtomic(outFile, png);
+#else
                 SaveArgbPng(outPx, w, h, hasAlpha, outFile);
                 png = File.ReadAllBytes(outFile);
+#endif
             }
             catch (Exception ex) { LogWarn("生成混淆图失败：" + ex.Message); return new Dictionary<string, object> { { "error", "生成混淆图失败：" + ex.Message } }; }
 
@@ -273,7 +283,9 @@ namespace TiefseeFilterApp
             LogInfo("复制混淆图：" + w + "×" + h + "，" + png.Length + " 字节");
             return new Dictionary<string, object> { { "ok", true }, { "width", w }, { "height", h } };
 #else
-            return CopyPngToClipboard(outFile, png);
+            var result = CopyPngToClipboard(outFile, png);
+            if (result.ContainsKey("ok")) { result["width"] = w; result["height"] = h; }
+            return result;
 #endif
         }
     }

@@ -32,11 +32,11 @@ def wait_for(check, seconds=12):
     raise AssertionError("Timed out waiting for " + check.__name__)
 
 
-def start(binary, home, data, port=0):
+def start(binary, home, data, port=0, env=None):
     args = [str(binary), "--no-browser", f"--port={port}"]
     if data is not None:
         args.append(f"--data-dir={data}")
-    return subprocess.Popen(args, cwd=home, env={**os.environ, "HOME": str(home)},
+    return subprocess.Popen(args, cwd=home, env={**os.environ, "HOME": str(home), **(env or {})},
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
 
@@ -49,8 +49,8 @@ def ready(data):
 
 
 @contextlib.contextmanager
-def backend(binary, home, data, port=0):
-    process = start(binary, home, data, port)
+def backend(binary, home, data, port=0, env=None):
+    process = start(binary, home, data, port, env)
     actual = data or home / "Library/Application Support/Kokomi-AI-Image-Finder"
     try:
         url, health = ready(actual)

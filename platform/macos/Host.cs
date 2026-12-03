@@ -38,6 +38,7 @@ internal static partial class Program
             try
             {
                 LoadConfig();
+                CleanupDropDir();
                 BindMacListener();
                 string url = "http://127.0.0.1:" + Port;
                 LogInfo($"启动 {AppVersionText} 进程={Environment.ProcessId} 端口={Port} 数据目录={DataDir}");

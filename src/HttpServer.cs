@@ -498,8 +498,13 @@ namespace TiefseeFilterApp
                     SendJson(ns, new Dictionary<string, object> { { "count", ResolveTargetRecords(ParseFilterSpec(body), ids).Count } });
                     return;
                 }
+#if MACOS
+                if (path == "/api/open_folder") { SendJson(ns, OpenMacPath(GetBodyStr(body, "dir", ""), false)); return; }
+                if (path == "/api/reveal") { SendJson(ns, OpenMacPath(GetRecordById(GetBodyInt(body, "id", -1))?.path, true)); return; }
+#else
                 if (path == "/api/open_folder") { string dir = GetBodyStr(body, "dir", ""); if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir)) try { Process.Start("explorer.exe", "\"" + dir + "\""); } catch { } SendJson(ns, new Dictionary<string, object> { { "ok", true } }); return; }
                 if (path == "/api/reveal") { var rec = GetRecordById(GetBodyInt(body, "id", -1)); if (rec != null && File.Exists(rec.path)) try { Process.Start("explorer.exe", "/select,\"" + rec.path + "\""); } catch { } SendJson(ns, new Dictionary<string, object> { { "ok", true } }); return; }
+#endif
                 if (path == "/api/shutdown") { SendJson(ns, new Dictionary<string, object> { { "ok", true } }); ThreadPool.QueueUserWorkItem(delegate { Thread.Sleep(120); ShutdownApp(); }); return; }
             }
             SendStatus(ns, 404, "Not Found");

@@ -7,10 +7,6 @@ namespace TiefseeFilterApp;
 internal static partial class Program
 {
     private static Dictionary<string, object> DesktopUnavailable() => new() { { "error", "macOS 桌面适配尚未完成" } };
-    private static string PickPathOnUiThread(string mode, string initialDir, string titleOverride) => "";
-    private static string[] PickQqExportFilesOnUiThread() => Array.Empty<string>();
-    private static Dictionary<string, object> CopyImageToClipboard(ImageRecord rec) => DesktopUnavailable();
-    private static Dictionary<string, object> CopyPngToClipboard(string path, byte[] png) => DesktopUnavailable();
     private static byte[] GetTiefseeIconPng() => null;
     private static string EnsureTiefseeExe() => "";
     private static Dictionary<string, object> SetTiefseePath(string path) => DesktopUnavailable();

@@ -1,0 +1,183 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+
+namespace TiefseeFilterApp;
+
+internal static partial class Program
+{
+    private static readonly object DesktopLock = new();
+    private static readonly object PickerLock = new();
+    private static readonly HashSet<Process> DesktopProcesses = new();
+    private static bool DesktopStopping;
+
+    private static string RunDesktopBridge(int timeout, params string[] args)
+        => RunDesktopProcess(Path.Combine(AppDir, "Kokomi.DesktopBridge"), timeout, args);
+
+    private static string RunDesktopProcess(string executable, int timeout, params string[] args)
+    {
+        var info = new ProcessStartInfo(executable) { RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (string arg in args) info.ArgumentList.Add(arg);
+        using var process = new Process { StartInfo = info };
+        lock (DesktopLock)
+        {
+            if (DesktopStopping) throw new OperationCanceledException();
+            process.Start();
+            DesktopProcesses.Add(process);
+        }
+        try
+        {
+            var output = process.StandardOutput.ReadToEndAsync();
+            var errors = process.StandardError.ReadToEndAsync();
+            if (!process.WaitForExit(timeout))
+            {
+                process.Kill();
+                process.WaitForExit(1000);
+                throw new IOException("macOS 操作等待超时");
+            }
+            if (process.ExitCode != 0)
+            {
+                string error = errors.GetAwaiter().GetResult().Trim();
+                throw new IOException(error.Length == 0 ? "macOS 操作失败" : error);
+            }
+            return output.GetAwaiter().GetResult();
+        }
+        finally { lock (DesktopLock) DesktopProcesses.Remove(process); }
+    }
+
+    private static void StopDesktopProcesses()
+    {
+        lock (DesktopLock)
+        {
+            DesktopStopping = true;
+            foreach (var process in DesktopProcesses)
+            {
+                try
+                {
+                    if (!process.HasExited) process.Kill();
+                    process.WaitForExit(1000);
+                }
+                catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { }
+            }
+        }
+    }
+
+    private sealed class PickerResult
+    {
+        public string[] paths { get; set; } = Array.Empty<string>();
+        public bool verifiedCancelled { get; set; }
+    }
+
+    private static string[] PickMacPaths(string mode, string initialDirectory, string title)
+    {
+        lock (PickerLock)
+        {
+            try
+            {
+                var result = NewJson().Deserialize<PickerResult>(RunDesktopBridge(Timeout.Infinite,
+                    "pick", mode, initialDirectory ?? "", title));
+                if (result.verifiedCancelled) LogInfo("NSOpenPanel 已显示并取消：" + mode);
+                return result.paths;
+            }
+            catch (OperationCanceledException) { return Array.Empty<string>(); }
+            catch (Exception ex)
+            {
+                LogError("打开 macOS 选择面板失败", ex);
+                return Array.Empty<string>();
+            }
+        }
+    }
+
+    private static string PickPathOnUiThread(string mode, string initialDir, string titleOverride)
+    {
+        var (kind, title) = mode switch
+        {
+            "exe" => ("app", "选择看图应用（.app）"),
+            "json" => ("json", "选择 QQ 图片映射表（JSON）"),
+            "qce_dir" => ("directory", "选择 QCE 聊天记录导出目录"),
+            "qce_root" => ("directory", "选择 QCE 文件夹"),
+            "qq_root" => ("directory", "选择 QQ 数据文件夹"),
+            "export_folder" => ("directory", "选择导出目标文件夹"),
+            "qce_launcher" => ("app", "选择 QCE 应用（.app）"),
+            _ => ("directory", "选择图片文件夹")
+        };
+        string[] paths = PickMacPaths(kind, initialDir, string.IsNullOrWhiteSpace(titleOverride) ? title : titleOverride);
+        return paths.Length > 0 ? paths[0] : "";
+    }
+
+    private static string[] PickQqExportFilesOnUiThread()
+        => PickMacPaths("exports", "", "选择 QQ 聊天记录导出文件（可多选）");
+
+    private static Dictionary<string, object> CopyImageToClipboard(ImageRecord record)
+    {
+        if (record == null || !File.Exists(record.path))
+            return new() { { "error", "未找到该图片文件，请刷新后重试" } };
+        try
+        {
+            byte[] png = ConvertImageToPng(ReadAllBytesShared(record.path));
+            return CopyPngToClipboard(record.path, png);
+        }
+        catch (Exception ex) { return ClipboardError(ex); }
+    }
+
+    private static Dictionary<string, object> CopyPngToClipboard(string original, byte[] png)
+    {
+        string tmp = Path.Combine(DropDir, "drop_clipboard_" + Guid.NewGuid().ToString("N") + ".png");
+        try
+        {
+            Directory.CreateDirectory(DropDir);
+            File.WriteAllBytes(tmp, png);
+            RunDesktopBridge(10000, "copy", original, tmp);
+            return new() { { "ok", true }, { "with_bitmap", true } };
+        }
+        catch (Exception ex) { return ClipboardError(ex); }
+        finally { try { File.Delete(tmp); } catch (IOException) { } }
+    }
+
+    private static void WriteImageAtomic(string path, byte[] png)
+    {
+        string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllBytes(tmp, png);
+            ReplaceFileAtomic(tmp, path, false);
+        }
+        finally { try { File.Delete(tmp); } catch (IOException) { } }
+    }
+
+    private static Dictionary<string, object> ClipboardError(Exception ex)
+    {
+        LogError("复制图片到剪贴板失败", ex);
+        return new() { { "error", "复制失败：" + ex.Message } };
+    }
+
+    private static void MacOpen(string path, bool reveal = false, string application = null)
+    {
+        var args = new List<string>();
+        if (Environment.GetEnvironmentVariable("KOKOMI_DESKTOP_BACKGROUND") == "1") args.Add("-g");
+        if (reveal) args.Add("-R");
+        if (!string.IsNullOrEmpty(application)) { args.Add("-a"); args.Add(application); }
+        args.Add("--");
+        args.Add(Path.GetFullPath(path));
+        RunDesktopProcess("/usr/bin/open", 12000, args.ToArray());
+    }
+
+    private static Dictionary<string, object> OpenMacPath(string path, bool reveal)
+    {
+        if (string.IsNullOrEmpty(path) || (!File.Exists(path) && !Directory.Exists(path)))
+            return new() { { "error", "文件或文件夹不存在" } };
+        try
+        {
+            MacOpen(path, reveal: reveal);
+            return new() { { "ok", true } };
+        }
+        catch (Exception ex)
+        {
+            LogError("在 macOS 打开路径失败", ex);
+            return new() { { "error", "打开失败：" + ex.Message } };
+        }
+    }
+}

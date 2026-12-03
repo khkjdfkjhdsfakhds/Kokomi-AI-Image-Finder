@@ -98,6 +98,10 @@ namespace TiefseeFilterApp
 
         private static bool LaunchViewer(string filePath, bool useTiefsee)
         {
+#if MACOS
+            MacOpen(filePath);
+            return false;
+#else
             string exe = useTiefsee ? (EnsureTiefseeExe() ?? "") : ""; // 还没绑定时先自动找一次（v2.3）
             if (useTiefsee && !string.IsNullOrEmpty(exe) && File.Exists(exe))
             {
@@ -112,6 +116,7 @@ namespace TiefseeFilterApp
             }
             Process.Start(new ProcessStartInfo(filePath) { UseShellExecute = true });
             return false;
+#endif
         }
 
         private static string SanitizeFileName(string name)
