@@ -3,8 +3,10 @@ using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+#if !MACOS
 using System.Drawing;
 using System.Drawing.Imaging;
+#endif
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -16,7 +18,9 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
+#if !MACOS
 using System.Windows.Forms;
+#endif
 
 namespace TiefseeFilterApp
 {
@@ -30,6 +34,7 @@ namespace TiefseeFilterApp
                 // 先只解码前几十~120 行读签名（审查 P8）：两种签名都没有就不必整张解码。预判不了（隔行扫描、16 位、调色板等）时照旧整张解码。
                 if (PrecheckStealthSignature(filePath, !fastAlphaOnly) == 0) return chunks;
 
+#if !MACOS
                 byte[] buf; int w, h, stride; bool hasAlpha;
                 using (var bmp = new Bitmap(filePath))
                 {
@@ -41,6 +46,11 @@ namespace TiefseeFilterApp
                     try { stride = bd.Stride; if (stride <= 0) return chunks; buf = new byte[stride * h]; Marshal.Copy(bd.Scan0, buf, 0, buf.Length); }
                     finally { bmp.UnlockBits(bd); }
                 }
+#else
+                if (!TryReadStealthPixels(filePath, out byte[] buf, out int w, out int h, out bool hasAlpha) ||
+                    (fastAlphaOnly && !hasAlpha)) return chunks;
+                int stride = w * 4;
+#endif
                 string payload = hasAlpha ? ExtractStealthPayload(buf, w, h, stride, true) : null;
                 if (string.IsNullOrEmpty(payload) && !fastAlphaOnly) payload = ExtractStealthPayload(buf, w, h, stride, false);
                 if (string.IsNullOrEmpty(payload)) return chunks;

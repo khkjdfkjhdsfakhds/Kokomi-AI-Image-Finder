@@ -15,7 +15,7 @@ namespace TiefseeFilterApp
     // · 原文件从不改动：缩略图按还原后的像素生成（另一个缓存键），大图 / 预览由 /api/img 现场还原（最近几张放内存里）。
     internal static partial class Program
     {
-        private static string TomatoIndexPath { get { return Path.Combine(AppDir, "tomato_checked.tsv"); } }
+        private static string TomatoIndexPath { get { return Path.Combine(DataDir, "tomato_checked.tsv"); } }
         private static readonly object _tomatoLock = new object();
         private static Dictionary<string, bool> _tomatoIndex;                 // 在 _tomatoLock 内访问
         private static readonly LinkedList<ImageRecord> _tomatoQueue = new LinkedList<ImageRecord>();
@@ -122,9 +122,14 @@ namespace TiefseeFilterApp
             // 先只读尺寸（不解码像素），小图直接记「不是」
             try
             {
+#if !MACOS
                 using (var ms = new MemoryStream(bytes))
                 using (var img = System.Drawing.Image.FromStream(ms, false, false))
                     if ((long)img.Width * img.Height < TomatoMinPixels || (long)img.Width * img.Height > TomatoMaxPixels) { RecordTomatoResult(key, false); return; }
+#else
+                long pixels = ReadPixelCount(bytes);
+                if (pixels < TomatoMinPixels || pixels > TomatoMaxPixels) { RecordTomatoResult(key, false); return; }
+#endif
             }
             catch { RecordTomatoResult(key, false); return; }   // GDI+ 读不了（WebP 等）
             int[] px = LoadArgbPixels(bytes, false, out w, out h, out alpha, out why);

@@ -3,8 +3,10 @@ using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+#if !MACOS
 using System.Drawing;
 using System.Drawing.Imaging;
+#endif
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -16,7 +18,9 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
+#if !MACOS
 using System.Windows.Forms;
+#endif
 
 namespace TiefseeFilterApp
 {
@@ -42,9 +46,12 @@ namespace TiefseeFilterApp
 
         private static readonly string RunId = Guid.NewGuid().ToString("N").Substring(0, 8);
         private static readonly string AppDir = Path.GetDirectoryName(Process.GetCurrentProcess().MainModule.FileName);
-        private static readonly string ConfigPath = Path.Combine(AppDir, "tiefsee_filter_config.json");
-        private static readonly string CachePath = Path.Combine(AppDir, "tiefsee_filter_cache.jsonl");
-        private static readonly string QceSyncedStatePath = Path.Combine(AppDir, "qce_synced_files.json");
+#if !MACOS
+        private static string DataDir { get { return AppDir; } }
+#endif
+        private static string ConfigPath => Path.Combine(DataDir, "tiefsee_filter_config.json");
+        private static string CachePath => Path.Combine(DataDir, "tiefsee_filter_cache.jsonl");
+        private static string QceSyncedStatePath => Path.Combine(DataDir, "qce_synced_files.json");
         private static readonly string DefaultQceBaseDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".qq-chat-exporter");
         private static readonly string DefaultQceExportsDir = Path.Combine(DefaultQceBaseDir, "exports");
 
@@ -112,6 +119,7 @@ namespace TiefseeFilterApp
 
         private static TcpListener _listener;
         private static volatile bool _running = true;
+#if !MACOS
         private static Form _uiForm;
         private static NotifyIcon _trayIcon;
 
@@ -151,7 +159,7 @@ namespace TiefseeFilterApp
             };
             Application.Run(_uiForm);
         }
-
+#endif
         private static void StartupBackgroundWork()
         {
             try { RunAutoBackup(); } catch (Exception ex) { LogError("自动备份", ex); }
@@ -194,6 +202,10 @@ namespace TiefseeFilterApp
                 string a = (raw ?? "").Trim();
                 int p;
                 if (a.StartsWith("--port=", StringComparison.OrdinalIgnoreCase) && int.TryParse(a.Substring(7), out p) && p > 0 && p < 65536) Port = p;
+#if MACOS
+                else if (a.Equals("--port=0", StringComparison.OrdinalIgnoreCase)) Port = 0;
+                else if (a.StartsWith("--data-dir=", StringComparison.OrdinalIgnoreCase) && a.Length > 11) DataDir = a.Substring(11);
+#endif
                 else if (a.Equals("--no-browser", StringComparison.OrdinalIgnoreCase)) _openBrowserOnStart = false;
                 else if (a.Equals("--dev", StringComparison.OrdinalIgnoreCase)) _devMode = true;
                 else if (a.StartsWith("--warm-seconds=", StringComparison.OrdinalIgnoreCase) && int.TryParse(a.Substring(15), out p) && p > 0) _warmKeepSecondsOverride = p;
@@ -209,6 +221,7 @@ namespace TiefseeFilterApp
         private static int ClampPageSize(int sz) { return sz < 20 ? 20 : (sz > 1000 ? 1000 : sz); }
         private static int ClampGridCols(int cols) { return cols <= 0 ? 0 : (cols > 20 ? 20 : cols); }
 
+#if !MACOS
         private static void InitTray(string url)
         {
             var menu = new ContextMenu();
@@ -230,7 +243,7 @@ namespace TiefseeFilterApp
             _trayIcon.Visible = true;
             _trayIcon.DoubleClick += delegate { OpenBrowser(url); };
         }
-
+#endif
         private static void WaitForLock(object lk, int timeoutMs, string what)
         {
             bool got = false;
@@ -244,7 +257,9 @@ namespace TiefseeFilterApp
         {
             List<string> roots;
             lock (_createdViewRoots) { roots = new List<string>(_createdViewRoots); }
+#if !MACOS
             roots.Add(Path.Combine(Path.GetTempPath(), "TiefseeFilterView"));
+#endif
             var sw = Stopwatch.StartNew();
             var pending = new List<string>();
             foreach (string root in roots)
@@ -256,7 +271,7 @@ namespace TiefseeFilterApp
         }
 
         // 没清理完的翻看队列目录记在这里，下次启动时在后台删除（程序被强制结束时同样靠它补救，审查 D11）
-        private static string PendingViewRootsPath { get { return Path.Combine(AppDir, "tiefsee_filter_view_dirs.txt"); } }
+        private static string PendingViewRootsPath { get { return Path.Combine(DataDir, "tiefsee_filter_view_dirs.txt"); } }
 
         private static void RememberPendingViewRoots(List<string> roots)
         {
@@ -337,6 +352,7 @@ namespace TiefseeFilterApp
             catch { return !Directory.Exists(dir); }
         }
 
+#if !MACOS
         /// <summary>托盘图标：编译时嵌入的 assets\app.ico（按系统小图标尺寸取最合适的一帧），缺失时退回系统默认图标。</summary>
         private static Icon LoadAppIcon()
         {
@@ -348,7 +364,7 @@ namespace TiefseeFilterApp
             catch (Exception ex) { LogError("加载托盘图标失败", ex); }
             return SystemIcons.Application;
         }
-
+#endif
         /// <summary>网页标签页图标 /favicon.ico：直接返回嵌入的 app.ico 原始字节。</summary>
         private static byte[] _appIconBytes;
         private static byte[] GetAppIconBytes()
@@ -374,6 +390,7 @@ namespace TiefseeFilterApp
             if (Interlocked.Exchange(ref _shutdownStarted, 1) == 1) return;
             LogInfo("收到退出请求，正在关闭");
             _running = false;
+#if !MACOS
             // 先把托盘图标去掉（v3.3）：后面等数据写完最多要几秒，部署脚本 / 安装包等不及会强制结束进程，
             // 那样托盘里会留下一个已经退出的旧版本图标（要鼠标移上去才消失）
             try
@@ -382,6 +399,7 @@ namespace TiefseeFilterApp
                     _uiForm.Invoke((MethodInvoker)delegate { if (_trayIcon != null) { _trayIcon.Visible = false; _trayIcon.Dispose(); _trayIcon = null; } });
             }
             catch { }
+#endif
             try { if (_bgTimer != null) _bgTimer.Dispose(); } catch { }
             StopImageWatcher();
             try { if (_listener != null) _listener.Stop(); } catch { }
@@ -394,6 +412,7 @@ namespace TiefseeFilterApp
             CancelSimIndex(); FlushSimIndex();
             // 清理「Tiefsee 翻看」的硬链接队列：最多花 1.5 秒，剩下的下次启动时清理
             CleanupViewDirs(1500);
+#if !MACOS
             try
             {
                 if (_uiForm != null && !_uiForm.IsDisposed)
@@ -406,6 +425,9 @@ namespace TiefseeFilterApp
                 }
             }
             catch { Environment.Exit(0); }
+#else
+            ShutdownFinished.Set();
+#endif
         }
 
         private static void OpenBrowser(string url)
@@ -454,22 +476,26 @@ namespace TiefseeFilterApp
             _config.grid_cols = ClampGridCols(_config.grid_cols);
             if (_config.thumb_cache_limit_mb < 0) _config.thumb_cache_limit_mb = 0;
 
+#if !MACOS
             if (string.IsNullOrEmpty(_config.tiefsee_exe))
             {
                 string localTiefsee = Path.Combine(AppDir, "Tiefsee.exe");
                 if (File.Exists(localTiefsee)) _config.tiefsee_exe = localTiefsee;
             }
+#endif
             // QCE 自动开关是实验功能：之前已经设置过 QCE 目录的老用户保持打开，新用户默认关闭（审查 A1）；放在下面自动推测 QCE 目录之前
             if (_config.qce_auto_control == null) _config.qce_auto_control = !string.IsNullOrEmpty(_config.qce_dir);
             if (string.IsNullOrEmpty(_config.qce_export_dir))
                 _config.qce_export_dir = DefaultQceExportsDir;
             if (_config.qce_export_groups == null) _config.qce_export_groups = new List<string>();
             if (_config.qce_new_group_days < 0) _config.qce_new_group_days = 30;
+#if !MACOS
             // 旧配置只有 qce_launcher_path：按它（或正在运行的 QCE 进程）推测 QCE 目录，下次保存配置时写入
             if (string.IsNullOrEmpty(_config.qce_dir))
             {
                 try { _config.qce_dir = GuessQceDir(); } catch { }
             }
+#endif
         }
 
         private static void SaveConfig()

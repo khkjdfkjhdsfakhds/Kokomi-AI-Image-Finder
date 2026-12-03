@@ -3,8 +3,6 @@ using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Drawing;
-using System.Drawing.Imaging;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -16,7 +14,6 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
-using System.Windows.Forms;
 
 namespace TiefseeFilterApp
 {
@@ -33,7 +30,7 @@ namespace TiefseeFilterApp
         {
             added = 0; changed = 0;
             _qqMapWriteFailed = false;
-            string targetMapPath = (!string.IsNullOrEmpty(_config.qq_map_path) && File.Exists(_config.qq_map_path)) ? _config.qq_map_path : Path.Combine(AppDir, "qq_map.json");
+            string targetMapPath = (!string.IsNullOrEmpty(_config.qq_map_path) && File.Exists(_config.qq_map_path)) ? _config.qq_map_path : Path.Combine(DataDir, "qq_map.json");
             var merged = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             int rc = LoadDataFile(targetMapPath, "QQ 映射表", delegate(string text)
             {
@@ -121,7 +118,7 @@ namespace TiefseeFilterApp
 
         private static Dictionary<string, string> LoadQqMap(string folder)
         {
-            var raw = new List<string> { Path.Combine(AppDir, "qq_map.json") };
+            var raw = new List<string> { Path.Combine(DataDir, "qq_map.json") };
             if (!string.IsNullOrEmpty(folder)) raw.Add(Path.Combine(folder, "qq_map.json"));
             if (!string.IsNullOrEmpty(_config.qq_map_path)) raw.Add(_config.qq_map_path);
 

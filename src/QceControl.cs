@@ -48,7 +48,7 @@ namespace TiefseeFilterApp
         private static readonly Regex QceReadmeVerRe = new Regex(@"QCE\s*版本\s*[:：]\s*v?([\w\.\-]+)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex NapcatReadmeVerRe = new Regex(@"NapCat\s*版本\s*[:：]\s*(v?[\w\.\-]+)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex NapcatAccountCfgRe = new Regex(@"^napcat_(\d{5,12})\.json$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
-        private static string QceStatePath { get { return Path.Combine(AppDir, "qce_export_state.json"); } }
+        private static string QceStatePath { get { return Path.Combine(DataDir, "qce_export_state.json"); } }
 
         // ---------- 识别 ----------
         private static QceInfo DetectQce(string dir)

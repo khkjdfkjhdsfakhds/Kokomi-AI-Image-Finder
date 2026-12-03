@@ -1,11 +1,15 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Specialized;
+#if !MACOS
 using System.Drawing;
 using System.Drawing.Imaging;
+#endif
 using System.IO;
 using System.Runtime.InteropServices;
+#if !MACOS
 using System.Windows.Forms;
+#endif
 
 namespace TiefseeFilterApp
 {
@@ -112,6 +116,7 @@ namespace TiefseeFilterApp
             return LoadArgbPixels(bytes, applyExif, out w, out h, out hasAlpha, out why);
         }
 
+#if !MACOS
         private static int[] LoadArgbPixels(byte[] bytes, bool applyExif, out int w, out int h, out bool hasAlpha, out string why)
         {
             w = h = 0; hasAlpha = false; why = "";
@@ -144,13 +149,14 @@ namespace TiefseeFilterApp
             }
             catch (Exception ex) { why = "读不出像素（WebP 等格式不支持）：" + ex.Message; return null; }
         }
-
+#endif
         /// <summary>把像素原样存成 PNG（有透明通道时存 32 位，保证 NAI 隐写这类藏在透明通道最低位的数据不丢）。</summary>
         private static void SaveArgbPng(int[] px, int w, int h, bool hasAlpha, string outFile)
         {
             using (var fs = new FileStream(outFile, FileMode.Create, FileAccess.Write, FileShare.Read)) SaveArgbPng(px, w, h, hasAlpha, fs);
         }
 
+#if !MACOS
         private static void SaveArgbPng(int[] px, int w, int h, bool hasAlpha, Stream outStream)
         {
             using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb))
@@ -166,7 +172,7 @@ namespace TiefseeFilterApp
                 else using (var rgb = bmp.Clone(new Rectangle(0, 0, w, h), PixelFormat.Format24bppRgb)) rgb.Save(outStream, ImageFormat.Png);
             }
         }
-
+#endif
         /// <summary>
         /// 看看拖进来的图是不是被小番茄混淆过；是的话把还原后的图存成 PNG（像素原样保留，NAI 隐写也就跟着回来了）并返回它的路径，不是返回 null。
         /// </summary>
@@ -216,7 +222,10 @@ namespace TiefseeFilterApp
         private static Dictionary<string, object> CopyTomatoToClipboard(ImageRecord rec)
         {
             if (rec == null || !File.Exists(rec.path)) return new Dictionary<string, object> { { "error", "未找到该图片文件，请刷新后重试" } };
+#if !MACOS
             if (_uiForm == null || _uiForm.IsDisposed) return new Dictionary<string, object> { { "error", "程序界面线程不可用" } };
+#endif
+
             int w, h; bool hasAlpha; string why;
             int[] px = LoadArgbPixels(rec.path, true, out w, out h, out hasAlpha, out why);
             if (px == null) return new Dictionary<string, object> { { "error", why } };
@@ -237,6 +246,7 @@ namespace TiefseeFilterApp
             }
             catch (Exception ex) { LogWarn("生成混淆图失败：" + ex.Message); return new Dictionary<string, object> { { "error", "生成混淆图失败：" + ex.Message } }; }
 
+#if !MACOS
             string err = null;
             Bitmap bmp = null;
             try
@@ -262,6 +272,9 @@ namespace TiefseeFilterApp
             if (err != null) { LogWarn("复制混淆图到剪贴板失败：" + err); return new Dictionary<string, object> { { "error", "复制失败：" + err } }; }
             LogInfo("复制混淆图：" + w + "×" + h + "，" + png.Length + " 字节");
             return new Dictionary<string, object> { { "ok", true }, { "width", w }, { "height", h } };
+#else
+            return CopyPngToClipboard(outFile, png);
+#endif
         }
     }
 }

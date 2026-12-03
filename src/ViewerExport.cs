@@ -124,7 +124,7 @@ namespace TiefseeFilterApp
         private sealed class MoveUndoEntry { public string src = ""; public string dst = ""; }
         private sealed class MoveUndoLog { public string target_dir = ""; public string time = ""; public List<MoveUndoEntry> items = new List<MoveUndoEntry>(); }
         private static readonly object _moveLock = new object();
-        private static string MoveUndoPath { get { return Path.Combine(AppDir, "last_move_undo.json"); } }
+        private static string MoveUndoPath { get { return Path.Combine(DataDir, "last_move_undo.json"); } }
 
         private static Dictionary<string, object> BatchExportMatched(string mode, List<ImageRecord> matched, bool isSelection, string targetDir, int expectedCount)
         {

@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RuntimeIdentifier>osx-arm64</RuntimeIdentifier>
+    <AssemblyName>Kokomi.Backend</AssemblyName>
+    <Version>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/version.txt').Trim())</Version>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <DefineConstants>$(DefineConstants);MACOS</DefineConstants>
+    <NoWarn>$(NoWarn);SYSLIB0014</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="src/*.cs" Exclude="src/NativeMethods.cs;src/PortGuard.cs;src/FolderPicker.cs;src/Dialogs.cs;src/ThumbWic.cs;src/ToolFinder.cs" />
+    <Compile Include="platform/macos/*.cs" />
+    <EmbeddedResource Include="web/index.html" LogicalName="TiefseeFilterApp.web.index.html" />
+    <EmbeddedResource Include="assets/app.ico" LogicalName="TiefseeFilterApp.app.ico" />
+    <EmbeddedResource Include="assets/tokenizer/clip_merges.txt.gz" LogicalName="TiefseeFilterApp.tok.clip_merges.gz" />
+    <EmbeddedResource Include="assets/tokenizer/t5_vocab.txt.gz" LogicalName="TiefseeFilterApp.tok.t5_vocab.gz" />
+  </ItemGroup>
+</Project>

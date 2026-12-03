@@ -44,6 +44,7 @@ namespace TiefseeFilterApp
             {
                 try { File.Copy(path, path + ".bak", true); } catch (Exception ex) { LogWarn("备份 " + Path.GetFileName(path) + " 失败：" + ex.Message); }
             }
+#if !MACOS
             int err = 0;
             for (int i = 0; i < 12; i++)
             {
@@ -52,6 +53,10 @@ namespace TiefseeFilterApp
                 Thread.Sleep(50 + i * 40); // 杀毒软件 / 索引服务短暂占用时重试
             }
             throw new IOException("替换文件失败（Windows 错误 " + err + "）：" + path + "，新内容保留在 " + Path.GetFileName(tmp));
+#else
+            if (NativeMethods.Rename(tmp, path) != 0)
+                throw new IOException("替换文件失败：" + path, new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()));
+#endif
         }
 
         /// <summary>读整个文件，允许别的程序同时在写 / 删除（QQ 正在下载原图时 File.ReadAllBytes 会因共享冲突失败）。</summary>
@@ -155,7 +160,7 @@ namespace TiefseeFilterApp
         // ---------- 自动备份（2026-12-02，审查功能建议 11）----------
         // 每天首次启动把小数据文件复制到 backup_auto\日期\；版本变化（升级 / 降级后首次启动）时连同来源档案一起备份。
         // 保留最近 10 份；来源档案（约 46MB）只在最近 2 份里保留。
-        private static string AutoBackupRoot { get { return Path.Combine(AppDir, "backup_auto"); } }
+        private static string AutoBackupRoot { get { return Path.Combine(DataDir, "backup_auto"); } }
         private static readonly string[] SmallDataFiles = new string[]
         {
             "tiefsee_filter_config.json", "image_stars.json", "qq_people.json", "qq_groups.json", "qce_export_state.json", "qce_synced_files.json"
@@ -185,7 +190,7 @@ namespace TiefseeFilterApp
                 if (versionChanged) files.Add("image_sources.tsv");
                 foreach (string f in files)
                 {
-                    string src = Path.Combine(AppDir, f);
+                    string src = Path.Combine(DataDir, f);
                     if (!File.Exists(src)) continue;
                     try { File.Copy(src, Path.Combine(dir, f), true); copied++; }
                     catch (Exception ex) { LogWarn("自动备份 " + f + " 失败：" + ex.Message); }

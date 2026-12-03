@@ -3,8 +3,6 @@ using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Drawing;
-using System.Drawing.Imaging;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -16,7 +14,6 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
-using System.Windows.Forms;
 
 namespace TiefseeFilterApp
 {
@@ -177,13 +174,16 @@ namespace TiefseeFilterApp
                     SendBytes(ns, 200, "image/x-icon", ico, "Cache-Control: no-cache\r\n");
                     return;
                 }
+#if MACOS
+                if (path == "/api/health") { SendJson(ns, MacHealth()); return; }
+#endif
                 if (path == "/api/config")
                 {
                     List<QqFavorite> favSnap;
                     lock (_stateLock) { favSnap = _config.fav_qqs != null ? new List<QqFavorite>(_config.fav_qqs) : new List<QqFavorite>(); }
                     SendJson(ns, new Dictionary<string, object>
                     {
-                        { "run_id", RunId }, { "pid", Process.GetCurrentProcess().Id }, { "version", AppVersionText }, { "build", KokomiBuild.BuildInfo.BuiltAt }, { "app_dir", AppDir }, { "handle_noinherit", _listenerNoInherit }, { "tiefsee_exe", _config.tiefsee_exe ?? "" }, { "use_tiefsee", _config.use_tiefsee },
+                        { "run_id", RunId }, { "pid", Process.GetCurrentProcess().Id }, { "version", AppVersionText }, { "build", KokomiBuild.BuildInfo.BuiltAt }, { "app_dir", AppDir }, { "data_dir", DataDir }, { "handle_noinherit", _listenerNoInherit }, { "tiefsee_exe", _config.tiefsee_exe ?? "" }, { "use_tiefsee", _config.use_tiefsee },
                         { "page_size", ClampPageSize(_config.page_size) }, { "grid_cols", ClampGridCols(_config.grid_cols) },
                         { "last_folder", _config.last_folder ?? "" }, { "qq_map_path", _config.qq_map_path ?? "" },
                         { "qce_export_dir", _config.qce_export_dir ?? DefaultQceExportsDir }, { "qce_launcher_path", _config.qce_launcher_path ?? "" }, { "qce_dir", _config.qce_dir ?? "" },
@@ -539,7 +539,11 @@ namespace TiefseeFilterApp
         {
             if (_devMode)
             {
+#if MACOS
+                string diskPath = Path.Combine(Directory.GetCurrentDirectory(), "web", "index.html");
+#else
                 string diskPath = Path.Combine(AppDir, "web", "index.html");
+#endif
                 try { if (File.Exists(diskPath)) return InjectAppVersion(File.ReadAllBytes(diskPath)); } catch { }
             }
             if (_embeddedIndexHtml == null)

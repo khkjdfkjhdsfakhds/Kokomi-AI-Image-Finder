@@ -3,8 +3,6 @@ using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Drawing;
-using System.Drawing.Imaging;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -16,7 +14,6 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
-using System.Windows.Forms;
 
 namespace TiefseeFilterApp
 {
@@ -114,8 +111,8 @@ namespace TiefseeFilterApp
                 Path.Combine(localApp, "Programs", "QQChatExporter", "QQChatExporter.exe"),
                 Path.Combine(localApp, "Programs", "qq-chat-exporter", "QQChatExporter.exe"),
                 Path.Combine(progFiles, "QQChatExporter", "QQChatExporter.exe"),
-                Path.Combine(AppDir, "napiLoader.bat"),
-                Path.Combine(AppDir, "launcher-user.bat"),
+                Path.Combine(DataDir, "napiLoader.bat"),
+                Path.Combine(DataDir, "launcher-user.bat"),
                 Path.Combine(desktop, "QQChatExporter.lnk")
             };
             foreach (string p in probes) if (File.Exists(p)) return p;
@@ -140,7 +137,11 @@ namespace TiefseeFilterApp
         }
 
         /// <summary>实验功能「自动开关 QCE / 一键更新」是否打开（v3.1）。</summary>
+#if MACOS
+        private static bool QceAutoControlOn { get { return false; } }
+#else
         private static bool QceAutoControlOn { get { return _config.qce_auto_control == true; } }
+#endif
 
         /// <summary>读取已同步文件记录；文件暂时读不了时返回 null（本轮同步跳过，避免把全部导出重新解析一遍）。</summary>
         private static Dictionary<string, string> LoadQceSyncedState()

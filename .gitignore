@@ -29,3 +29,8 @@ tiefsee_filter.log*
 # 开发用的本地文件
 CLAUDE.md
 legacy/
+
+# macOS .NET build and test output
+bin/
+dist/
+__pycache__/

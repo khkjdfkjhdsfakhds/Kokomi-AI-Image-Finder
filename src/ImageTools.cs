@@ -1,17 +1,22 @@
 ﻿using System;
 using System.Collections.Generic;
+#if !MACOS
 using System.Collections.Specialized;
 using System.Drawing;
 using System.Drawing.Imaging;
+#endif
 using System.IO;
 using System.Text;
+#if !MACOS
 using System.Windows.Forms;
+#endif
 
 namespace TiefseeFilterApp
 {
     // === 复制图片到剪贴板 + 导出带参数的 PNG ===
     internal static partial class Program
     {
+#if !MACOS
         // ---------- Tiefsee 图标：运行时从用户配置的 Tiefsee.exe 里提取（不把第三方软件图标打包进本程序），供网页按钮显示 ----------
         private static readonly object _tiefseeIconLock = new object();
         private static string _tiefseeIconKey;
@@ -98,7 +103,7 @@ namespace TiefseeFilterApp
             if (err != null) { LogWarn("复制图片到剪贴板失败：" + err); return new Dictionary<string, object> { { "error", "复制失败：" + err } }; }
             return new Dictionary<string, object> { { "ok", true }, { "with_bitmap", png != null } };
         }
-
+#endif
         // ---------- 导出带参数的 PNG ----------
         // QQ 转发后的图常丢了 PNG 文本块（参数只剩在隐写或 EXIF 里）。这里把识别到的原始参数重新写成 tEXt 块：
         // NovelAI 写回 Title/Description/Software/Source/Comment 等（拖进 NAI 官网可复用参数），ComfyUI 写回 prompt/workflow（拖进 ComfyUI 可加载），
@@ -130,10 +135,14 @@ namespace TiefseeFilterApp
             {
                 try
                 {
+#if !MACOS
                     using (var ms = new MemoryStream(src))
                     using (var img = Image.FromStream(ms))
                     using (var bmp = new Bitmap(img))
                     using (var outMs = new MemoryStream()) { bmp.Save(outMs, ImageFormat.Png); basePng = outMs.ToArray(); }
+#else
+                    basePng = ConvertImageToPng(src);
+#endif
                 }
                 catch { error = "无法解码该图片格式（如 WebP），暂不支持导出"; return null; }
             }

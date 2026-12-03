@@ -45,9 +45,9 @@ namespace TiefseeFilterApp
         private static readonly Regex QceFileGroupRe = new Regex(@"^(group|friend|private|c2c)_.*_(\d{5,12})_\d{8}_\d+\.json$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly HashSet<string> ImageFileExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".jfif" };
 
-        private static string SourcesTsvPath { get { return Path.Combine(AppDir, "image_sources.tsv"); } }
-        private static string PeoplePath { get { return Path.Combine(AppDir, "qq_people.json"); } }
-        private static string GroupsPath { get { return Path.Combine(AppDir, "qq_groups.json"); } }
+        private static string SourcesTsvPath { get { return Path.Combine(DataDir, "image_sources.tsv"); } }
+        private static string PeoplePath { get { return Path.Combine(DataDir, "qq_people.json"); } }
+        private static string GroupsPath { get { return Path.Combine(DataDir, "qq_groups.json"); } }
 
         // ---------- 载入 ----------
         private static void EnsureSourcesLoadedLocked()

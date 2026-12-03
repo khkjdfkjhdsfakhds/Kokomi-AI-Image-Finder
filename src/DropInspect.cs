@@ -23,7 +23,12 @@ namespace TiefseeFilterApp
         private static readonly Dictionary<string, int> _dropByMd5 = new Dictionary<string, int>(StringComparer.Ordinal);
         private static readonly HashSet<int> _dropUntomato = new HashSet<int>(); // 自动解除过小番茄混淆的（v1.1）
 
+#if !MACOS
         private static string DropDir { get { return Path.Combine(Path.GetTempPath(), "KokomiDrop"); } }
+#else
+        private static string DropDir => Path.Combine(DataDir, "drop_cache");
+#endif
+
 
         private static ImageRecord GetDropRecord(int id)
         {

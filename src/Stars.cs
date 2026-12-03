@@ -15,7 +15,7 @@ namespace TiefseeFilterApp
         private static readonly object _starLock = new object();
         private static Dictionary<string, long> _stars;
         private static DateTime _starsRetryAt = DateTime.MinValue;
-        private static string StarsPath { get { return Path.Combine(AppDir, "image_stars.json"); } }
+        private static string StarsPath { get { return Path.Combine(DataDir, "image_stars.json"); } }
 
         private static string StarKeyOf(string path)
         {

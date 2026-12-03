@@ -1,9 +1,11 @@
 ﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+#if !MACOS
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+#endif
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
@@ -19,15 +21,16 @@ namespace TiefseeFilterApp
         private const int ThumbMaxAspect = 3;        // 超长图先居中裁到 3:1，与网格 object-fit: cover 的可见区域一致
         private const long ThumbJpegQuality = 82L;
         private const int ThumbCacheVer = 1;
-        private static string ThumbDir { get { return Path.Combine(AppDir, "thumb_cache"); } } // 属性：避免跨文件静态初始化顺序问题
+        private static string ThumbDir { get { return Path.Combine(DataDir, "thumb_cache"); } } // 属性：避免跨文件静态初始化顺序问题
         private static long _thumbCacheBytes = -1;  // -1 = 启动后尚未统计完
         private static int _thumbCacheFiles;
         private static int _thumbTrimRunning;
         private static readonly SemaphoreSlim _thumbGate = new SemaphoreSlim(Math.Max(2, Math.Min(4, Environment.ProcessorCount / 2)));
         private static readonly ConcurrentDictionary<string, byte> _thumbUseOriginal = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
         private static readonly ConcurrentDictionary<string, int> _thumbFailures = new ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+#if !MACOS
         private static ImageCodecInfo _jpegCodec;
-
+#endif
         private static readonly object _prewarmLock = new object();
         private static List<ImageRecord> _prewarmQueue = new List<ImageRecord>();
         private static readonly AutoResetEvent _prewarmSignal = new AutoResetEvent(false);
@@ -194,6 +197,7 @@ namespace TiefseeFilterApp
         }
 
         /// <summary>GDI+ 路径（WIC 失败时的后备）。</summary>
+#if !MACOS
         private static byte[] RenderThumbJpeg(byte[] bytes)
         {
             using (var ms = new MemoryStream(bytes))
@@ -268,6 +272,7 @@ namespace TiefseeFilterApp
         }
 
         // ---------- 下一页预热：单个低优先级后台线程，新查询会替换旧队列 ----------
+#endif
         private static void ScheduleThumbPrewarm(List<ImageRecord> recs)
         {
             lock (_prewarmLock)

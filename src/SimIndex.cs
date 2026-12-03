@@ -1,12 +1,16 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+#if !MACOS
 using System.Drawing;
+#endif
 using System.IO;
 using System.Text;
 using System.Threading;
+#if !MACOS
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+#endif
 
 namespace TiefseeFilterApp
 {
@@ -21,7 +25,7 @@ namespace TiefseeFilterApp
     // · 搜索：对当前图库里已算好指纹的图逐个比汉明距离（33 万张几毫秒），还没算到的目标图当场算。
     internal static partial class Program
     {
-        private static string SimIndexPath { get { return Path.Combine(AppDir, "image_hashes.tsv"); } }
+        private static string SimIndexPath { get { return Path.Combine(DataDir, "image_hashes.tsv"); } }
         private static readonly object _simLock = new object();        // _simIndex / 写文件
         private static readonly object _simRunLock = new object();     // 同一时间只跑一个索引任务
         private static Dictionary<string, ulong[]> _simIndex;          // 键 → {pHash, dHash}；null 值 = 读不出来
@@ -44,6 +48,7 @@ namespace TiefseeFilterApp
         }
 
         /// <summary>解码成 32×32 灰度（WIC 直接按目标尺寸解码，JPEG 走 DCT 缩放很快；WIC 读不了时退回 GDI+）。</summary>
+#if !MACOS
         private static byte[] DecodeGray32(byte[] bytes)
         {
             try
@@ -92,7 +97,7 @@ namespace TiefseeFilterApp
                 catch { return null; }
             }
         }
-
+#endif
         private static bool ComputeSimHash(byte[] bytes, out ulong phash, out ulong dhash)
         {
             phash = dhash = 0;
