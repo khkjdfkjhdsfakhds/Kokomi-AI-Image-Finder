@@ -267,6 +267,8 @@ namespace TiefseeFilterApp
                             { "tomato_version", _tomatoVersion },   // 后台新认出了小番茄混淆图：网页刷新这一页的缩略图和标注
                             { "sim_done", _simDone }, { "sim_total", _simTotal }, { "sim_running", _simRunning }, { "sim_enabled", _config.sim_index },
                             { "sim_all_done", _simAllDone }, { "sim_all_total", _simAllTotal },
+                            // 动图识别进度：来源下拉「动图」的张数；网页正在看动图时 anim_version 变了就刷新
+                            { "anim_count", _animCount }, { "anim_done", _animDone }, { "anim_total", _animTotal }, { "anim_running", _animRunning }, { "anim_version", _animVersion },
                             // 后台换了新版本（部署 / 升级后）：旧网页据此提示刷新
                             { "run_id", RunId }, { "build", KokomiBuild.BuildInfo.BuiltAt }, { "app_version", AppVersionText }
                         };

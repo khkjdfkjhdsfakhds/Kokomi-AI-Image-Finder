@@ -123,6 +123,8 @@ namespace TiefseeFilterApp
         // 相似图指纹（不进缓存，存在 image_hashes.tsv；internal = 不会被序列化）
         internal ulong simP, simD;
         internal bool simHashed, simFailed;
+        // 动图识别（不进缓存，存在 image_anim.tsv）：'\0' 还没识别，'g' GIF 动图，'w' WebP 动图，'-' 不是动图
+        internal char anim;
     }
 
     public class CacheEntry

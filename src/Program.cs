@@ -391,7 +391,7 @@ namespace TiefseeFilterApp
             WaitForLock(_starLock, 1000, "星标");
             WaitForLock(_configLock, 1000, "配置");
             FlushSourceArchiveOnExit(1500);
-            CancelSimIndex(); FlushSimIndex();
+            CancelSimIndex(); FlushSimIndex(); CancelAnimIndex(); FlushAnimIndex();
             // 清理「Tiefsee 翻看」的硬链接队列：最多花 1.5 秒，剩下的下次启动时清理
             CleanupViewDirs(1500);
             try

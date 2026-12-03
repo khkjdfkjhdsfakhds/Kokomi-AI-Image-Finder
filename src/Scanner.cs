@@ -27,7 +27,8 @@ namespace TiefseeFilterApp
         {
             int token;
             WarmLibrary restore = null, stashed = null;
-            CancelSimIndex(); // 先让后台的相似图索引停下，扫完再接着算
+            CancelSimIndex(); CancelAnimIndex(); // 先让后台的相似图索引 / 动图识别停下，扫完再接着做
+            _animCount = 0; _animDone = 0; _animTotal = 0; Interlocked.Increment(ref _animVersion); // 换图库：动图张数等识别完再显示
             lock (_stateLock)
             {
                 _scanToken++; token = _scanToken;
@@ -77,6 +78,7 @@ namespace TiefseeFilterApp
             {
                 LogInfo("切回 10 分钟内看过的图库，直接显示 " + restore.Records.Count + " 张，后台核对文件夹：" + folder);
                 ScheduleSimIndex(15000);
+                ScheduleAnimIndex(3000);
                 ThreadPool.QueueUserWorkItem(delegate { VerifyRestoredLibrary(token, folder, recursive); });
             }
             else ThreadPool.QueueUserWorkItem(delegate { RunScan(token, folder, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb); });
@@ -654,7 +656,7 @@ namespace TiefseeFilterApp
                 mark("回收内存");
                 LogInfo(string.Format("扫描完成 {0}：文件 {1}，缓存命中 {2}，新解析 {3}，去重合并 {4}，结果 {5} 张，耗时 {6:F1} 秒（其中枚举 {7} ms），回收后托管内存 {8} MB；分步 ms：{9}",
                     folder, totalFiles, totalFiles - toParse.Count, toParse.Count, deduped, finalList.Count, secs, enumMs, liveMb, lap.ToString().Trim()));
-                ScheduleSimIndex(15000); // 普通索引建好了：15 秒后再在后台静默算相似图指纹，不跟刚打开的页面抢资源
+                ScheduleAnimIndex(5000); // 动图识别只读文件头，5 秒后就开始：15 秒后再在后台静默算相似图指纹，不跟刚打开的页面抢资源
             }
             catch (Exception ex)
             {
