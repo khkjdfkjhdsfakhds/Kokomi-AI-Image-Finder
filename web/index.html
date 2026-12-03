@@ -528,6 +528,7 @@
     header .row > button .t, .lb-actions button .t, .sel-bar button .t { display: none; }
     header .row > button, .lb-actions button { padding: 5px 7px; }
   }
+  body[data-platform="macos"] .windows-only { display:none !important; }
 </style>
 </head>
 <body>
@@ -718,7 +719,7 @@
         <button class='qce' id='btnQceUpdate' onclick='closeQceMenu(); qceUpdate()' title='（需要时自动开启 QCE）→ 按群只导出上次之后的新消息 → 同步进图片来源档案'><svg class='i'><use href='#i-sync'/></svg>一键更新聊天记录</button>
         <div class='qce-hint' id='qceManualHint' style='display:none;'></div>
         <button class='danger' id='btnQceCancel' onclick='qceCancel()' style='display:none;'><svg class='i'><use href='#i-x'/></svg>取消更新</button>
-        <button onclick='closeQceMenu(); openQce()' title='免密打开 QCE 自己的网页（手动导出、查看任务）'><svg class='i'><use href='#i-globe'/></svg>打开 QCE 网页</button>
+        <button class='windows-only' onclick='closeQceMenu(); openQce()' title='免密打开 QCE 自己的网页（手动导出、查看任务）'><svg class='i'><use href='#i-globe'/></svg>打开 QCE 网页</button>
         <button onclick='closeQceMenu(); openSyncHealth()' title='每个导出文件解析了多少条、各群导出到哪天、有没有写入失败'><svg class='i'><use href='#i-activity'/></svg>同步状态</button>
         <button onclick='closeQceMenu(); openQceSettings()' title='QCE 目录、要更新的群、导出目录等'><svg class='i'><use href='#i-sliders'/></svg>QCE 设置（目录 / 群 / 导出目录）</button>
         <button onclick='closeQceMenu(); openGuide("qce")' title='QCE 是什么、怎么安装、两个版本有什么区别、怎么用'><svg class='i'><use href='#i-help'/></svg>QCE 使用引导</button>
@@ -820,12 +821,12 @@
   <div class='modal'>
     <div class='modal-head'><svg class='i'><use href='#i-sliders'/></svg>QCE 设置<button class='x' onclick='closeQceSettings()' title='关闭'><svg class='i'><use href='#i-x'/></svg></button></div>
     <div class='modal-body'>
-      <div>
+      <div class='windows-only'>
         <div class='fld-label'>① QCE 所在文件夹（只需要这一项；解压后的目录，里面有 napiLoader.bat 或 launcher.bat）</div>
         <div class='fld-row'><input type='text' id='qceDirInput' placeholder='例如 D:\QCE\NapCat-Framework-QCE-v版本号' onchange='detectQceDirInput()' /><button onclick='pickQceRoot()'><svg class='i'><use href='#i-folder'/></svg>选择…</button></div>
         <div class='qce-detect' id='qceDetect'>尚未选择</div>
       </div>
-      <div>
+      <div class='windows-only'>
         <div class='fld-label'>② 要更新的群（一键更新时逐个导出这些群的新消息）<span id='grpCount'></span></div>
         <div class='fld-row' style='margin-bottom:6px;'>
           <input type='text' id='grpSearch' placeholder='搜索群名 / 群号' oninput='renderQceGroups()' style='flex:1;' />
@@ -834,18 +835,18 @@
         <div class='grp-list' id='grpList'><div class='grp-item'>加载中…</div></div>
         <div class='fld-label' id='grpTip' style='margin-top:4px;'></div>
       </div>
-      <div class='fld-row' style='flex-wrap:wrap;gap:14px;'>
+      <div class='fld-row windows-only' style='flex-wrap:wrap;gap:14px;'>
         <label class='chk'>从没导出过的群，首次导出最近
           <select id='qceNewDays'><option value='7'>7 天</option><option value='30'>30 天</option><option value='90'>90 天</option><option value='365'>1 年</option><option value='0'>全部历史</option></select></label>
         <label class='chk' title='只在 QCE 是由「一键更新」自动开启时才自动关闭'><input type='checkbox' id='qceAutoClose' /> 更新完自动关闭 QCE（Framework 版会恢复普通 QQ）</label>
       </div>
-      <div class='qce-exp'>
+      <div class='qce-exp windows-only'>
         <label class='chk'><input type='checkbox' id='qceAutoControl' /> <b>实验功能：让检索器自动开关 QCE、一键更新聊天记录</b></label>
         <div class='warn-text'>打开后，「开启 / 关闭 QCE」和「一键更新」会由检索器自动结束并重新打开 QQ。这部分还没有在各种电脑上充分测试：从 QQ 里打开的程序（浏览器、文档等）可能被一起关掉、没保存的内容会丢；电脑上跑着 NapCat 机器人时可能被误关。<br>不打开也能用：自己运行 QCE，在 QCE 网页里导出聊天记录，检索器会自动导入。</div>
       </div>
       <details class='adv'>
-        <summary>高级：导出目录、手动导入</summary>
-        <div class='fld-label' style='margin-top:8px;'>QCE 导出目录（一键更新把文件导出到这里，自动同步也监控这里）</div>
+        <summary id='qceExportsSummary'>高级：导出目录、手动导入</summary>
+        <div class='fld-label' id='qceExportLabel' style='margin-top:8px;'>QCE 导出目录（一键更新把文件导出到这里，自动同步也监控这里）</div>
         <div class='fld-row'><input type='text' id='qceExportDirInput' /><button onclick='pickQceExportDir()'><svg class='i'><use href='#i-folder'/></svg>选择…</button></div>
         <div class='row'>
           <button onclick='syncQceNow()' title='立刻扫描导出目录中的新增文件并关联图片'><svg class='i'><use href='#i-sync'/></svg>立即同步导出目录</button>
@@ -1000,7 +1001,7 @@ function renderBanners() {
   const ui = updStatus && updStatus.info;
   if (updStatus && updStatus.busy) h += `<div class='app-banner info'>${ico('download')}<span>${esc(updStatus.progress || '正在更新…')}</span></div>`;
   else if (updStatus && updStatus.progress && updStatus.progress.indexOf('更新失败') === 0) h += `<div class='app-banner warn'>${ico('alert')}<span>${esc(updStatus.progress)}</span><button onclick="window.open(updStatus.page, '_blank', 'noopener')">${ico('globe', 'sm')}去发布页手动下载</button></div>`;
-  else if (ui && ui.newer && ui.latest !== (updStatus.skip_version || '')) h += `<div class='app-banner info'>${ico('download')}<span>有新版本 v${esc(ui.latest)}（现在是 v${esc(updStatus.current)}）。更新会保留图库、星标和设置。</span><button onclick='showUpdateNotes()'>${ico('text', 'sm')}更新了什么</button><button onclick='skipUpdate()'>这个版本不再提示</button><button class='primary' onclick='installUpdate()'>${ico('download', 'sm')}下载并安装</button></div>`;
+  else if (ui && ui.newer && ui.latest !== (updStatus.skip_version || '')) h += `<div class='app-banner info'>${ico('download')}<span>有新版本 v${esc(ui.latest)}（现在是 v${esc(updStatus.current)}）。更新会保留图库、星标和设置。</span><button onclick='showUpdateNotes()'>${ico('text', 'sm')}更新了什么</button><button onclick='skipUpdate()'>这个版本不再提示</button><button class='primary' onclick='installUpdate()'>${ico('download', 'sm')}${isMac ? '下载 macOS 版' : '下载并安装'}</button></div>`;
   box.innerHTML = h;
 }
 
@@ -1020,7 +1021,7 @@ function renderUpdateBox() {
   let line = '还没有检查过';
   if (ui) line = ui.error ? `上次检查（${esc(ui.checked_at)}）失败：${esc(ui.error)}` : (ui.none ? `上次检查（${esc(ui.checked_at)}）：GitHub 上还没有发布版本` : (ui.newer ? `有新版本 v${esc(ui.latest)}（${esc(ui.checked_at)} 检查）` : `已经是最新版本（${esc(ui.checked_at)} 检查）`));
   box.innerHTML = `<div>当前版本 <b>v${esc(updStatus.current)}</b>　·　${line}</div>
-    <div class='fld-row' style='margin-top:6px;'><button onclick='checkUpdateNow(this)'>${ico('refresh', 'sm')}检查更新</button>${ui && ui.newer ? `<button class='primary' onclick='installUpdate()'>${ico('download', 'sm')}下载并安装 v${esc(ui.latest)}</button>` : ''}
+    <div class='fld-row' style='margin-top:6px;'><button onclick='checkUpdateNow(this)'>${ico('refresh', 'sm')}检查更新</button>${ui && ui.newer ? `<button class='primary' onclick='installUpdate()'>${ico('download', 'sm')}${isMac ? '下载 macOS 版' : '下载并安装'} v${esc(ui.latest)}</button>` : ''}
     <label class='chk'><input type='checkbox' ${updStatus.auto_check ? 'checked' : ''} onchange='setAutoCheckUpdate(this.checked)' /> 启动时自动检查（只读取 GitHub 上的版本号，不上传任何信息）</label></div>`;
 }
 async function checkUpdateNow(btn) {
@@ -1043,10 +1044,20 @@ async function skipUpdate() {
 function showUpdateNotes() {
   const ui = updStatus && updStatus.info; if (!ui) return;
   uiChoice(`v${ui.latest} 更新了什么`, `<div style='white-space:pre-wrap;max-height:50vh;overflow:auto;'>${esc(ui.notes || '（这个版本没有写更新说明）')}</div><div class='guide-tip'><a href='${esc(ui.url || updStatus.page)}' target='_blank' rel='noopener'>在 GitHub 上查看</a></div>`,
-    [{ key: '', label: '关闭' }, { key: 'go', label: '下载并安装', cls: 'primary' }], { html: true }).then(c => { if (c === 'go') installUpdate(); });
+    [{ key: '', label: '关闭' }, { key: 'go', label: isMac ? '下载 macOS 版' : '下载并安装', cls: 'primary' }], { html: true }).then(c => { if (c === 'go') installUpdate(); });
 }
 async function installUpdate() {
   const ui = updStatus && updStatus.info; if (!ui || !ui.newer) return;
+  if (isMac) {
+    const result = await api('/api/update_install', {});
+    if (result.url) {
+      const answer = await uiChoice('下载 macOS 新版本', '下载后先从菜单栏退出检索器，再用新版应用替换旧版。图库、星标和设置保存在数据目录。', [
+        { key: '', label: '取消' }, { key: 'get', label: '打开下载', cls: 'primary' }
+      ]);
+      if (answer === 'get') window.open(result.url, '_blank', 'noopener');
+    } else if (result.error) toast(result.error, 'err');
+    return;
+  }
   const c = await uiChoice('更新到 v' + ui.latest, `检索器会下载新版安装包（约 ${fmtBytes(ui.asset_size || 0)}），核对无误后运行它：检索器会自动关闭、换成新版、再重新打开，图库、星标和设置都会保留。` + '\n' + '更新期间这个页面会断开一会儿，完成后刷新就好。',
     [{ key: '', label: '取消' }, { key: 'ok', label: '开始更新', cls: 'primary' }]);
   if (c !== 'ok') return;
@@ -1338,6 +1349,15 @@ async function init() {
   const cfg = await api('/api/config');
   if (cfg.error) { setStatus('连不上后台程序'); renderBanners(); setTimeout(init, 3000); return; }
   isMac = cfg.platform === 'macos';
+  if (isMac) {
+    document.body.dataset.platform = 'macos';
+    document.querySelectorAll('#helpModal kbd').forEach(k => { if (k.textContent === 'Ctrl') k.textContent = '⌘'; });
+    document.querySelector('.sel-tip').textContent = '点卡片左下角方框勾选 · ⌘+点击 单选 · Shift+点击 连选 · Esc 清空';
+    document.querySelector('button[onclick="selectAllPage()"]').title = '勾选本页全部（⌘A）';
+    document.querySelectorAll('#sideBody button[onclick*="openSelectedSystem"]').forEach(b => { b.title = '用 macOS 默认看图应用打开'; });
+    document.querySelector('button[onclick*="revealSelected"]').title = '在访达（Finder）中显示原文件';
+    $('lbExternal').title = '用 macOS 默认看图应用打开';
+  }
   if (cfg.run_id) runId = cfg.run_id;
   bootBuild = cfg.build || ''; bootRunId = cfg.run_id || '';
   restoreSelect('scopeSelect', lsGet('tf_scope') || 'pos');
@@ -1579,9 +1599,15 @@ function guideSet(title, body, foot) {
   guideSet.step = guide.step;
 }
 function fmtCount(n) { n = n || 0; return n >= 10000 ? (n / 10000).toFixed(n >= 100000 ? 0 : 1) + ' 万' : String(n); }
-function qqAccName(a) { return a.nick ? `${a.nick}（${a.qq}）` : `QQ ${a.qq}`; }
+function qqAccName(a) { return a.account_label || (a.nick ? `${a.nick}（${a.qq}）` : `QQ ${a.qq}`); }
 async function guideGo(step) {
   guide.step = step;
+  if (step === 'qce' && isMac) {
+    guideSet(ico('chat') + '导入 QCE 聊天记录',
+      '<div>在可用的 QCE 中导出带图片文件名或 MD5 的记录。把导出文件复制到 Mac 后，可以选择一个目录自动同步，或手动导入 JSON、HTML、TXT、CSV。</div>',
+      `<button onclick='closeGuide()'>关闭</button><button onclick='importQqExport()'>手动导入…</button><button class='primary' onclick='closeGuide(); openQceSettings()'>设置导出目录…</button>`);
+    return;
+  }
   if (step === 'qce') {
     guideSet(ico('chat') + 'QCE 使用引导', `<div class='dhint'>正在检查这台电脑上有没有 QCE…（会搜一遍常见位置和各个磁盘，最多十几秒）</div>`, `<button onclick='closeGuide()'>关闭</button>`);
     const r = await api('/api/qce/find');
@@ -1591,7 +1617,7 @@ async function guideGo(step) {
     if (!guide.qceDir) guide.step = 'qce-intro';
   }
   if (step === 'qq' && !guide.roots) {
-    guideSet(ico('chat') + 'QQ 聊天图片', `<div class='dhint'>正在查找这台电脑上 QQ 保存聊天图片的位置…（找不到时会搜一遍各个磁盘，最多十几秒）</div>`, `<button onclick='guideGo("start")'>上一步</button>`);
+    guideSet(ico('chat') + 'QQ 聊天图片', `<div class='dhint'>${isMac ? "正在检查 macOS QQ 容器和常见 Tencent Files 位置…" : "正在查找这台电脑上 QQ 保存聊天图片的位置…（找不到时会搜一遍各个磁盘，最多十几秒）"}</div>`, `<button onclick='guideGo("start")'>上一步</button>`);
     const r = await api('/api/qq_detect');
     if (guide.step !== 'qq') return;
     guide.roots = r && !r.error ? (r.roots || []) : [];
@@ -1906,7 +1932,28 @@ async function deleteLibrary(i) {
   toast(`已删除图库「${f.name}」：索引 ${r.index} 条、缩略图 ${r.thumbs} 个（星标保留）`, 'ok', { timeout: 6000 });
 }
 // 绑定 Tiefsee（v2.3）：先自动找（正在运行的、运行过的、快捷方式、安装信息、商店版、常见位置，都没有再浅搜磁盘），找到让用户确认；找不到再手动选
+async function pickMacViewer() {
+  const found = await api('/api/tiefsee_detect');
+  if (found.error) return toast(found.error, 'err');
+  const candidates = found.candidates || [];
+  const options = [{ key: '', label: '取消' }, { key: 'pick', label: '选择 .app…' }];
+  if (found.current_ok) options.push({ key: 'clear', label: '恢复使用预览' });
+  candidates.forEach((a, i) => options.push({ key: String(i), label: macViewerName(a.path) }));
+  const choice = await uiChoice('绑定看图应用', found.current_ok
+    ? '当前绑定：' + found.current
+    : '默认使用 macOS「预览」。也可以选择其它已安装的看图应用。', options);
+  if (choice === 'pick') return pickTiefseeManually();
+  if (choice === '' || choice === undefined) return;
+  const selected = choice === 'clear' ? '' : candidates[Number(choice)]?.path;
+  if (selected === undefined) return;
+  const result = await api('/api/tiefsee_set', { path: selected });
+  if (result.error) return toast(result.error, 'err');
+  tiefseeExePath = result.path;
+  updateViewerLabels();
+  toast(tiefseeExePath ? '已绑定 ' + macViewerName(tiefseeExePath) : '已恢复使用预览', 'ok');
+}
 async function pickTiefsee() {
+  if (isMac) return pickMacViewer();
   setStatus('正在查找 Tiefsee…');
   const r = await api('/api/tiefsee_detect');
   setStatus(formatStatusCount(totalMatched));
@@ -1936,15 +1983,17 @@ async function pickTiefsee() {
 async function pickTiefseeManually() {
   const res = await api('/api/pick_tiefsee', {});
   if (res.error) return toast(res.error, 'err');
-  if (res.path) { tiefseeExePath = res.path; updateViewerLabels(); toast('已绑定 Tiefsee：' + res.path, 'ok'); }
+  if (res.path) { tiefseeExePath = res.path; updateViewerLabels(); toast((isMac ? '已绑定看图应用：' : '已绑定 Tiefsee：') + res.path, 'ok'); }
 }
 // 打开图片后：后台自动找到并绑定了 Tiefsee 时更新按钮；选了用 Tiefsee 打开却没找到时提示去绑定
 function afterViewerOpened(res, wantTiefsee) {
+  if (isMac) return;
   if (res && res.tiefsee_exe && res.tiefsee_exe !== tiefseeExePath) { tiefseeExePath = res.tiefsee_exe; updateViewerLabels(); toast('已自动找到并绑定 Tiefsee：' + res.tiefsee_exe, 'ok', { timeout: 3500 }); }
   else if (res && res.ok && !res.used_tiefsee && wantTiefsee && !tiefseeExePath)
     toast('没找到 Tiefsee，已用 Windows 看图打开', 'warn', { action: { label: '绑定 Tiefsee', fn: pickTiefsee } });
 }
 async function openQce() {
+  if (isMac) { openGuide('qce'); return; }
   $('syncHint').textContent = '正在连接 QCE…';
   const res = await api('/api/open_qce', {});
   if (res.error) { $('syncHint').textContent = ''; return toast(res.error, 'err'); }
@@ -2013,7 +2062,7 @@ async function openFilteredInTiefsee(checkedOnly) {
   setStatus(formatStatusCount(totalMatched));
   if (res.error) return uiAlert('没能打开看图软件', res.error);
   afterViewerOpened(res, true);
-  toast(`已用${res.used_tiefsee ? ' Tiefsee ' : '系统看图'}打开（${res.opened_name ? '从 ' + res.opened_name + ' 开始，' : ''}共 ${res.total} 张），在看图软件里按 ← → 翻看${res.copied ? `\n（这个磁盘不支持硬链接，复制了 ${res.copied} 张）` : ''}`, 'ok');
+  toast(`已用${isMac ? macViewerName(res.viewer_app) : (res.used_tiefsee ? ' Tiefsee ' : '系统看图')}打开（${res.opened_name ? '从 ' + res.opened_name + ' 开始，' : ''}共 ${res.total} 张），在看图软件里按 ← → 翻看${res.copied ? `\n（这个磁盘不支持硬链接，复制了 ${res.copied} 张）` : ''}`, 'ok');
 }
 
 // 批量复制 / 移动：先选目标文件夹 → 页面内确认框写清「多少张、什么条件、到哪里」→ 执行时后台再核对张数（审查 F1）→ 移动后可撤销（功能建议 6）
@@ -2068,7 +2117,7 @@ async function undoMove() {
 }
 
 async function shutdownApp() {
-  const c = await uiChoice('退出检索器', '会清理「翻看」用的临时文件并关闭后台程序。之后要用时从桌面或开始菜单重新打开。', [{ key: '', label: '取消' }, { key: 'ok', label: '退出', cls: 'danger' }]);
+  const c = await uiChoice('退出检索器', isMac ? '退出会关闭后台并清理翻看队列。下次从应用程序中重新打开。' : '会清理「翻看」用的临时文件并关闭后台程序。之后要用时从桌面或开始菜单重新打开。', [{ key: '', label: '取消' }, { key: 'ok', label: '退出', cls: 'danger' }]);
   if (c !== 'ok') return;
   await api('/api/shutdown', {});
   setStatus('后台已退出，可以关闭这个标签页了');
@@ -3182,11 +3231,15 @@ function initLightboxViewer() {
 }
 // ===== 看图按钮：Tiefsee 相关按钮的文字和图标；Tiefsee 图标从已绑定的 Tiefsee.exe 实时提取，拿不到时退回 🖼️ =====
 let tiefseeExePath = '';   // 已绑定的 Tiefsee.exe 路径（也用作图标地址的缓存键，换路径后图标跟着刷新）
+function macViewerName(path) {
+  const name = String(path || '').split('/').pop().replace(/\.app$/i, '');
+  return !name || name === 'Preview' ? '预览' : name;
+}
 function tfIconHtml() {
-  return tiefseeExePath ? `<img class='tf-ico' src='/api/tiefsee_icon?k=${encodeURIComponent(tiefseeExePath)}' alt='' onerror="this.outerHTML=ico('image')">` : ico('image');
+  return tiefseeExePath || isMac ? `<img class='tf-ico' src='/api/tiefsee_icon?k=${esc(encodeURIComponent(tiefseeExePath))}' alt='' onerror="this.outerHTML=ico('image')">` : ico('image');
 }
 function browseTip(checkedOnly) {
-  const who = 'Tiefsee';
+  const who = isMac ? macViewerName(tiefseeExePath) : 'Tiefsee';
   const n = checkedOnly ? checkedIds.size : totalMatched;
   const so = document.getElementById('sortSelect'), sortName = so.options[so.selectedIndex] ? so.options[so.selectedIndex].text : '当前排序';
   return `把${checkedOnly ? '勾选的图片' : '当前筛选出的全部图片'}${n ? `（${n} 张）` : ''}按「${sortName}」的顺序交给 ${who}，从右侧选中的那张开始打开。\n`
@@ -3200,6 +3253,21 @@ function updateBrowseTips() {
 }
 function updateViewerLabels() {
   const icon = tfIconHtml();
+  if (isMac) {
+    const viewer = macViewerName(tiefseeExePath);
+    $('btnExternalView').innerHTML = icon + '用 ' + esc(viewer) + ' 打开当前图片';
+    $('btnExternalView').title = '用已选择的 macOS 看图应用打开';
+    $('lbExternal').innerHTML = ico('image') + `<span class='t'>用默认看图应用打开</span>`;
+    document.querySelectorAll('.js-browse-all, .js-browse-side').forEach(b => {
+      b.innerHTML = icon + "<span class='t'>翻看全部</span>"; b.title = browseTip(false);
+    });
+    const checked = $('btnViewChecked');
+    checked.innerHTML = icon + "<span class='t'>翻看勾选</span>"; checked.title = browseTip(true);
+    const binding = $('btnTiefsee');
+    binding.innerHTML = icon + `<span class='t'>${tiefseeExePath ? '已绑定 ' + esc(viewer) : '绑定看图应用'}</span>`;
+    binding.title = tiefseeExePath || '选择 .app 看图应用（默认用预览）';
+    return;
+  }
   $('btnExternalView').innerHTML = icon + 'Tiefsee 打开当前图片';
   $('lbExternal').innerHTML = ico('image') + `<span class='t'>用系统看图打开</span>`;
   document.querySelectorAll('.js-browse-all').forEach(b => { b.innerHTML = icon + `<span class='t'>Tiefsee 翻看全部</span>`; b.title = browseTip(false); });
@@ -3508,6 +3576,18 @@ async function refreshQceStatus() {
 }
 
 function renderQceStatus(st) {
+  if (isMac) {
+    const label = st.configured ? 'QCE 导入' : 'QCE 导入未设置';
+    $('qceTriggerText').textContent = label;
+    $('qcePillText').textContent = label;
+    $('qceTrigger').title = '导出目录、手动导入和同步状态';
+    $('qcePill').title = st.export_dir || label;
+    ['btnQcePower', 'btnQceUpdate', 'btnQceCancel'].forEach(id => { $(id).style.display = 'none'; });
+    const hint = $('qceManualHint');
+    hint.style.display = '';
+    hint.textContent = st.guidance || '导入 QCE 聊天记录，或设置导出目录自动同步。';
+    return;
+  }
   const pill = document.getElementById('qcePill'), txt = document.getElementById('qcePillText');
   const power = document.getElementById('btnQcePower'), upd = document.getElementById('btnQceUpdate');
   const cancel = document.getElementById('btnQceCancel'), jobEl = document.getElementById('qceJob');
@@ -3668,6 +3748,13 @@ async function openQceSettings() {
   const st = qceStatus || await api('/api/qce/status');
   document.getElementById('qceDirInput').value = cfg.qce_dir || '';
   document.getElementById('qceExportDirInput').value = cfg.qce_export_dir || '';
+  if (isMac) {
+    $('qceModal').style.display = 'flex';
+    $('qceModal').querySelector('details').open = true;
+    $('qceExportsSummary').textContent = '导出目录和手动导入';
+    $('qceExportLabel').textContent = 'QCE 导出目录';
+    return;
+  }
   restoreSelect('qceNewDays', String(typeof st.new_group_days === 'number' ? st.new_group_days : 30));
   document.getElementById('qceAutoClose').checked = !!st.auto_close;
   document.getElementById('qceAutoControl').checked = !!st.auto_control;

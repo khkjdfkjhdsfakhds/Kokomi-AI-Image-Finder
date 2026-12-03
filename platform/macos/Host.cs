@@ -47,6 +47,7 @@ internal static partial class Program
                 new Thread(StartupBackgroundWork) { IsBackground = true, Name = "Startup", Priority = ThreadPriority.BelowNormal }.Start();
                 _bgTimer = new Timer(BackgroundTick, null, 3000, 4000);
                 StartThumbCacheStatsScan();
+                StartUpdateChecker();
 
                 WriteTextAtomic(InstancePath, NewJson().Serialize(MacHealth()), false);
                 Console.WriteLine(url);
@@ -135,17 +136,31 @@ internal static partial class Program
     private static void BindMacListener()
     {
         int requestedPort = Port;
-        _listener = new TcpListener(IPAddress.Loopback, requestedPort);
-        try { _listener.Start(); }
-        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse ||
-            ex.SocketErrorCode == SocketError.AccessDenied)
+        _listener = TryBindPort(requestedPort);
+        if (_listener == null)
         {
-            _listener.Stop();
-            _listener = new TcpListener(IPAddress.Loopback, 0);
-            _listener.Start();
+            if (requestedPort == DefaultPort)
+            {
+                // Reuse a predictable origin while the default port is busy, so browser settings survive restart.
+                for (int port = DefaultPort + 1; port <= DefaultPort + 57 && _listener == null; port++)
+                    _listener = TryBindPort(port);
+            }
+            _listener ??= TryBindPort(0) ?? throw new IOException("无法监听本机端口。");
             LogWarn($"端口 {requestedPort} 不可用（监听进程 {string.Join(", ", NativeMethods.GetTcpOwnerPids(requestedPort))}），已改用 {((IPEndPoint)_listener.LocalEndpoint).Port}");
         }
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
         _listenerNoInherit = NativeMethods.DisableHandleInheritance(_listener.Server);
     }
+    private static TcpListener TryBindPort(int port)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, port);
+        try { listener.Start(); return listener; }
+        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse ||
+            ex.SocketErrorCode == SocketError.AccessDenied)
+        {
+            listener.Stop();
+            return null;
+        }
+    }
+
 }

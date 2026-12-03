@@ -11,10 +11,10 @@ import time
 from urllib.request import Request, urlopen
 
 
-def request(url, route, body=None):
+def request(url, route, body=None, timeout=3):
     payload = None if body is None else json.dumps(body).encode()
     req = Request(url + route, payload, {"Content-Type": "application/json"})
-    with urlopen(req, timeout=3) as result:
+    with urlopen(req, timeout=timeout) as result:
         data = result.read()
         return json.loads(data) if result.headers.get_content_type() == "application/json" else data
 
@@ -32,11 +32,16 @@ def wait_for(check, seconds=12):
     raise AssertionError("Timed out waiting for " + check.__name__)
 
 
-def start(binary, home, data, port=0, env=None):
-    args = [str(binary), "--no-browser", f"--port={port}"]
+def start(binary, home, data, port=0, env=None, args=()):
+    test_data = data or home / "Library/Application Support/Kokomi-AI-Image-Finder"
+    test_data.mkdir(parents=True, exist_ok=True)
+    config = test_data / "tiefsee_filter_config.json"
+    if not config.exists():
+        config.write_text(json.dumps({"auto_check_update": False}))
+    command = [str(binary), "--no-browser", f"--port={port}", *args]
     if data is not None:
-        args.append(f"--data-dir={data}")
-    return subprocess.Popen(args, cwd=home, env={**os.environ, "HOME": str(home), **(env or {})},
+        command.append(f"--data-dir={data}")
+    return subprocess.Popen(command, cwd=home, env={**os.environ, "HOME": str(home), **(env or {})},
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
 
@@ -49,8 +54,8 @@ def ready(data):
 
 
 @contextlib.contextmanager
-def backend(binary, home, data, port=0, env=None):
-    process = start(binary, home, data, port, env)
+def backend(binary, home, data, port=0, env=None, args=()):
+    process = start(binary, home, data, port, env, args)
     actual = data or home / "Library/Application Support/Kokomi-AI-Image-Finder"
     try:
         url, health = ready(actual)

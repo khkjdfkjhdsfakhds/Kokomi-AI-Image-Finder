@@ -18,14 +18,35 @@ namespace TiefseeFilterApp
     // 核对大小（GitHub 提供 sha256 时也核对），然后以 --dir=本程序目录 --auto 运行安装包：安装包会关掉本程序、换上新版、再启动。
     internal static partial class Program
     {
+#if MACOS
+        private const string UpdateRepo = "khkjdfkjhdsfakhds/Kokomi-AI-Image-Finder";
+        private static readonly Regex UpdateAssetRe = new Regex(
+            @"^Kokomi-AI-Image-Finder-(?:macos-(?:arm64|universal)-v\d+(?:\.\d+){1,2}|v\d+(?:\.\d+){1,2}-macos-(?:arm64|universal))\.(?:zip|dmg)$",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+#else
         private const string UpdateRepo = "kokomichanchan/Kokomi-AI-Image-Finder";
-        private const string UpdatePage = "https://github.com/" + UpdateRepo + "/releases";
         // GitHub 可能改掉附件名里的中文，所以 Releases 里用英文名「Kokomi-AI-Image-Finder-Setup-v版本号.exe」（2026-12-03 v1.0 起），中文名也照样认
         private static readonly Regex UpdateAssetRe = new Regex(@"^(扣扣米原图检索器_安装升级_|Kokomi-AI-Image-Finder-Setup-)v\d+(\.\d+){1,2}\.exe$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+#endif
+        private const string UpdatePage = "https://github.com/" + UpdateRepo + "/releases";
+        private const string GitHubUpdateFeed = "https://api.github.com/repos/" + UpdateRepo + "/releases/latest";
+#if MACOS
+        private static Uri LocalDevReleaseFeed
+        {
+            get
+            {
+                if (_devMode && Uri.TryCreate(Environment.GetEnvironmentVariable("KOKOMI_DEV_UPDATE_FEED"), UriKind.Absolute, out Uri url) &&
+                    url.Scheme == "http" && url.IsLoopback) return url;
+                return null;
+            }
+        }
+#endif
         private static readonly object _updLock = new object();
         private static Dictionary<string, object> _updInfo;       // 最近一次检查的结果
+#if !MACOS
         private static int _updBusy;                               // 1 = 正在下载 / 安装
         private static string _updProgress = "";
+#endif
 
         private static void StartUpdateChecker()
         {
@@ -33,7 +54,11 @@ namespace TiefseeFilterApp
             {
                 try
                 {
+#if MACOS
+                    Thread.Sleep(LocalDevReleaseFeed != null ? 150 : 30000);
+#else
                     Thread.Sleep(30000);   // 等启动时载入图库那一阵忙完
+#endif
                     while (_running)
                     {
                         if (_config.auto_check_update) { try { CheckUpdateNow(); } catch (Exception ex) { LogError("检查更新", ex); } }
@@ -77,16 +102,22 @@ namespace TiefseeFilterApp
             string json;
             try
             {
-                var req = NewGitHubRequest("https://api.github.com/repos/" + UpdateRepo + "/releases/latest", 10000);
+                string feed = GitHubUpdateFeed;
+#if MACOS
+                feed = LocalDevReleaseFeed?.AbsoluteUri ?? feed;
+#endif
+                var req = NewGitHubRequest(feed, 10000);
                 using (var resp = (HttpWebResponse)req.GetResponse())
                 using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
                     json = sr.ReadToEnd();
             }
             catch (WebException ex)
             {
-                var hr = ex.Response as HttpWebResponse;
-                if (hr != null && hr.StatusCode == HttpStatusCode.NotFound) { res["ok"] = true; res["newer"] = false; res["none"] = true; res["msg"] = "还没有发布过版本"; }
-                else { res["ok"] = false; res["error"] = "连不上 GitHub（" + ex.Message + "）"; }
+                using (var hr = ex.Response as HttpWebResponse)
+                {
+                    if (hr != null && hr.StatusCode == HttpStatusCode.NotFound) { res["ok"] = true; res["newer"] = false; res["none"] = true; res["msg"] = "还没有发布过版本"; }
+                    else { res["ok"] = false; res["error"] = "连不上 GitHub（" + ex.Message + "）"; }
+                }
                 lock (_updLock) { _updInfo = res; }
                 LogInfo("检查更新：" + (res.ContainsKey("error") ? res["error"] : res["msg"]));
                 return res;
@@ -122,7 +153,11 @@ namespace TiefseeFilterApp
             return new Dictionary<string, object>
             {
                 { "current", KokomiBuild.BuildInfo.AppVersion }, { "auto_check", _config.auto_check_update }, { "skip_version", _config.skip_update_version ?? "" },
+#if MACOS
+                { "info", info }, { "busy", false }, { "progress", "" }, { "page", UpdatePage }
+#else
                 { "info", info }, { "busy", _updBusy == 1 }, { "progress", _updProgress }, { "page", UpdatePage }
+#endif
             };
         }
 
@@ -141,6 +176,13 @@ namespace TiefseeFilterApp
             lock (_updLock) { info = _updInfo; }
             if (info == null || !(info.ContainsKey("newer") && info["newer"] is bool && (bool)info["newer"])) return new Dictionary<string, object> { { "error", "没有可以安装的新版本，请先检查更新。" } };
             string url = info.ContainsKey("asset_url") ? (info["asset_url"] as string ?? "") : "", name = info.ContainsKey("asset_name") ? (info["asset_name"] as string ?? "") : "";
+#if MACOS
+            if (UpdateAssetRe.IsMatch(name) && Uri.TryCreate(url, UriKind.Absolute, out Uri download) &&
+                download.Scheme == "https" && download.Host == "github.com" &&
+                download.AbsolutePath.StartsWith("/" + UpdateRepo + "/releases/download/", StringComparison.Ordinal))
+                return new Dictionary<string, object> { { "ok", true }, { "url", url }, { "page", UpdatePage } };
+            return new Dictionary<string, object> { { "ok", true }, { "url", UpdatePage }, { "page", UpdatePage } };
+#else
             if (url.Length == 0 || !UpdateAssetRe.IsMatch(name)) return new Dictionary<string, object> { { "error", "这个版本没有附带安装包，请到发布页手动下载。" }, { "page", UpdatePage } };
             Uri u;
             if (!Uri.TryCreate(url, UriKind.Absolute, out u) || u.Scheme != "https" || !(u.Host == "github.com" || u.Host.EndsWith(".githubusercontent.com")))
@@ -197,6 +239,7 @@ namespace TiefseeFilterApp
             }) { IsBackground = true, Name = "UpdateInstall" };
             th.Start();
             return new Dictionary<string, object> { { "ok", true }, { "progress", _updProgress } };
+#endif
         }
     }
 }
