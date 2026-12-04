@@ -928,6 +928,8 @@
       <button id='lbCheck' onclick='lbToggleCheck()' title='勾选 / 取消勾选（空格）'><svg class='i'><use href='#i-square'/></svg><span class='t'>勾选</span></button>
       <button id='lbSimilar' onclick='startSimilar(selectedItem)' title='在全部已导入的图库里找和这张图相似的图（同一张图被缩小、压缩、转发过也能找到）'><svg class='i'><use href='#i-search'/></svg><span class='t'>找相似图</span></button>
       <button onclick='copySelectedImage()' title='复制原图到剪贴板'><svg class='i'><use href='#i-clipboard'/></svg><span class='t'>复制图片</span></button>
+      <button id='lbTomatoCopy' onclick='copyTomatoImage()' title='用小番茄的算法打乱这张图，生成混淆图并复制到剪贴板：粘贴到 QQ 等聊天窗口发送，对方用小番茄或本软件就能还原'><svg class='i'><use href='#i-copy'/></svg><span class='t'>复制混淆图</span></button>
+      <button id='lbTomatoFix' onclick='toggleManualTomato()' title='手动解除小番茄混淆：自动没认出来的混淆图点这里还原；解错了再点一次撤销'><svg class='i'><use href='#i-sync'/></svg><span class='t'>解混淆</span></button>
       <button id='lbExternal' onclick='openSelectedSystem()' title='用 Windows 自带的看图软件打开（Tiefsee 在右边信息栏「打开」的小箭头里）'>系统看图</button>
       <button id='lbInfoBtn' onclick='lbToggleInfo()' title='显示 / 隐藏信息栏：提示词、发送者、模型（I）'><svg class='i'><use href='#i-info'/></svg><span class='t'>信息</span></button>
       <button onclick='closeLightbox()' title='关闭（Esc）'><svg class='i'><use href='#i-x'/></svg><span class='t'>关闭</span></button>
@@ -1105,14 +1107,14 @@ function initSideResizer() {
 }
 function setStatus(t) { document.getElementById('statusText').textContent = t; }
 function thumbUrl(it) {
-  return `/api/thumb?id=${encodeURIComponent(it.id)}&r=${encodeURIComponent(runId)}&m=${encodeURIComponent(it.mtime || '')}&s=${encodeURIComponent(it.size || 0)}${it.tomato ? '&tm=1' : ''}`;
+  return `/api/thumb?id=${encodeURIComponent(it.id)}&r=${encodeURIComponent(runId)}&m=${encodeURIComponent(it.mtime || '')}&s=${encodeURIComponent(it.size || 0)}${it.tomato ? '&tm=1' + (it._tmv ? '&tmv=' + it._tmv : '') : ''}`;
 }
 
 function esc(s) {
   return String(s || '').replace(/[&<>'\x22]/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','\x22':'&quot;','\x27':'&#39;'}[m]));
 }
 function imgUrl(it) {
-  return `/api/img?id=${encodeURIComponent(it.id)}&r=${encodeURIComponent(runId)}&m=${encodeURIComponent(it.mtime || '')}&s=${encodeURIComponent(it.size || 0)}${it.tomato ? '&tm=1' : ''}`; // tm：混淆图换成还原后的样子，URL 也要变，免得浏览器用缓存里打乱的那张
+  return `/api/img?id=${encodeURIComponent(it.id)}&r=${encodeURIComponent(runId)}&m=${encodeURIComponent(it.mtime || '')}&s=${encodeURIComponent(it.size || 0)}${it.tomato ? '&tm=1' + (it._tmv ? '&tmv=' + it._tmv : '') : ''}`; // tm：混淆图换成还原后的样子，URL 也要变，免得浏览器用缓存里打乱的那张
 }
 // 请求后台：永远不抛异常。连不上 / 出错时返回 { error, offline? }，调用方按 res.error 提示（以前请求失败页面毫无反应，审查 F5）
 async function api(url, body) {
@@ -3312,6 +3314,11 @@ function updateLightboxButtons() {
   $('lbStar').classList.toggle('star-toggle', true); $('lbStar').classList.toggle('active', st);
   $('lbCheck').innerHTML = ico(ck ? 'check-square' : 'square') + `<span class='t'>${ck ? '已勾选' : '勾选'}</span>`;
   $('lbCheck').classList.toggle('on', ck);
+  // 解混淆按钮：已经是还原后的样子时变成「撤销解混淆」
+  const restoredNow = selectedItem.drop ? !!selectedItem.untomato : !!selectedItem.tomato;
+  $('lbTomatoFix').innerHTML = ico(restoredNow ? 'undo' : 'sync') + `<span class='t'>${restoredNow ? '撤销解混淆' : '解混淆'}</span>`;
+  $('lbTomatoFix').title = restoredNow ? (selectedItem.drop ? '切回拖进来时的原图' : '这不是混淆图：改回原样显示') : '手动解除小番茄混淆：自动没认出来的混淆图点这里还原；解错了再点一次撤销';
+  $('lbTomatoFix').classList.toggle('on', restoredNow);
 }
 function lbStep(d) {
   if (dropMode) { // 拖入查看：在这次拖进来的几张之间切换
@@ -3436,7 +3443,43 @@ async function markNotTomato() {
     const img = card.querySelector('.thumb-box > img:not(.drag-src)'); if (img) img.src = thumbUrl(it) + '&raw=1';
   }
   $('sideImg').src = imgUrl(it) + '&raw=1'; renderSideTomato();
+  if (lbOpen && !dropMode && selectedItem === it) { $('lbImg').dataset.id = ''; lbRender(); }
   toast('已改回原样显示这张图', 'ok');
+}
+// 手动解混淆（自动没认出来的混淆图）/ 撤销：图库里的图记成混淆图并换成还原后的样子；拖进来的图换成一条还原后的新记录（可以切回原图）
+async function toggleManualTomato() {
+  const it = selectedItem; if (!it) return;
+  if (it.drop) {
+    if (it.untomato && it._orig) { swapDropItem(it._orig); return toast('已切回拖进来时的原图', 'ok'); }
+    if (it.untomato) return toast('这张已经是解除混淆后的样子了', 'ok');
+    setStatus('正在解混淆…');
+    const res = await api('/api/drop_untomato', { id: it.id });
+    setStatus(formatStatusCount(totalMatched));
+    if (res.error) return toast(res.error, 'err');
+    const ni = res.item; ni._orig = it;
+    swapDropItem(ni);
+    return toast(res.warn || (ni.source !== 'none' ? '已解除混淆，还读出了图里藏着的参数' : '已解除混淆'), res.warn ? 'warn' : 'ok', { timeout: res.warn ? 7000 : 3000 });
+  }
+  if (it.tomato) return markNotTomato();
+  setStatus('正在解混淆…');
+  const res = await api('/api/tomato_mark', { id: it.id, tomato: true });
+  setStatus(formatStatusCount(totalMatched));
+  if (res.error) return toast(res.error, 'err');
+  it.tomato = true; it._tmv = Date.now(); // _tmv：换掉浏览器里缓存的旧还原图（手动可能换了来源 / 方向）
+  const card = document.querySelector(`#grid .card[data-id='${it.id}']`);
+  if (card) {
+    const img = card.querySelector('.thumb-box > img:not(.drag-src)'); if (img) img.src = thumbUrl(it);
+    const box = card.querySelector('.thumb-box');
+    if (box && !box.querySelector('.tomato-badge')) box.insertAdjacentHTML('beforeend', `<span class='tomato-badge' title='小番茄混淆图：显示的是还原后的样子（原文件没有改动）'>混淆图</span>`);
+  }
+  if (selectedItem === it) { $('sideImg').src = imgUrl(it); renderSideTomato(); }
+  if (lbOpen && !dropMode && selectedItem === it) { $('lbImg').dataset.id = ''; lbRender(); }
+  toast(res.warn || (res.other_copy ? '已解除混淆（用的是这张图没被 QQ 缩小的另一份）' : '已解除混淆'), res.warn ? 'warn' : 'ok', { timeout: res.warn ? 7000 : 3000 });
+}
+function swapDropItem(ni) {
+  if (!dropMode) return;
+  dropList[dropIdx] = ni; selectedItem = ni;
+  applyDropInfoRule(); lbRender();
 }
 // 「复制混淆图到剪贴板」（v1.0）：后台用小番茄的算法打乱像素，存成 PNG 放进剪贴板
 async function copyTomatoImage() {
