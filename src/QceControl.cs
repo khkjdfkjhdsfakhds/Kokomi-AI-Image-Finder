@@ -35,7 +35,11 @@ namespace TiefseeFilterApp
 
         private sealed class QceJob
         {
-            public bool Running, Cancel, StartedQce;
+            public bool Running, StartedQce;
+            public volatile bool Cancel;
+#if MACOS
+            public bool ClosedQq;
+#endif
             public string Phase = "", Current = "", Message = "", CurrentTaskId = "";
             public int Total, Done, Failed, Messages;
             public long StartedAt, FinishedAt;
@@ -44,7 +48,9 @@ namespace TiefseeFilterApp
 
         private static readonly object _qceJobLock = new object();
         private static QceJob _qceJob = new QceJob();
+#if !MACOS
         private static readonly Dictionary<int, KeyValuePair<bool, DateTime>> _qqInjectCache = new Dictionary<int, KeyValuePair<bool, DateTime>>();
+#endif
         private static readonly Regex QceReadmeVerRe = new Regex(@"QCE\s*版本\s*[:：]\s*v?([\w\.\-]+)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex NapcatReadmeVerRe = new Regex(@"NapCat\s*版本\s*[:：]\s*(v?[\w\.\-]+)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex NapcatAccountCfgRe = new Regex(@"^napcat_(\d{5,12})\.json$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
@@ -54,8 +60,17 @@ namespace TiefseeFilterApp
         {
             var info = new QceInfo();
             dir = (dir ?? "").Trim().TrimEnd('\\', '/');
+#if MACOS
+            dir = LocalMacQcePath(dir);
+#endif
             if (dir.Length == 0 || !Directory.Exists(dir)) return info;
             info.Exists = true; info.Dir = dir;
+#if MACOS
+            Func<string, string> f = n => LocalMacQcePath(Path.Combine(dir, n));
+            string launcher = f("launcher-user.sh");
+            if (launcher == Path.Combine(dir, "launcher-user.sh") && File.Exists(launcher))
+            { info.Edition = "macos"; info.Launcher = launcher; }
+#else
             Func<string, string> f = n => Path.Combine(dir, n);
             if (File.Exists(f("napiLoader.bat")) && (File.Exists(f("napiloader.dll")) || File.Exists(f("napimain.exe"))))
             { info.Edition = "framework"; info.Launcher = f("napiLoader.bat"); }
@@ -64,12 +79,16 @@ namespace TiefseeFilterApp
                 foreach (string n in new[] { "launcher-user.bat", "launcher.bat", "napcat.bat", "NapCatWinBootMain.exe" })
                     if (File.Exists(f(n))) { info.Edition = "shell"; info.Launcher = f(n); break; }
             }
+#endif
             try
             {
                 string readme = File.Exists(f("README.txt")) ? File.ReadAllText(f("README.txt"), Encoding.UTF8) : (File.Exists(f("README.md")) ? File.ReadAllText(f("README.md"), Encoding.UTF8) : "");
                 var m1 = QceReadmeVerRe.Match(readme); if (m1.Success) info.QceVersion = m1.Groups[1].Value;
                 var m2 = NapcatReadmeVerRe.Match(readme); if (m2.Success) info.NapcatVersion = m2.Groups[1].Value;
-                string pkg = Path.Combine(dir, "plugins", "napcat-plugin-qce", "package.json");
+                string pkg = f(Path.Combine("plugins", "napcat-plugin-qce", "package.json"));
+#if MACOS
+                if (!File.Exists(pkg)) pkg = f(Path.Combine("plugins", "qq-chat-exporter", "package.json"));
+#endif
                 if (info.QceVersion.Length == 0 && File.Exists(pkg))
                 {
                     var p = NewJson().DeserializeObject(File.ReadAllText(pkg, Encoding.UTF8)) as IDictionary<string, object>;
@@ -87,14 +106,18 @@ namespace TiefseeFilterApp
                         var m = NapcatAccountCfgRe.Match(fi.Name);
                         if (m.Success) info.Accounts.Add(m.Groups[1].Value);
                     }
-                    string qqPathFile = Path.Combine(cfg, "qq_path.txt");
+                    string qqPathFile = f(Path.Combine("config", "qq_path.txt"));
                     if (File.Exists(qqPathFile)) info.QqPath = (File.ReadAllText(qqPathFile, Encoding.Default) ?? "").Trim().Trim('"');
                 }
             }
             catch { }
+#if MACOS
+            info.QqPath = ResolveMacQqPath(info.QqPath);
+#endif
             return info;
         }
 
+#if !MACOS
         /// <summary>没设置过 QCE 目录时自动推测：旧配置里的启动文件所在目录（及上一级）、正在运行的 QCE 相关进程所在目录。</summary>
         private static string GuessQceDir()
         {
@@ -197,13 +220,25 @@ namespace TiefseeFilterApp
             foreach (int pid in order) { try { using (var p = Process.GetProcessById(pid)) { p.Kill(); p.WaitForExit(3000); } } catch { } }
         }
 
+#endif
         // ---------- QCE 接口 ----------
         private static Dictionary<string, object> QceApiCall(string method, string path, object body, int timeoutMs)
         {
-            var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + QcePort + path);
+#if MACOS
+            return MacQceApiCall(method, path, body, timeoutMs);
+#else
+            return SendQceRequest(method, path, body, timeoutMs, QcePort, TryReadQceToken());
+#endif
+        }
+
+        private static Dictionary<string, object> SendQceRequest(string method, string path, object body, int timeoutMs, int port, string token)
+        {
+            var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + path);
+#if MACOS
+            req.AllowAutoRedirect = false;
+#endif
             req.Method = method; req.Proxy = null; req.KeepAlive = false;
             req.Timeout = timeoutMs; req.ReadWriteTimeout = timeoutMs; req.Accept = "application/json";
-            string token = TryReadQceToken();
             if (token.Length > 0) { req.Headers["Authorization"] = "Bearer " + token; req.Headers["X-Access-Token"] = token; }
             if (body != null)
             {
@@ -221,6 +256,9 @@ namespace TiefseeFilterApp
                 Dictionary<string, object> d = null;
                 try { d = NewJson().DeserializeObject(txt) as Dictionary<string, object>; } catch { }
                 if (d == null) d = new Dictionary<string, object> { { "success", false }, { "raw", txt.Length > 300 ? txt.Substring(0, 300) : txt } };
+#if MACOS
+                if ((int)resp.StatusCode < 200 || (int)resp.StatusCode >= 300) d["success"] = false;
+#endif
                 d["__http"] = (int)resp.StatusCode;
                 return d;
             }
@@ -230,11 +268,17 @@ namespace TiefseeFilterApp
         private static string QceErr(Dictionary<string, object> r)
         {
             if (r == null) return "无响应";
+#if MACOS
+            string status = ToInvariantString(JGet(r, "__http"));
+            if (status == "401" || status == "403") return "QCE 访问令牌无效，或 QCE 未允许本机访问。";
+            return status.Length > 0 ? "QCE 请求失败（HTTP " + status + "）" : "QCE 请求失败。";
+#else
             string msg = JStr(JGet(r, "error") as IDictionary<string, object>, "message");
             if (msg.Length == 0) msg = JStr(r, "message");
             object http; if (msg.Length == 0 && r.TryGetValue("__http", out http)) msg = "HTTP " + http;
             if (ToInvariantString(JGet(r, "__http")) == "401" || ToInvariantString(JGet(r, "__http")) == "403") msg += "（QCE 密钥不对或已失效：请在 QCE 网页重新登录一次）";
             return msg;
+#endif
         }
 
         private static void FindQceAccount(object node, int depth, ref string uin, ref string nick)
@@ -250,10 +294,22 @@ namespace TiefseeFilterApp
             }
         }
 
+#if !MACOS
+        private static bool IsQcePortOpen(int timeoutMs) => IsTcpPortOpen(QcePort, timeoutMs);
+#endif
         private static bool QceApiReady(int timeoutMs)
         {
-            if (!IsTcpPortOpen(QcePort, 200)) return false;
-            try { return QceOk(QceApiCall("GET", "/api/system/info", null, timeoutMs)); } catch { return false; }
+            if (!IsQcePortOpen(200)) return false;
+            try
+            {
+                var response = QceApiCall("GET", "/api/system/info", null, timeoutMs);
+#if MACOS
+                return QceOk(response) && MacQceOnline(response);
+#else
+                return QceOk(response);
+#endif
+            }
+            catch { return false; }
         }
 
         // ---------- 状态 ----------
@@ -261,14 +317,20 @@ namespace TiefseeFilterApp
         {
             var info = DetectQce(_config.qce_dir);
             var procs = ScanQqProcesses();
-            bool portUp = IsTcpPortOpen(QcePort, 150), apiOk = false;
+            bool portUp = IsQcePortOpen(150), apiOk = false;
             string uin = "", nick = "", apiError = "";
+#if MACOS
+            bool online = false;
+#endif
             if (portUp)
             {
                 try
                 {
                     var r = QceApiCall("GET", "/api/system/info", null, 1500);
                     apiOk = QceOk(r);
+#if MACOS
+                    online = apiOk && MacQceOnline(r);
+#endif
                     if (apiOk) FindQceAccount(JGet(r, "data"), 0, ref uin, ref nick); else apiError = QceErr(r);
                 }
                 catch (Exception ex) { apiError = ex.Message; }
@@ -290,6 +352,9 @@ namespace TiefseeFilterApp
                 { "qce_version", info.QceVersion }, { "napcat_version", info.NapcatVersion }, { "accounts", info.Accounts },
                 { "qq_path_known", info.QqPath.Length > 0 && File.Exists(info.QqPath) }, { "token_found", TryReadQceToken().Length > 0 },
                 { "port_up", portUp }, { "api_ok", apiOk }, { "api_error", apiError }, { "uin", uin }, { "nick", nick },
+#if MACOS
+                { "online", online },
+#endif
                 { "injected_qq", procs.Injected.Count }, { "plain_qq", procs.Plain.Count },
                 { "running", apiOk || procs.Injected.Count > 0 }, { "export_dir", _config.qce_export_dir ?? "" },
                 { "auto_close", _config.qce_auto_close }, { "new_group_days", _config.qce_new_group_days }, { "job", job }, { "auto_control", QceAutoControlOn }
@@ -297,6 +362,7 @@ namespace TiefseeFilterApp
         }
 
         // ---------- 开关 ----------
+#if !MACOS
         /// <summary>closeQq：已确认先退出普通 QQ；keepQq：已确认不退出普通 QQ（Shell 版用小号时）。</summary>
         private static Dictionary<string, object> StartQce(bool closeQq, bool keepQq)
         {
@@ -345,6 +411,7 @@ namespace TiefseeFilterApp
             return new Dictionary<string, object> { { "ok", true }, { "reopened", reopened }, { "msg", reopened ? "已关闭 QCE，并用普通方式重新打开了 QQ" : "已关闭 QCE" } };
         }
 
+#endif
         // ---------- 群列表 / 设置 ----------
         private static List<KeyValuePair<string, Dictionary<string, object>>> FetchQceGroups()
         {
@@ -393,7 +460,13 @@ namespace TiefseeFilterApp
                     foreach (var kv in FetchQceGroups())
                         byCode[kv.Key] = new Dictionary<string, object> { { "code", kv.Key }, { "name", FirstNonEmpty(JStr(kv.Value, "groupName"), JStr(kv.Value, "name"), kv.Key) }, { "members", ToInvariantString(JGet(kv.Value, "memberCount")) }, { "in_qce", true } };
                 }
-                catch (Exception ex) { apiError = ex.Message; }
+                catch (Exception ex)
+                {
+                    apiError = ex.Message;
+#if MACOS
+                    apiUp = false;
+#endif
+                }
             }
             lock (_srcLock)
             {
@@ -414,7 +487,15 @@ namespace TiefseeFilterApp
                 if (!d.ContainsKey("known")) d["known"] = false;
                 Dictionary<string, object> s;
                 long lastEnd = 0;
-                if (state.TryGetValue(code, out s)) long.TryParse(ToInvariantString(JGet(s, "last_end")), out lastEnd);
+                if (state.TryGetValue(code, out s))
+                {
+#if MACOS
+                    long.TryParse(FirstNonEmpty(ToInvariantString(JGet(s, "last_export")),
+                        ToInvariantString(JGet(s, "last_end"))), out lastEnd);
+#else
+                    long.TryParse(ToInvariantString(JGet(s, "last_end")), out lastEnd);
+#endif
+                }
                 d["last_export"] = lastEnd > 0 ? new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(lastEnd).ToLocalTime().ToString("yyyy-MM-dd HH:mm") : "";
             }
             var list = byCode.Values.OrderByDescending(d => (bool)d["checked"]).ThenByDescending(d => (bool)d["known"]).ThenBy(d => (string)d["name"], StringComparer.CurrentCulture).Cast<object>().ToList();
@@ -423,13 +504,37 @@ namespace TiefseeFilterApp
 
         private static Dictionary<string, object> SaveQceSettings(Dictionary<string, object> body)
         {
+#if MACOS
+            lock (_qceJobLock)
+            {
+                if (_qceJob.Running) return new() { { "error", "正在更新聊天记录，请等任务结束后再修改 QCE 设置。" } };
+                var invalid = ValidateMacQceSettings(body);
+                if (invalid != null) return invalid;
+                return SaveQceSettingsCore(body);
+            }
+#else
+            return SaveQceSettingsCore(body);
+#endif
+        }
+
+        private static Dictionary<string, object> SaveQceSettingsCore(Dictionary<string, object> body)
+        {
             if (body.ContainsKey("qce_dir"))
             {
                 string dir = GetBodyStr(body, "qce_dir", "").Trim();
                 if (dir.Length > 0 && !Directory.Exists(dir)) return new Dictionary<string, object> { { "error", "QCE 目录不存在：" + dir } };
                 _config.qce_dir = dir;
             }
+#if MACOS
+            if (body.ContainsKey("qce_export_dir") || body.ContainsKey("export_dir"))
+            {
+                string dir = GetBodyStr(body, "qce_export_dir", GetBodyStr(body, "export_dir", "")).Trim();
+                _config.qce_export_dir = dir.Length > 0 ? NormDir(dir) : DefaultQceExportsDir;
+            }
+            if (body.ContainsKey("auto_sync_qce")) _config.auto_sync_qce = GetBodyBool(body, "auto_sync_qce", true);
+#else
             if (body.ContainsKey("export_dir")) { string ed = GetBodyStr(body, "export_dir", "").Trim(); if (ed.Length > 0) _config.qce_export_dir = ed; }
+#endif
             if (body.ContainsKey("groups"))
             {
                 var groups = new List<string>();
@@ -443,26 +548,49 @@ namespace TiefseeFilterApp
             if (body.ContainsKey("auto_control")) _config.qce_auto_control = GetBodyBool(body, "auto_control", false);
             SaveConfig();
             var info = DetectQce(_config.qce_dir);
-            return new Dictionary<string, object> { { "ok", true }, { "edition", info.Edition }, { "qce_version", info.QceVersion }, { "napcat_version", info.NapcatVersion }, { "accounts", info.Accounts } };
+            var result = new Dictionary<string, object> { { "ok", true }, { "edition", info.Edition }, { "qce_version", info.QceVersion }, { "napcat_version", info.NapcatVersion }, { "accounts", info.Accounts } };
+#if MACOS
+            result["export_dir"] = _config.qce_export_dir;
+            result["auto_control"] = QceAutoControlOn;
+#endif
+            return result;
         }
 
         // ---------- 一键更新：（必要时启动 QCE）→ 按群导出新消息 → 同步 →（可选）关闭 ----------
         private static Dictionary<string, object> StartQceUpdate(bool closeQq, bool keepQq, List<string> groups)
         {
             lock (_qceJobLock) { if (_qceJob.Running) return new Dictionary<string, object> { { "error", "已有一个更新任务在进行中" } }; }
-            var info = DetectQce(_config.qce_dir);
+            string qceDirectory = _config.qce_dir;
+            var info = DetectQce(qceDirectory);
+#if MACOS
+            // This option only controls process management. A manually started QCE
+            // can still export, so long as it is authenticated and QQ is online.
+            keepQq = false;
+#endif
             if (!info.Exists || info.Edition == "unknown") return new Dictionary<string, object> { { "error", "请先在「QCE 设置」里选择有效的 QCE 目录" } };
             var targets = (groups != null && groups.Count > 0) ? groups : DefaultQceExportGroups();
             if (targets.Count == 0) return new Dictionary<string, object> { { "error", "还没有要导出的群：请在「QCE 设置」里勾选" } };
             bool apiUp = QceApiReady(1500);
             if (!apiUp)
             {
+#if MACOS
+                if (!QceAutoControlOn)
+                    return new Dictionary<string, object> { { "error", "请先手动启动 QCE 并登录 QQ，再一键更新。" } };
+#endif
                 var procs = ScanQqProcesses();
                 if (procs.Injected.Count == 0 && procs.Plain.Count > 0 && !closeQq && !keepQq)
                     return new Dictionary<string, object> { { "need_confirm", "close_qq" }, { "edition", info.Edition }, { "plain_qq", procs.Plain.Count } };
             }
             var job = new QceJob { Running = true, Phase = apiUp ? "exporting" : "starting", StartedAt = UnixNow(), Total = targets.Count, Message = apiUp ? "准备导出…" : "正在启动 QCE…" };
-            lock (_qceJobLock) { _qceJob = job; }
+            lock (_qceJobLock)
+            {
+                if (_qceJob.Running) return new Dictionary<string, object> { { "error", "已有一个更新任务在进行中" } };
+#if MACOS
+                if (_config.qce_dir != qceDirectory)
+                    return new Dictionary<string, object> { { "error", "QCE 目录已更改，请重新开始更新。" } };
+#endif
+                _qceJob = job;
+            }
             var th = new Thread(() => RunQceUpdate(job, info, !apiUp, closeQq, keepQq, targets)) { IsBackground = true, Name = "QceUpdate" };
             th.Start();
             return new Dictionary<string, object> { { "ok", true }, { "groups", targets.Count }, { "starting", !apiUp } };
@@ -482,9 +610,18 @@ namespace TiefseeFilterApp
             {
                 if (needStart)
                 {
+#if MACOS
+                    if (job.Cancel) { SetJob(job, "cancelled", "已取消一键更新"); return; }
+#endif
                     var r = StartQce(closeQq, keepQq);
                     if (r.ContainsKey("error")) throw new Exception((string)r["error"]);
                     job.StartedQce = r.ContainsKey("started");
+#if MACOS
+                    if (r.ContainsKey("need_confirm")) throw new Exception("普通 QQ 已启动，请重新更新并确认退出。");
+                    job.ClosedQq = GetBodyBool(r, "closed_qq", false);
+                    if (!job.StartedQce && !QceApiReady(1500) && ScanQqProcesses().Injected.Count == 0)
+                        throw new Exception("QCE 未就绪，请先登录 QQ。");
+#endif
                     SetJob(job, "starting", "等待 QCE 就绪（如弹出 QQ 登录界面请正常登录）…");
                     bool ready = false;
                     for (int i = 0; i < 90 && !job.Cancel; i++) { if (QceApiReady(1500)) { ready = true; break; } Thread.Sleep(2000); }
@@ -556,7 +693,17 @@ namespace TiefseeFilterApp
                         while (true)
                         {
                             Thread.Sleep(1500);
-                            if (job.Cancel) { try { QceApiCall("POST", "/api/tasks/" + Uri.EscapeDataString(taskId) + "/cancel", new Dictionary<string, object>(), 10000); } catch { } status = "cancelled"; break; }
+                            if (job.Cancel)
+                            {
+#if MACOS
+                                var cancelled = QceApiCall("POST", "/api/tasks/" + Uri.EscapeDataString(taskId) + "/cancel", new Dictionary<string, object>(), 10000);
+                                if (!QceOk(cancelled)) throw new IOException("QCE 未确认取消任务，请在 QCE 网页查看任务状态。");
+#else
+                                try { QceApiCall("POST", "/api/tasks/" + Uri.EscapeDataString(taskId) + "/cancel", new Dictionary<string, object>(), 10000); } catch { }
+#endif
+                                status = "cancelled";
+                                break;
+                            }
                             var tr = QceApiCall("GET", "/api/tasks/" + Uri.EscapeDataString(taskId), null, 15000);
                             var td = (JGet(tr, "data") as IDictionary<string, object>) ?? tr;
                             status = JStr(td, "status");
@@ -574,6 +721,12 @@ namespace TiefseeFilterApp
                             SaveQceExportState(state);
                             lock (_qceJobLock) { job.Done++; job.Messages += msgCount; job.Results.Add(result); }
                         }
+#if MACOS
+                        else if (status == "cancelled" && job.Cancel)
+                        {
+                            lock (_qceJobLock) job.Results.Add(result);
+                        }
+#endif
                         else
                         {
                             result["error"] = status == "timeout" ? "等待超过 60 分钟" : "QCE 任务状态：" + status;
@@ -583,7 +736,11 @@ namespace TiefseeFilterApp
                     catch (Exception ex)
                     {
                         result["status"] = "failed"; result["error"] = ex.Message;
+#if MACOS
+                        LogWarn("QCE 群导出失败：" + ex.GetType().Name);
+#else
                         LogWarn("QCE 导出「" + name + "」失败：" + ex.Message);
+#endif
                         lock (_qceJobLock) { job.Failed++; job.Results.Add(result); }
                     }
                 }
@@ -596,18 +753,42 @@ namespace TiefseeFilterApp
                 if (_config.qce_auto_close && job.StartedQce && !job.Cancel)
                 {
                     SetJob(job, "closing", "正在关闭 QCE…");
+#if MACOS
+                    var stopped = StopQce(job.ClosedQq);
+                    if (stopped.TryGetValue("error", out object error)) syncText += "；自动关闭失败：" + error;
+                    else if (job.ClosedQq && !GetBodyBool(stopped, "reopened", false)) syncText += "；请手动重新打开普通 QQ";
+#else
                     StopQce(true);
+#endif
                 }
                 string summary = string.Format("一键更新完成：{0} 个群导出成功{1}，共 {2} 条新消息{3}（{4:F0} 秒）", job.Done, job.Failed > 0 ? "、" + job.Failed + " 个失败" : "", job.Messages, syncText, sw.Elapsed.TotalSeconds);
                 if (job.Cancel) summary = "已取消一键更新（已完成 " + job.Done + " 个群）";
-                lock (_qceJobLock) { job.Phase = "done"; job.Message = summary; }
+#if MACOS
+                if (job.Cancel && job.Failed > 0)
+                    summary += "。部分任务未成功，请在 QCE 网页检查任务状态。";
+#endif
+                lock (_qceJobLock)
+                {
+#if MACOS
+                    job.Phase = job.Cancel ? (job.Failed > 0 ? "error" : "cancelled") : "done";
+#else
+                    job.Phase = "done";
+#endif
+                    job.Message = summary;
+                }
                 lock (_stateLock) { _lastSyncNotice = summary; _dataVersion++; }
                 LogInfo(summary);
             }
             catch (Exception ex)
             {
-                LogError("一键更新失败", ex);
-                lock (_qceJobLock) { job.Phase = "error"; job.Message = "一键更新失败：" + ex.Message; }
+#if MACOS
+                if (job.Cancel && needStart) SetJob(job, "cancelled", "已取消一键更新");
+                else
+#endif
+                {
+                    LogError("一键更新失败", ex);
+                    lock (_qceJobLock) { job.Phase = "error"; job.Message = "一键更新失败：" + ex.Message; }
+                }
             }
             finally
             {

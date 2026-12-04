@@ -358,20 +358,11 @@ namespace TiefseeFilterApp
                 if (path == "/api/pick_qqmap") { string p = PickPathOnUiThread("json", "", ""); if (!string.IsNullOrEmpty(p)) { _config.qq_map_path = p; SaveConfig(); } SendJson(ns, new Dictionary<string, object> { { "path", p } }); return; }
                 if (path == "/api/pick_qce_dir") { string p = PickPathOnUiThread("qce_dir", _config.qce_export_dir, ""); if (!string.IsNullOrEmpty(p)) { _config.qce_export_dir = p; SaveConfig(); } SendJson(ns, new Dictionary<string, object> { { "path", p } }); return; }
 #if MACOS
-                if (path == "/api/open_qce" || path == "/api/pick_qce_launcher" || path == "/api/qce/start" ||
-                    path == "/api/qce/stop" || path == "/api/qce/update" || path == "/api/qce/cancel")
-                { SendJson(ns, MacQceUnsupported()); return; }
-                if (path == "/api/qce/config") { SendJson(ns, SaveQceSettings(body)); return; }
-                if (path == "/api/qce/detect") { SendJson(ns, GetQceStatus()); return; }
-                if (path == "/api/qce/open_dir") { SendJson(ns, OpenMacPath(_config.qce_export_dir, false)); return; }
-                if (path == "/api/qce/pick_dir" || path == "/api/qce/pick_export_dir")
-                {
-                    string picked = PickPathOnUiThread("qce_dir", _config.qce_export_dir, "");
-                    SendJson(ns, new Dictionary<string, object> { { "path", picked }, { "edition", "manual" } });
-                    return;
-                }
+                if (path == "/api/pick_qce_launcher")
+                { SendJson(ns, new Dictionary<string, object> { { "error", "请在 QCE 设置中选择含 launcher-user.sh 的文件夹。" } }); return; }
 #else
                 if (path == "/api/pick_qce_launcher") { string p = PickPathOnUiThread("qce_launcher", "", ""); if (!string.IsNullOrEmpty(p)) { _config.qce_launcher_path = p; SaveConfig(); } SendJson(ns, new Dictionary<string, object> { { "path", p } }); return; }
+#endif
                 if (path == "/api/open_qce") { SendJson(ns, OpenQceWebOrLauncher(true)); return; }
                 if (path == "/api/qce/pick_dir")
                 {
@@ -381,7 +372,11 @@ namespace TiefseeFilterApp
                     return;
                 }
                 if (path == "/api/qce/pick_export_dir") { string p = PickPathOnUiThread("qce_dir", _config.qce_export_dir, ""); SendJson(ns, new Dictionary<string, object> { { "path", p ?? "" } }); return; }
+#if MACOS
+                if (path == "/api/qce/detect") { SendJson(ns, DescribeMacQce(DetectQce(GetBodyStr(body, "dir", "")))); return; }
+#else
                 if (path == "/api/qce/detect") { var info = DetectQce(GetBodyStr(body, "dir", "")); SendJson(ns, new Dictionary<string, object> { { "exists", info.Exists }, { "edition", info.Edition }, { "qce_version", info.QceVersion }, { "napcat_version", info.NapcatVersion }, { "accounts", info.Accounts } }); return; }
+#endif
                 if (path == "/api/qce/config")
                 {
                     // QCE 目录只接受本机路径：网络路径会让检测 / 启动去访问别的电脑（审查 H4）
@@ -390,21 +385,35 @@ namespace TiefseeFilterApp
                     SendJson(ns, SaveQceSettings(body));
                     return;
                 }
+#if MACOS
+                if ((path == "/api/qce/start" || path == "/api/qce/stop") && !QceAutoControlOn)
+                { SendJson(ns, new Dictionary<string, object> { { "error", "请先在「QCE 设置」中启用实验功能「自动开关 QCE」。" } }); return; }
+#else
                 if ((path == "/api/qce/start" || path == "/api/qce/stop" || path == "/api/qce/update") && !QceAutoControlOn)
                 {
                     SendJson(ns, new Dictionary<string, object> { { "error", "「自动开关 QCE / 一键更新」是实验功能，现在是关着的：它会结束并重新打开 QQ，从 QQ 里打开的程序可能被一起关掉。需要的话在「QCE 设置」里打开。\n不打开也能用：自己运行 QCE，在 QCE 网页里导出聊天记录，检索器会自动导入。" } });
                     return;
                 }
+#endif
                 if (path == "/api/qce/open_dir")
                 {
                     var qi = DetectQce(_config.qce_dir);
+#if MACOS
+                    string qcePath = qi.Edition == "macos" ? qi.Dir : _config.qce_export_dir;
+                    SendJson(ns, _devMode ? new Dictionary<string, object> { { "error", "测试模式不会打开 Finder。" } } : OpenMacPath(qcePath, false));
+#else
                     if (qi.Edition == "unknown") { SendJson(ns, new Dictionary<string, object> { { "error", "还没有设置 QCE 所在文件夹" } }); return; }
                     try { Process.Start(new ProcessStartInfo("explorer.exe", "\"" + qi.Dir + "\"") { UseShellExecute = true }); } catch { }
                     SendJson(ns, new Dictionary<string, object> { { "ok", true } });
+#endif
                     return;
                 }
                 if (path == "/api/qce/start") { SendJson(ns, StartQce(GetBodyBool(body, "close_qq", false), GetBodyBool(body, "keep_qq", false))); return; }
+#if MACOS
+                if (path == "/api/qce/stop") { SendJson(ns, StopQce(GetBodyBool(body, "reopen_qq", false))); return; }
+#else
                 if (path == "/api/qce/stop") { SendJson(ns, StopQce(GetBodyBool(body, "reopen_qq", true))); return; }
+#endif
                 if (path == "/api/qce/update")
                 {
                     var groups = new List<string>();
@@ -414,7 +423,6 @@ namespace TiefseeFilterApp
                     return;
                 }
                 if (path == "/api/qce/cancel") { SendJson(ns, CancelQceUpdate()); return; }
-#endif
                 if (path == "/api/sync_qce_now") { SendJson(ns, SyncQceExportDir(true)); return; }
                 if (path == "/api/save_favs")
                 {
