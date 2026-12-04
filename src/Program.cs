@@ -488,8 +488,12 @@ namespace TiefseeFilterApp
                 if (File.Exists(localTiefsee)) _config.tiefsee_exe = localTiefsee;
             }
 #endif
+#if MACOS
+            if (_config.qce_auto_control == null) _config.qce_auto_control = false;
+#else
             // QCE 自动开关是实验功能：之前已经设置过 QCE 目录的老用户保持打开，新用户默认关闭（审查 A1）；放在下面自动推测 QCE 目录之前
             if (_config.qce_auto_control == null) _config.qce_auto_control = !string.IsNullOrEmpty(_config.qce_dir);
+#endif
             if (string.IsNullOrEmpty(_config.qce_export_dir))
                 _config.qce_export_dir = DefaultQceExportsDir;
             if (_config.qce_export_groups == null) _config.qce_export_groups = new List<string>();
