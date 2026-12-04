@@ -32,7 +32,7 @@ if [[ -z "${KOKOMI_CHROME:-}" ]]; then
     echo "SKIP Chrome/Edge UI automation (set KOKOMI_CHROME to a Chromium executable). HTTP, native and app lifecycle checks still run."
 fi
 
-./scripts/build-macos.sh "$scratch/output"
+KOKOMI_BUILD_HOST_TESTING=1 ./scripts/build-macos.sh "$scratch/output"
 app="$scratch/output/Kokomi-AI-Image-Finder.app"
 backend="$app/Contents/Resources/Backend/Kokomi.Backend"
 test_count=0

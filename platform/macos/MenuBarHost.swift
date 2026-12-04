@@ -1,45 +1,64 @@
 import AppKit
 import Darwin
+import WebKit
 
 @MainActor
-final class MenuBarHost: NSObject, NSApplicationDelegate {
+final class MenuBarHost: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let backend = Process()
     private let stdout = Pipe()
     private let statusMenu = NSMenu()
     private var statusItem: NSStatusItem?
     private var webItem: NSMenuItem?
-    private var quitItem: NSMenuItem?
     private var signals: [DispatchSourceSignal] = []
     private var output = ""
     private var webURL: URL?
     private var dataFolder: URL?
+    private var activation: HostActivation?
+    private var window: NSWindow?
+    private var webView: WKWebView?
     private var openOnReady = true
     private var terminationPending = false
+    private let background = ProcessInfo.processInfo.environment["KOKOMI_DESKTOP_BACKGROUND"] == "1"
+#if KOKOMI_HOST_TESTING
+    private var testDriver: HostTestDriver?
+#endif
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let arguments = Array(CommandLine.arguments.dropFirst())
-        openOnReady = !arguments.contains("--no-browser")
-        let override = arguments.last { $0.hasPrefix("--data-dir=") }.map { String($0.dropFirst(11)) }
+        let arguments = CommandLine.arguments.dropFirst().map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        openOnReady = !arguments.contains { $0.lowercased() == "--no-browser" }
+        let override = arguments.last { $0.lowercased().hasPrefix("--data-dir=") && $0.count > 11 }
+            .map { String($0.dropFirst(11)) }
         let home = ProcessInfo.processInfo.environment["HOME"].map { URL(fileURLWithPath: $0, isDirectory: true) }
             ?? FileManager.default.homeDirectoryForCurrentUser
-        dataFolder = override.map { URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL }
+        let requestedFolder = override.map { URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL }
             ?? home.appendingPathComponent("Library/Application Support/Kokomi-AI-Image-Finder", isDirectory: true)
+        let folder: URL
+        do {
+            folder = try prepareDataFolder(requestedFolder)
+            activation = try HostActivation.claim(directory: folder) { [weak self] in self?.showWindow() }
+            guard activation != nil else { NSApp.terminate(nil); return }
+        } catch {
+            stopWithAlert("无法打开数据目录", detail: "请检查目录和权限，或等待现有的检索器退出后重试。")
+            return
+        }
+        dataFolder = folder
 
-        installMenu()
+        installMenus()
+#if KOKOMI_HOST_TESTING
+        testDriver = HostTestDriver(arguments: arguments, home: home, data: folder, statusMenu: statusMenu)
+#endif
+        if openOnReady { showWindow() }
         for number in [SIGTERM, SIGINT] {
             signal(number, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
-            source.setEventHandler { [weak self] in
-                guard let self, let quitItem = self.quitItem else { return }
-                self.statusMenu.performActionForItem(at: self.statusMenu.index(of: quitItem))
-            }
+            source.setEventHandler { [weak self] in self?.quit() }
             source.resume()
             signals.append(source)
         }
 
         guard let resources = Bundle.main.resourceURL else { NSApp.terminate(nil); return }
         backend.executableURL = resources.appendingPathComponent("Backend/Kokomi.Backend")
-        backend.arguments = arguments + ["--no-browser"]
+        backend.arguments = arguments + ["--no-browser", "--desktop-host"]
         backend.standardOutput = stdout
         backend.standardError = FileHandle.standardError
         stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
@@ -53,35 +72,149 @@ final class MenuBarHost: NSObject, NSApplicationDelegate {
         do { try backend.run() }
         catch {
             NSLog("Kokomi 后端启动失败 (%@)", String(describing: type(of: error)))
-            if openOnReady {
-                let alert = NSAlert()
-                alert.messageText = "检索器后台无法启动"
-                alert.informativeText = "请重新解压应用后再试。"
-                alert.runModal()
-            }
-            NSApp.terminate(nil)
+            stopWithAlert("检索器后台无法启动", detail: "请重新解压应用后再试。")
         }
     }
 
-    private func installMenu() {
+    private func prepareDataFolder(_ requested: URL) throws -> URL {
+        let files = FileManager.default
+        var ancestor = requested
+        while !files.fileExists(atPath: ancestor.path) {
+            ancestor.deleteLastPathComponent()
+        }
+        var folder = ancestor.resolvingSymlinksInPath()
+        for component in requested.pathComponents.dropFirst(ancestor.pathComponents.count) {
+            folder.appendPathComponent(component, isDirectory: true)
+        }
+        guard !folder.pathComponents.contains(where: { $0.lowercased().hasSuffix(".app") }) else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        try files.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return folder
+    }
+
+    private func installMenus() {
+        let mainMenu = NSMenu()
+        func menu(_ title: String) -> NSMenu {
+            let root = NSMenuItem()
+            let submenu = NSMenu(title: title)
+            root.submenu = submenu
+            mainMenu.addItem(root)
+            return submenu
+        }
+
+        let appMenu = menu("扣扣米原图检索器")
+        appMenu.addItem(withTitle: "隐藏扣扣米原图检索器", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "退出扣扣米原图检索器", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+
+        let edit = menu("编辑")
+        edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = edit.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+
+        let view = menu("显示")
+        addMenuItem("重新载入", action: #selector(reload), to: view, key: "r")
+        view.addItem(withTitle: "进入全屏", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
+            .keyEquivalentModifierMask = [.command, .control]
+
+        let windows = menu("窗口")
+        windows.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windows.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windows.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        NSApp.mainMenu = mainMenu
+        NSApp.windowsMenu = windows
+
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = NSImage(systemSymbolName: "photo.on.rectangle", accessibilityDescription: "扣扣米原图检索器")
         item.button?.toolTip = "扣扣米原图检索器 · 正在启动"
+        statusMenu.autoenablesItems = false
         item.menu = statusMenu
         statusItem = item
-        webItem = addMenuItem("打开网页界面 / Open Web UI", action: #selector(openWeb))
+        addMenuItem("显示主窗口 / Show Main Window", action: #selector(showWindow), to: statusMenu)
+        webItem = addMenuItem("在浏览器中打开 / Open in Browser", action: #selector(openWeb), to: statusMenu)
         webItem?.isEnabled = false
-        addMenuItem("打开数据目录 / Open Data Folder", action: #selector(openData))
+        addMenuItem("打开数据目录 / Open Data Folder", action: #selector(openData), to: statusMenu)
         statusMenu.addItem(.separator())
-        quitItem = addMenuItem("退出程序 / Quit", action: #selector(quit))
+        addMenuItem("退出程序 / Quit", action: #selector(quit), to: statusMenu)
     }
 
     @discardableResult
-    private func addMenuItem(_ title: String, action: Selector) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+    private func addMenuItem(_ title: String, action: Selector, to menu: NSMenu, key: String = "") -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
         item.target = self
-        statusMenu.addItem(item)
+        menu.addItem(item)
         return item
+    }
+
+    private var frameFile: URL? { dataFolder?.appendingPathComponent("window-frame") }
+
+    private func makeWindow() -> NSWindow {
+        let configuration = WKWebViewConfiguration()
+#if KOKOMI_HOST_TESTING
+        if testDriver != nil { configuration.websiteDataStore = .nonPersistent() }
+#endif
+        let page = WKWebView(frame: .zero, configuration: configuration)
+        let themeColor = NSColor(srgbRed: 19 / 255, green: 21 / 255, blue: 44 / 255, alpha: 1)
+        page.underPageBackgroundColor = themeColor
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1150, height: 760),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered, defer: false)
+        window.title = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Kokomi AI Image Finder"
+        window.identifier = NSUserInterfaceItemIdentifier("KokomiMainWindow")
+        window.isReleasedWhenClosed = false
+        window.isRestorable = false
+        window.contentMinSize = NSSize(width: 480, height: 320)
+        window.backgroundColor = themeColor
+        window.contentView = page
+        window.initialFirstResponder = page
+        window.delegate = self
+        window.center()
+        if let frameFile, let text = try? String(contentsOf: frameFile, encoding: .utf8) {
+            let frame = NSRectFromString(text)
+            if [frame.minX, frame.minY, frame.width, frame.height].allSatisfy({ $0.isFinite }),
+               frame.width >= window.minSize.width, frame.height >= window.minSize.height,
+               let screen = NSScreen.screens.first(where: { $0.visibleFrame.intersects(frame) }) {
+                window.setFrame(window.constrainFrameRect(frame, to: screen), display: false)
+            }
+        }
+        if let webURL { page.load(URLRequest(url: webURL)) }
+        webView = page
+#if KOKOMI_HOST_TESTING
+        testDriver?.window = window
+        testDriver?.webView = page
+#endif
+        return window
+    }
+
+    private func saveWindowFrame() {
+        guard let window, let frameFile, !window.styleMask.contains(.fullScreen) else { return }
+        try? NSStringFromRect(window.frame).write(to: frameFile, atomically: true, encoding: .utf8)
+    }
+
+    @objc private func showWindow() {
+        guard !terminationPending else { return }
+        let mainWindow = window ?? makeWindow()
+        window = mainWindow
+        if mainWindow.isMiniaturized { mainWindow.deminiaturize(nil) }
+        NSApp.unhideWithoutActivation()
+        if background {
+            mainWindow.orderFrontRegardless()
+        } else {
+            mainWindow.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+        }
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        saveWindowFrame()
+        sender.orderOut(nil)
+        return false
     }
 
     private func receivedOutput(_ chunk: Data) {
@@ -95,28 +228,39 @@ final class MenuBarHost: NSObject, NSApplicationDelegate {
             webURL = url
             webItem?.isEnabled = true
             statusItem?.button?.toolTip = "扣扣米原图检索器 · 运行中"
-            if openOnReady { openWeb() }
+            webView?.load(URLRequest(url: url))
             return
         }
     }
 
+    @objc private func reload() { webView?.reload() }
+
     @objc private func openWeb() {
-        if let url = webURL { NSWorkspace.shared.open(url) }
+        if let url = webURL { openInWorkspace(url) }
     }
 
     @objc private func openData() {
         guard let folder = dataFolder, FileManager.default.fileExists(atPath: folder.path) else { return }
-        NSWorkspace.shared.open(folder)
+        openInWorkspace(folder)
+    }
+
+    private func openInWorkspace(_ url: URL) {
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = !background
+        NSWorkspace.shared.open(url, configuration: config)
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        openWeb()
+        showWindow()
         return false
     }
 
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        saveWindowFrame()
         if !backend.isRunning { return .terminateNow }
         if terminationPending { return .terminateCancel }
         terminationPending = true
@@ -129,21 +273,22 @@ final class MenuBarHost: NSObject, NSApplicationDelegate {
 
     private func backendDidExit(status: Int32) {
         stdout.fileHandleForReading.readabilityHandler = nil
-        let remaining = stdout.fileHandleForReading.readDataToEndOfFile()
-        if !remaining.isEmpty { receivedOutput(remaining) }
         if terminationPending || status == 0 {
-            // A healthy existing instance serves the URL when this launch is a duplicate.
-            DispatchQueue.main.async { NSApp.terminate(nil) }
+            NSApp.terminate(nil)
         } else {
             NSLog("Kokomi 后端退出（%d）", status)
-            if openOnReady {
-                let alert = NSAlert()
-                alert.messageText = "检索器后台已退出"
-                alert.informativeText = "可以在数据目录中查看运行日志。"
-                alert.runModal()
-            }
-            NSApp.terminate(nil)
+            stopWithAlert("检索器后台已退出", detail: "可以在数据目录中查看运行日志。")
         }
+    }
+
+    private func stopWithAlert(_ message: String, detail: String) {
+        if openOnReady && !background {
+            let alert = NSAlert()
+            alert.messageText = message
+            alert.informativeText = detail
+            alert.runModal()
+        }
+        NSApp.terminate(nil)
     }
 }
 
@@ -152,7 +297,7 @@ struct KokomiMenu {
     @MainActor
     static func main() {
         let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
+        app.setActivationPolicy(.regular)
         let host = MenuBarHost()
         app.delegate = host
         withExtendedLifetime(host) { app.run() }

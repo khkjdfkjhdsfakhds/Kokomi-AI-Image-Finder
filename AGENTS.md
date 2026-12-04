@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-macOS port (fork) of `kokomichanchan/Kokomi-AI-Image-Finder` delivering full feature and UX parity on Apple Silicon (`osx-arm64`) using .NET 10, SkiaSharp, the single-file `web/index.html` UI, and a lightweight native macOS Menu Bar `.app` host.
+macOS port (fork) of `kokomichanchan/Kokomi-AI-Image-Finder` delivering full feature and UX parity on Apple Silicon (`osx-arm64`) using .NET 10, SkiaSharp, the single-file `web/index.html` UI, and a native AppKit/WebKit desktop host with a companion menu bar item.
 
 Keep portable C# business logic in `src/` and `web/index.html` closely aligned with upstream so future upstream changes remain easy to merge/rebase.
 
@@ -19,7 +19,7 @@ Keep portable C# business logic in `src/` and `web/index.html` closely aligned w
 - Build the signed app with `./scripts/build-macos.sh`. Output is `dist/Kokomi-AI-Image-Finder.app`.
 - Run the complete synthetic HTTP, native and browser verification with `./scripts/verify-macos.sh`. Completion requires a signed bundle launch, healthy backend, clean quit and complete HTTP route coverage.
 - Check inline JavaScript with `python3 scripts/check-web-js.py`.
-- For installation, verification prerequisites, CLI flags, and macOS behavior, read [docs/macos.md](docs/macos.md).
+- For installation, CLI flags, and verification commands, read [docs/macos.md](docs/macos.md). Use its signed host test entry point for embedded WebKit and Launch Services changes.
 
 ## Agent skills
 

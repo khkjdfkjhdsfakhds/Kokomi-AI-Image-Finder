@@ -30,7 +30,10 @@ internal static partial class Program
             DataDir = ResolveDataDirectory(DataDir);
             Directory.CreateDirectory(DataDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             using var instanceLock = NativeMethods.OpenInstanceLock(Path.Combine(DataDir, "instance.lock"));
-            if (!AcquireInstance(instanceLock)) return 0;
+            // Desktop activation uses the native host's Data Directory message port.
+            // A backend started by the desktop host must never attach to another listener.
+            bool desktopHost = args.Contains("--desktop-host", StringComparer.Ordinal);
+            if (!AcquireInstance(instanceLock, desktopHost)) return 0;
 
             using var term = PosixSignalRegistration.Create(PosixSignal.SIGTERM, OnShutdownSignal);
             using var interrupt = PosixSignalRegistration.Create(PosixSignal.SIGINT, OnShutdownSignal);
@@ -95,7 +98,7 @@ internal static partial class Program
         { "pid", Environment.ProcessId }, { "port", Port }
     };
 
-    private static bool AcquireInstance(SafeFileHandle instanceLock)
+    private static bool AcquireInstance(SafeFileHandle instanceLock, bool desktopHost)
     {
         const int lockExclusiveNonBlocking = 2 | 4;
         const int wouldBlock = 35;
@@ -106,7 +109,7 @@ internal static partial class Program
             if (NativeMethods.Flock(instanceLock, lockExclusiveNonBlocking) == 0) return true;
             int error = Marshal.GetLastPInvokeError();
             if (error != wouldBlock) throw new IOException($"无法锁定数据目录（错误 {error}）。");
-            if (TryActivateExistingInstance(http)) return false;
+            if (!desktopHost && TryActivateExistingInstance(http)) return false;
             Thread.Sleep(100);
         } while (DateTime.UtcNow < timeout);
         throw new IOException("同一个数据目录已由另一个检索器占用，现有实例暂时无响应。");

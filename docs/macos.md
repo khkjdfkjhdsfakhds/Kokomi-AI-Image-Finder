@@ -4,7 +4,9 @@ Apple Silicon Mac，macOS 14 Sonoma 或更新版本。[.NET 10 系统支持说�
 
 ## 打开应用
 
-将 `Kokomi-AI-Image-Finder.app` 放进「应用程序」并双击。应用会打开本地网页，菜单栏图标提供「打开网页界面」「打开数据目录」「退出程序」。关掉浏览器标签页后，后台会继续扫描和监听。
+将 `Kokomi-AI-Image-Finder.app` 放进「应用程序」并双击。应用会在独立窗口中打开，可从 Dock 或 `⌘Tab` 切回。关闭窗口（红色按钮或 `⌘W`）后，后台继续扫描和监听。点 Dock 图标、再次打开应用，或选择菜单栏图标的「显示主窗口」，可回到原窗口。窗口大小和位置会记住。
+
+菜单栏还提供「在浏览器中打开」「打开数据目录」「退出程序」。`⌘R` 重新载入界面，`⌘Q` 退出窗口和后台。
 
 配置、图库索引、缩略图、星标、相似图指纹、QCE 来源和日志保存在 `~/Library/Application Support/Kokomi-AI-Image-Finder`。更新时先从菜单栏退出，再替换应用包。需要备份时，退出后备份数据目录。
 
@@ -45,7 +47,18 @@ python3 -m pip install Pillow
 
 脚本使用临时用户目录、合成图片与聊天记录、隔离剪贴板、临时 APFS/FAT32 卷和独立浏览器配置。验证脚本会选用本机 Chrome 或 Edge。也可通过 `KOKOMI_CHROME` 指定 Chromium 可执行文件。缺少浏览器时，输出会列出跳过的浏览器流程，并继续验证 HTTP、原生接口和应用生命周期。
 
-调试时可直接运行后端，使用 `--data-dir=绝对路径` 隔离数据，`--port=0` 选择空闲端口，`--no-browser` 关闭自动打开浏览器，`--dev` 优先读取当前目录的 `web/index.html`。完整验收脚本还会隔离用户目录，以免发现真实的 QQ 或 QCE 文件。
+调试时可直接运行后端，使用 `--data-dir=绝对路径` 隔离数据，`--port=0` 选择空闲端口，`--no-browser` 关闭自动打开浏览器，`--dev` 优先读取当前目录的 `web/index.html`。完整验收脚本还会隔离用户目录，以免发现真实的 QQ 或 QCE 文件。应用包接受同样的参数。`--no-browser` 启动时仅运行后台，从 Dock 或菜单栏仍可打开主窗口。
+
+### 独立窗口验证
+
+```sh
+KOKOMI_BUILD_HOST_TESTING=1 ./scripts/build-macos.sh "$PWD/dist/host-test"
+KOKOMI_SKIP_BROWSER=1 python3 -u tests/app.py "$PWD/dist/host-test/Kokomi-AI-Image-Finder.app"
+```
+
+`tests/app.py` 的 `isolated_bundle` 和 `packaged` 可复用。测试用临时签名包与唯一 Launch Services 标识，以后台方式启动，并在核对宿主、后台和监听端口身份后访问 API。`host.javascript("return document.title;")` 在实际嵌入的页面中执行异步函数体。`host.control("state")` 可观察窗口状态。`host.control("status", action="quit")` 可通过菜单退出。
+
+测试命令通过数据目录中的私有文件交换，不提供网络服务。只有显式编入测试入口的包，在符合要求的临时 HOME 内以 `--dev --host-test --port=0 --data-dir=…` 启动时，才启用此入口。
 
 ## 许可与反馈
 

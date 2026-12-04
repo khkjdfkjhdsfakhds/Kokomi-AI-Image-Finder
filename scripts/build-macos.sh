@@ -43,7 +43,10 @@ dotnet publish Kokomi.Mac.csproj --no-restore -c Release -r osx-arm64 --self-con
 netcore_root="$(dotnet msbuild Kokomi.Mac.csproj -nologo -getProperty:NetCoreRoot)"
 python3 scripts/bundle-notices.py "$stage/dotnet/obj/Kokomi.Mac/project.assets.json" "$netcore_root" "$app/Contents/Resources"
 
-xcrun swiftc -parse-as-library -O -target arm64-apple-macos14.0 platform/macos/MenuBarHost.swift -o "$app/Contents/MacOS/KokomiMenu"
+host_flags=()
+if [[ "${KOKOMI_BUILD_HOST_TESTING:-0}" == 1 ]]; then host_flags=(-D KOKOMI_HOST_TESTING); fi
+xcrun swiftc -parse-as-library -O -target arm64-apple-macos14.0 ${host_flags[@]+"${host_flags[@]}"} \
+    platform/macos/{MenuBarHost,HostActivation,HostTestDriver}.swift -o "$app/Contents/MacOS/KokomiMenu"
 xcrun swiftc -parse-as-library -O -target arm64-apple-macos14.0 platform/macos/DesktopBridge.swift -o "$backend/Kokomi.DesktopBridge"
 
 iconset="$stage/Kokomi.iconset"
@@ -72,7 +75,7 @@ pathlib.Path(path).write_bytes(plistlib.dumps({
     "CFBundleShortVersionString": version,
     "CFBundleVersion": version,
     "LSMinimumSystemVersion": "14.0",
-    "LSUIElement": True,
+    "LSUIElement": False,
     "NSHighResolutionCapable": True
 }))
 PY
