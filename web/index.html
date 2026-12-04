@@ -2168,7 +2168,13 @@ async function startScan() {
   }
   const scannedFolder = r.folder || folder;
   const switchedLibrary = normPath(scannedFolder) !== normPath(prevFolder);
-  if (switchedLibrary && !firstLoadPending) $('subdirFilter').value = ''; // 换了图库：子文件夹筛选清空（同一个图库重扫、打开页面刚还原时保留）
+  if (switchedLibrary) {
+    currentItems = []; totalMatched = 0; currentPage = 1;
+    $('grid').innerHTML = ''; $('pager').style.display = 'none'; $('selBar').style.display = 'none';
+    $('emptyHint').style.display = 'block';
+    $('emptyHint').textContent = prevFolder ? '正在切换并扫描图库，请稍候…' : '正在扫描图库，请稍候…';
+    if (!firstLoadPending) $('subdirFilter').value = ''; // 换了图库：子文件夹筛选清空（同一个图库重扫、打开页面刚还原时保留）
+  }
   lastScannedFolder = scannedFolder;
   $('folderInput').value = scannedFolder;
   clearSelection();
@@ -2185,7 +2191,13 @@ async function pollScanStatus() {
   const st = await api('/api/scan_status');
   if (st.error) { setStatus('连不上后台程序，稍后自动重试…'); schedulePoll(2000); return; }
   if (typeof st.deduped === 'number') lastDeduped = st.deduped;
-  if (st.scanning) { setStatus(st.total ? `扫描中 ${st.done} / ${st.total} …` : '正在读取缓存与目录…'); schedulePoll(400); return; }
+  if (st.scanning) {
+    setStatus(st.total ? `扫描中 ${st.done} / ${st.total} …` : '正在读取缓存与目录…');
+    if (currentItems.length === 0 && $('emptyHint').style.display !== 'none') {
+      $('emptyHint').textContent = st.total ? `正在扫描图库（${st.done} / ${st.total}），完成后自动显示…` : '正在读取缓存与目录，请稍候…';
+    }
+    schedulePoll(400); return;
+  }
   pollTimer = null; isScanning = false;
   lastDataVersion = st.version || lastDataVersion;
   lastWatchVersion = st.watch_version || 0; lastWatchAdded = st.watch_added || 0;

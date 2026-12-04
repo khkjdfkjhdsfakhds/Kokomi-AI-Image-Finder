@@ -135,7 +135,25 @@ namespace TiefseeFilterApp
 #endif
 
             var list = new List<object>();
+#if MACOS
+            var seenRealPics = new HashSet<string>(PathComparer);
+            foreach (var kv in roots)
+            {
+                var accounts = new List<object>();
+                foreach (Dictionary<string, object> account in DescribeQqAccounts(kv.Key))
+                {
+                    string pic = account["pic"] as string ?? "";
+                    string realPic = pic;
+                    try { if (Directory.Exists(pic)) realPic = TrimDirectoryEnd(NativeMethods.ResolveExistingPath(pic)); }
+                    catch { realPic = TrimDirectoryEnd(pic); }
+                    if (realPic.Length == 0 || seenRealPics.Add(realPic)) accounts.Add(account);
+                }
+                if (accounts.Count > 0)
+                    list.Add(new Dictionary<string, object> { { "root", kv.Key }, { "how", kv.Value }, { "accounts", accounts } });
+            }
+#else
             foreach (var kv in roots) list.Add(new Dictionary<string, object> { { "root", kv.Key }, { "how", kv.Value }, { "accounts", DescribeQqAccounts(kv.Key) } });
+#endif
             LogInfo("查找 QQ 数据文件夹：找到 " + roots.Count + " 个，耗时 " + sw.ElapsedMilliseconds + " ms");
             return new Dictionary<string, object>
             {

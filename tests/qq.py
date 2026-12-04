@@ -96,6 +96,14 @@ def test_discovery(binary):
             assert handoff["ok"], handoff
             assert (data / "verify-qq-settings.txt").read_text(encoding="utf-8-sig") == FULL_DISK_ACCESS_PANE
 
+            qce_linked_root = home / "Library/Application Support/QQ"
+            qce_linked_root.mkdir(parents=True)
+            (qce_linked_root / pic.parents[1].name).symlink_to(pic.parents[1])
+            deduped = request(url, "/api/qq_detect")
+            deduped_roots = [item["root"] for item in deduped["roots"]]
+            assert str(pic.parents[2]) in deduped_roots, deduped
+            assert str(qce_linked_root) not in deduped_roots, deduped
+
             synced = home / "SyncedContainer"
             synced_pic = synced / "Data/Library/Application Support/QQ/nt_qq_synced/nt_data/Pic"
             (synced_pic / "2026-12").mkdir(parents=True)

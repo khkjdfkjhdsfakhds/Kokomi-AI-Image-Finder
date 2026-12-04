@@ -49,9 +49,20 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
   await wait('document.querySelectorAll("#grid .card").length === 1', 'saved preset results');
   await click(card);
   await wait('document.querySelector("#sideTitle").textContent === "角色.png"', 'selection');
+  await evaluate(`(() => {
+    window.__gridClearedDuringSwitch = false;
+    const obs = new MutationObserver(() => {
+      if (document.querySelectorAll("#grid .card").length === 0 &&
+          document.querySelector("#emptyHint")?.style.display === "block") {
+        window.__gridClearedDuringSwitch = true;
+      }
+    });
+    obs.observe(document.querySelector("#grid"), { childList: true });
+  })()`);
   await click('#ffTrigger');
   await click('.ff-item[title$="测试库乙"]');
   await wait('document.querySelector("#folderInput").value.endsWith("测试库乙") && !isScanning', 'second library');
+  assert.equal(await evaluate('window.__gridClearedDuringSwitch'), true, 'switching library must clear stale cards');
   await click('#ffTrigger');
   await click('.ff-item[title$="测试库甲"]');
   await wait('document.querySelector("#promptInput").value === "青空" && document.querySelector("#sideTitle").textContent === "角色.png"', 'restored search and selection after library switch');

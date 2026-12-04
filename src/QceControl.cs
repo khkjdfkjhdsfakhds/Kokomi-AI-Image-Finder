@@ -673,54 +673,55 @@ namespace TiefseeFilterApp
                     if (lastEnd > 0) start = lastEnd - 600;
                     else if (arch > 0) start = arch - 600;
                     else if (_config.qce_new_group_days > 0) start = now - _config.qce_new_group_days * 86400L;
-                    result["range_from"] = start > 0 ? new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(start).ToLocalTime().ToString("yyyy-MM-dd HH:mm") : "全部历史";
+                    Func<long, string> formatRangeFrom = s => s > 0
+                        ? new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(s).ToLocalTime().ToString("yyyy-MM-dd HH:mm")
+                        : "全部历史";
+                    result["range_from"] = formatRangeFrom(start);
 
-                    var filter = new Dictionary<string, object> { { "endTime", now }, { "includeRecalled", false } };
-                    if (start > 0) filter["startTime"] = start;
-                    var options = new Dictionary<string, object>
-                    {
-                        { "batchSize", 5000 }, { "includeResourceLinks", true }, { "includeSystemMessages", false }, { "filterPureImageMessages", false },
-                        { "prettyFormat", true }, { "exportAsZip", false }, { "embedAvatarsAsBase64", false }, { "embedResourcesAsDataUri", false },
-                        { "preferGroupMemberName", true }, { "debugExport", false }
-                    };
-                    if (outDir.Length > 0) options["outputDir"] = outDir;
-                    var body = new Dictionary<string, object>
-                    {
-                        { "peer", new Dictionary<string, object> { { "chatType", 2 }, { "peerUid", code }, { "peerUin", code }, { "guildId", "" } } },
-                        { "sessionName", name }, { "format", "JSON" }, { "filter", filter }, { "options", options }
-                    };
                     try
                     {
-                        var cr = QceApiCall("POST", "/api/messages/export", body, 30000);
-                        if (!QceOk(cr)) throw new Exception("创建导出任务失败：" + QceErr(cr));
-                        string taskId = JStr(JGet(cr, "data") as IDictionary<string, object>, "taskId");
-                        if (taskId.Length == 0) throw new Exception("QCE 没有返回任务编号");
-                        lock (_qceJobLock) { job.CurrentTaskId = taskId; }
-                        string status = "", fileName = ""; int msgCount = 0; var waitStart = DateTime.UtcNow;
-                        while (true)
+                        int msgCount; string fileName, taskErr;
+                        string status = RunSingleQceExport(job, code, name, outDir, start, now, out msgCount, out fileName, out taskErr);
+
+                        if ((status == "failed" || status == "error") && !job.Cancel && IsQceRetryLimitError(taskErr))
                         {
-                            Thread.Sleep(1500);
-                            if (job.Cancel)
+                            Thread.Sleep(_devMode ? 50 : 5000);
+                            if (!job.Cancel)
                             {
-#if MACOS
-                                var cancelled = QceApiCall("POST", "/api/tasks/" + Uri.EscapeDataString(taskId) + "/cancel", new Dictionary<string, object>(), 10000);
-                                if (!QceOk(cancelled)) throw new IOException("QCE 未确认取消任务，请在 QCE 网页查看任务状态。");
-#else
-                                try { QceApiCall("POST", "/api/tasks/" + Uri.EscapeDataString(taskId) + "/cancel", new Dictionary<string, object>(), 10000); } catch { }
-#endif
-                                status = "cancelled";
-                                break;
+                                status = RunSingleQceExport(job, code, name, outDir, start, now, out msgCount, out fileName, out taskErr);
                             }
-                            var tr = QceApiCall("GET", "/api/tasks/" + Uri.EscapeDataString(taskId), null, 15000);
-                            var td = (JGet(tr, "data") as IDictionary<string, object>) ?? tr;
-                            status = JStr(td, "status");
-                            int.TryParse(ToInvariantString(JGet(td, "messageCount")), out msgCount);
-                            fileName = FirstNonEmpty(JStr(td, "fileName"), Path.GetFileName(JStr(td, "filePath")));
-                            string prog = ToInvariantString(JGet(td, "progress")), tmsg = FirstNonEmpty(JStr(td, "message"), JStr(td, "progressMessage"));
-                            SetJob(job, null, "正在导出「" + name + "」（" + (job.Done + job.Failed + 1) + "/" + job.Total + "）" + (prog.Length > 0 ? " " + prog + "%" : "") + (tmsg.Length > 0 ? " · " + tmsg : ""));
-                            if (status == "completed" || status == "success" || status == "failed" || status == "cancelled" || status == "error") break;
-                            if ((DateTime.UtcNow - waitStart).TotalMinutes > 60) { status = "timeout"; break; }
                         }
+
+                        if ((status == "failed" || status == "error") && !job.Cancel && IsQceNoMoreMsgError(taskErr))
+                        {
+                            bool exhausted = true;
+                            foreach (long days in new long[] { 180, 90, 30, 7, 1 })
+                            {
+                                if (job.Cancel) { exhausted = false; break; }
+                                long candStart = now - days * 86400L;
+                                if (start > 0 && candStart <= start) continue;
+                                start = candStart;
+                                result["range_from"] = formatRangeFrom(candStart);
+                                status = RunSingleQceExport(job, code, name, outDir, candStart, now, out msgCount, out fileName, out taskErr);
+                                if ((status == "failed" || status == "error") && !job.Cancel && IsQceRetryLimitError(taskErr))
+                                {
+                                    Thread.Sleep(_devMode ? 50 : 5000);
+                                    if (!job.Cancel)
+                                        status = RunSingleQceExport(job, code, name, outDir, candStart, now, out msgCount, out fileName, out taskErr);
+                                }
+                                if (status == "completed" || status == "success" || !IsQceNoMoreMsgError(taskErr))
+                                {
+                                    exhausted = false;
+                                    break;
+                                }
+                            }
+                            if (exhausted && !job.Cancel && IsQceNoMoreMsgError(taskErr))
+                            {
+                                status = "skipped";
+                                taskErr = "该群近期无消息或建群时间较短（QCE 返回 no any more msg）";
+                            }
+                        }
+
                         result["status"] = status; result["messages"] = msgCount; result["file"] = fileName;
                         if (status == "completed" || status == "success")
                         {
@@ -734,9 +735,14 @@ namespace TiefseeFilterApp
                             lock (_qceJobLock) job.Results.Add(result);
                         }
 #endif
+                        else if (status == "skipped")
+                        {
+                            result["error"] = taskErr;
+                            lock (_qceJobLock) job.Results.Add(result);
+                        }
                         else
                         {
-                            result["error"] = status == "timeout" ? "等待超过 60 分钟" : "QCE 任务状态：" + status;
+                            result["error"] = status == "timeout" ? "等待超过 60 分钟" : (taskErr.Length > 0 ? taskErr : "QCE 任务状态：" + status);
                             lock (_qceJobLock) { job.Failed++; job.Results.Add(result); }
                         }
                     }
@@ -750,6 +756,7 @@ namespace TiefseeFilterApp
 #endif
                         lock (_qceJobLock) { job.Failed++; job.Results.Add(result); }
                     }
+                    if (!job.Cancel && !_devMode) Thread.Sleep(300);
                 }
 
                 SetJob(job, "syncing", "正在把新导出的记录同步进来源档案…");
@@ -831,6 +838,99 @@ namespace TiefseeFilterApp
 #endif
                 lock (_qceJobLock) { job.Running = false; job.FinishedAt = UnixNow(); job.Current = ""; }
             }
+        }
+
+        private static bool IsQceNoMoreMsgError(string err)
+        {
+            return !string.IsNullOrEmpty(err) &&
+                (err.IndexOf("2004000", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 err.IndexOf("no any more msg", StringComparison.OrdinalIgnoreCase) >= 0);
+        }
+
+        private static bool IsQceRetryLimitError(string err)
+        {
+            return !string.IsNullOrEmpty(err) &&
+                (err.IndexOf("2004007", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 err.IndexOf("reach max retry time limit", StringComparison.OrdinalIgnoreCase) >= 0);
+        }
+
+        private static string RunSingleQceExport(QceJob job, string code, string name, string outDir, long start, long endTime,
+            out int msgCount, out string fileName, out string taskErr)
+        {
+            msgCount = 0; fileName = ""; taskErr = "";
+            var filter = new Dictionary<string, object> { { "endTime", endTime }, { "includeRecalled", false } };
+            if (start > 0) filter["startTime"] = start;
+            var options = new Dictionary<string, object>
+            {
+                { "batchSize", 5000 }, { "includeResourceLinks", true },
+                { "skipDownloadResourceTypes", new string[] { "image", "video", "audio", "file" } },
+                { "includeSystemMessages", false }, { "filterPureImageMessages", false },
+                { "prettyFormat", true }, { "exportAsZip", false },
+                { "embedAvatarsAsBase64", false }, { "embedResourcesAsDataUri", false },
+                { "preferGroupMemberName", true }, { "debugExport", false }
+            };
+            if (outDir.Length > 0) options["outputDir"] = outDir;
+            var body = new Dictionary<string, object>
+            {
+                { "peer", new Dictionary<string, object> { { "chatType", 2 }, { "peerUid", code }, { "peerUin", code }, { "guildId", "" } } },
+                { "sessionName", name }, { "format", "JSON" }, { "filter", filter }, { "options", options }
+            };
+
+            var cr = QceApiCall("POST", "/api/messages/export", body, 30000);
+            if (!QceOk(cr)) throw new Exception("创建导出任务失败：" + QceErr(cr));
+            string taskId = JStr(JGet(cr, "data") as IDictionary<string, object>, "taskId");
+            if (taskId.Length == 0) throw new Exception("QCE 没有返回任务编号");
+            lock (_qceJobLock) { job.CurrentTaskId = taskId; }
+
+            string status = ""; var waitStart = DateTime.UtcNow; int pollErrors = 0;
+            while (true)
+            {
+                Thread.Sleep(1500);
+                if (job.Cancel)
+                {
+#if MACOS
+                    var cancelled = QceApiCall("POST", "/api/tasks/" + Uri.EscapeDataString(taskId) + "/cancel", new Dictionary<string, object>(), 10000);
+                    if (!QceOk(cancelled)) throw new IOException("QCE 未确认取消任务，请在 QCE 网页查看任务状态。");
+#else
+                    try { QceApiCall("POST", "/api/tasks/" + Uri.EscapeDataString(taskId) + "/cancel", new Dictionary<string, object>(), 10000); } catch { }
+#endif
+                    return "cancelled";
+                }
+                Dictionary<string, object> tr;
+                try
+                {
+                    tr = QceApiCall("GET", "/api/tasks/" + Uri.EscapeDataString(taskId), null, 15000);
+                    pollErrors = 0;
+                }
+                catch (Exception ex) when (ex is IOException || ex is WebException)
+                {
+                    pollErrors++;
+                    if (pollErrors <= 4 && !job.Cancel)
+                    {
+                        Thread.Sleep(_devMode ? 200 : 2000);
+                        continue;
+                    }
+                    try { QceApiCall("POST", "/api/tasks/" + Uri.EscapeDataString(taskId) + "/cancel", new Dictionary<string, object>(), 10000); } catch { }
+                    throw;
+                }
+
+                var td = (JGet(tr, "data") as IDictionary<string, object>) ?? tr;
+                status = JStr(td, "status");
+                int.TryParse(ToInvariantString(JGet(td, "messageCount")), out msgCount);
+                fileName = FirstNonEmpty(JStr(td, "fileName"), Path.GetFileName(JStr(td, "filePath")));
+                taskErr = FirstNonEmpty(JStr(td, "error"), JStr(td, "errorMessage"),
+                    JStr(JGet(td, "error") as IDictionary<string, object>, "message"));
+                string prog = ToInvariantString(JGet(td, "progress")), tmsg = FirstNonEmpty(JStr(td, "message"), JStr(td, "progressMessage"));
+                SetJob(job, null, "正在导出「" + name + "」（" + (job.Done + job.Failed + 1) + "/" + job.Total + "）" + (prog.Length > 0 ? " " + prog + "%" : "") + (tmsg.Length > 0 ? " · " + tmsg : ""));
+                if (status == "completed" || status == "success" || status == "failed" || status == "cancelled" || status == "error") break;
+                if ((DateTime.UtcNow - waitStart).TotalMinutes > 60)
+                {
+                    try { QceApiCall("POST", "/api/tasks/" + Uri.EscapeDataString(taskId) + "/cancel", new Dictionary<string, object>(), 10000); } catch { }
+                    taskErr = "等待超过 60 分钟";
+                    return "timeout";
+                }
+            }
+            return status;
         }
 
         private static Dictionary<string, object> CancelQceUpdate()

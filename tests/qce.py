@@ -114,6 +114,11 @@ def mock_service(deferred=False):
             elif self.authorized() and self.path.startswith("/api/tasks/"):
                 task = self.server.tasks[self.path.split("/")[-1]]
                 task["polls"] += 1
+                if self.server.on_task_poll is not None:
+                    reply_body = self.server.on_task_poll(task)
+                    if reply_body is not None:
+                        self.reply(reply_body)
+                        return
                 if self.server.hold or task["polls"] == 1:
                     self.reply({"success": True, "data": {"status": "running", "progress": 37}})
                     return
@@ -132,7 +137,10 @@ def mock_service(deferred=False):
                 return
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
             if self.path == "/api/messages/export":
-                assert body["format"] == "JSON" and Path(body["options"]["outputDir"]) == self.server.exports
+                opts = body["options"]
+                assert body["format"] == "JSON" and Path(opts["outputDir"]) == self.server.exports
+                assert opts.get("includeResourceLinks") is True, opts
+                assert opts.get("skipDownloadResourceTypes") == ["image", "video", "audio", "file"], opts
                 task_id = str(len(self.server.tasks) + 1)
                 self.server.tasks[task_id] = {"export": body, "polls": 0, "cancelled": False}
                 self.reply({"success": True, "data": {"taskId": task_id}})
@@ -162,6 +170,7 @@ def mock_service(deferred=False):
         server.redirect = ""
         server.online = True
         server.hold = False
+        server.on_task_poll = None
         server.tasks = {}
         thread = threading.Thread(target=server.serve_forever, daemon=True)
 
@@ -620,11 +629,57 @@ def signed(app):
             host.clean_up()
 
 
+def error_backoff(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, _ = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+
+        def on_poll(task):
+            export = task["export"]
+            group = export["peer"]["peerUid"]
+            if group == "910002":
+                flt = export["filter"]
+                if "startTime" not in flt or flt["endTime"] - flt["startTime"] > 30 * 86400:
+                    return {"success": True, "data": {
+                        "status": "failed",
+                        "error": "获取消息失败: 原生消息查询失败 result=2004000: no any more msg!"
+                    }}
+                file = mock.exports / f"group_synthetic_{group}_20261112_123456.json"
+                chat_export(file, group, export["sessionName"], flt["endTime"])
+                return {"success": True, "data": {"status": "completed", "messageCount": 1, "filePath": str(file)}}
+            return {"success": True, "data": {
+                "status": "failed",
+                "error": "获取消息失败: 原生消息查询失败 result=-2"
+            }}
+
+        mock.on_task_poll = on_poll
+        env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+        with qce_backend(binary, home, data, env) as url:
+            assert request(url, "/api/qce/config", {
+                "export_dir": str(mock.exports), "groups": ["910002"], "new_group_days": 0})["ok"]
+            assert request(url, "/api/qce/update", {})["ok"]
+            wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=20)
+            done = request(url, "/api/qce/status")["job"]
+            assert done["done"] == 1 and done["failed"] == 0, done
+            assert done["results"][0]["status"] == "completed", done
+            assert len(mock.tasks) >= 3, mock.tasks
+
+            assert request(url, "/api/qce/config", {"groups": ["910003"]})["ok"]
+            assert request(url, "/api/qce/update", {})["ok"]
+            wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=15)
+            failed = request(url, "/api/qce/status")["job"]
+            assert failed["done"] == 0 and failed["failed"] == 1, failed
+            assert failed["results"][0]["error"] == "原生消息查询失败 result=-2" or "result=-2" in failed["results"][0]["error"], failed
+            print("PASS skipDownloadResourceTypes, 2004000 lookback backoff, and real error surfacing")
+
+
 if __name__ == "__main__":
     import sys
     os.environ["no_proxy"] = "127.0.0.1,localhost"
     binary = Path(sys.argv[1]).resolve()
-    for case in (discovery, isolation, passwordless, control, incremental, auto_close,
+    for case in (discovery, isolation, passwordless, control, incremental, error_backoff, auto_close,
                  cancel_before_ready, readiness_failure):
         if len(sys.argv) == 2 or case.__name__ == sys.argv[2]:
             case(binary)
