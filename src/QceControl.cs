@@ -623,9 +623,16 @@ namespace TiefseeFilterApp
                         throw new Exception("QCE 未就绪，请先登录 QQ。");
 #endif
                     SetJob(job, "starting", "等待 QCE 就绪（如弹出 QQ 登录界面请正常登录）…");
+                    int readyAttempts = 90;
+#if MACOS
+                    if (_devMode && MacQcePort != 0 &&
+                        int.TryParse(Environment.GetEnvironmentVariable("KOKOMI_QCE_TEST_READY_ATTEMPTS"), out int fixtureAttempts) &&
+                        fixtureAttempts is > 0 and <= 5)
+                        readyAttempts = fixtureAttempts;
+#endif
                     bool ready = false;
-                    for (int i = 0; i < 90 && !job.Cancel; i++) { if (QceApiReady(1500)) { ready = true; break; } Thread.Sleep(2000); }
-                    if (!ready) throw new Exception(job.Cancel ? "已取消" : "等待 3 分钟 QCE 仍未就绪：请确认 QQ 已登录，或在 QCE 网页检查状态");
+                    for (int i = 0; i < readyAttempts && !job.Cancel; i++) { if (QceApiReady(1500)) { ready = true; break; } Thread.Sleep(2000); }
+                    if (!ready) throw new Exception(job.Cancel ? "已取消" : "等待 " + (readyAttempts * 2) + " 秒 QCE 仍未就绪：请确认 QQ 已登录，或在 QCE 网页检查状态");
                 }
 
                 SetJob(job, "exporting", "正在读取群列表…");
@@ -754,7 +761,7 @@ namespace TiefseeFilterApp
                 {
                     SetJob(job, "closing", "正在关闭 QCE…");
 #if MACOS
-                    var stopped = StopQce(job.ClosedQq);
+                    var stopped = StopQce(job.ClosedQq, jobOwned: true);
                     if (stopped.TryGetValue("error", out object error)) syncText += "；自动关闭失败：" + error;
                     else if (job.ClosedQq && !GetBodyBool(stopped, "reopened", false)) syncText += "；请手动重新打开普通 QQ";
 #else
@@ -792,6 +799,36 @@ namespace TiefseeFilterApp
             }
             finally
             {
+#if MACOS
+                if (needStart && job.StartedQce && (job.Cancel || job.Phase == "error"))
+                {
+                    try
+                    {
+                        var stopped = StopQce(job.ClosedQq, jobOwned: true);
+                        string cleanupError = stopped.TryGetValue("error", out object error)
+                            ? "启动的 QCE 未能清理：" + error
+                            : job.ClosedQq && !GetBodyBool(stopped, "reopened", false)
+                                ? "普通 QQ 未能自动重新打开，请手动重新打开。"
+                                : "";
+                        if (cleanupError.Length > 0)
+                        {
+                            lock (_qceJobLock)
+                            {
+                                job.Phase = "error";
+                                job.Message += "；" + cleanupError;
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        lock (_qceJobLock)
+                        {
+                            job.Phase = "error";
+                            job.Message += "；启动的 QCE 未能清理：" + ex.GetType().Name;
+                        }
+                    }
+                }
+#endif
                 lock (_qceJobLock) { job.Running = false; job.FinishedAt = UnixNow(); job.Current = ""; }
             }
         }

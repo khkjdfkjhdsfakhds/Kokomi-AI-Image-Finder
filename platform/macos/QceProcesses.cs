@@ -288,11 +288,11 @@ internal static partial class Program
         catch { return false; }
     }
 
-    private static Dictionary<string, object> StopQce(bool reopenQq)
+    private static Dictionary<string, object> StopQce(bool reopenQq, bool jobOwned = false)
     {
         lock (MacQceControlLock)
         {
-            if (!QceAutoControlOn || MacQcePort == 0)
+            if ((!QceAutoControlOn && !jobOwned) || MacQcePort == 0)
                 return new() { { "error", "当前未启用 QCE 自动开关。" } };
             var info = DetectQce(_config.qce_dir);
             var targets = MacQceProcesses(info, MacQceProcessSnapshot());
@@ -300,7 +300,10 @@ internal static partial class Program
             {
                 if (IsQcePortOpen(200))
                     return new() { { "error", "无法确认 QCE 进程归属，请使用 QCE 自己的方式退出。" } };
-                return new() { { "ok", true }, { "msg", "QCE 没有在运行。" } };
+                bool reopened = reopenQq && _macQqToRestore.Length > 0 && TryRestoreMacQq(_macQqToRestore);
+                if (reopened) _macQqToRestore = "";
+                return new() { { "ok", true }, { "reopened", reopened },
+                    { "msg", reopened ? "QCE 已退出，并重新打开普通 QQ。" : "QCE 没有在运行。" } };
             }
             bool terminated = TerminateMacProcesses(targets);
             for (int attempt = 0; terminated && attempt < 12 && IsQcePortOpen(100); attempt++) Thread.Sleep(100);

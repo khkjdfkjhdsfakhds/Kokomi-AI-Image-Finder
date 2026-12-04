@@ -3,6 +3,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import socket
 import subprocess
@@ -79,7 +80,64 @@ def backend(binary, home, data, port=0, env=None, args=()):
 
 
 def fixture_command(command, executable, data):
-    return str(executable.resolve()) in command and f"--data-dir={data}" in command
+    try:
+        arguments = shlex.split(command)
+        actual_executable = Path(arguments[0]).resolve(strict=True)
+        expected_executable = Path(executable).resolve(strict=True)
+        expected_data = Path(data).resolve(strict=True)
+    except (IndexError, OSError, ValueError):
+        return False
+
+    if actual_executable != expected_executable:
+        return False
+
+    data_values = []
+    for index, argument in enumerate(arguments[1:], start=1):
+        if argument == "--data-dir" and index + 1 < len(arguments):
+            data_values.append(arguments[index + 1])
+        elif argument.startswith("--data-dir="):
+            data_values.append(argument.partition("=")[2])
+    if len(data_values) != 1:
+        return _raw_data_dir_matches(command, expected_data)
+    try:
+        if Path(data_values[0]).resolve(strict=True) == expected_data:
+            return True
+    except (OSError, ValueError):
+        pass
+    return _raw_data_dir_matches(command, expected_data)
+
+
+def _raw_data_dir_matches(command, expected_data):
+    expected_paths = [str(expected_data)]
+    if str(expected_data).startswith("/private/tmp/"):
+        expected_paths.append(str(expected_data).replace("/private/tmp/", "/tmp/", 1))
+
+    occurrences = []
+    cursor = 0
+    while True:
+        index = command.find("--data-dir", cursor)
+        if index < 0:
+            break
+        cursor = index + len("--data-dir")
+        if index > 0 and not command[index - 1].isspace():
+            continue
+        if cursor < len(command) and command[cursor] == "=":
+            value_start = cursor + 1
+        elif cursor < len(command) and command[cursor].isspace():
+            while cursor < len(command) and command[cursor].isspace():
+                cursor += 1
+            value_start = cursor
+        else:
+            continue
+
+        matched = any(
+            command.startswith(path, value_start)
+            and (value_start + len(path) == len(command)
+                 or command[value_start + len(path)].isspace())
+            for path in expected_paths
+        )
+        occurrences.append(matched)
+    return len(occurrences) == 1 and occurrences[0]
 
 
 def signal_backend(process, binary, data, number):
@@ -93,9 +151,22 @@ def signal_backend(process, binary, data, number):
 
 def test(binary):
     before = set(binary.parent.rglob("*"))
-    with tempfile.TemporaryDirectory(prefix="kokomi-host-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="kokomi-host-", dir="/tmp") as tmp:
         home = Path(tmp)
         data = home / "数据 state"
+        data.mkdir(parents=True)
+        command = shlex.join([str(binary), f"--data-dir={data}"])
+        assert fixture_command(command, binary, data)
+        ps_style_command = f"{binary} --data-dir={data} --port=123"
+        assert fixture_command(ps_style_command, binary, data)
+        assert not fixture_command(f"{binary} --data-dir={data}-prefix --port=123", binary, data)
+        assert fixture_command(command, binary, Path(str(data).replace("/tmp/", "/private/tmp/", 1)))
+        executable_alias = home / "backend alias"
+        executable_alias.symlink_to(binary)
+        assert fixture_command(shlex.join([str(executable_alias), "--data-dir", str(data)]), binary, data)
+        assert not fixture_command(shlex.join([str(binary) + "-prefix", f"--data-dir={data}"]), binary, data)
+        assert not fixture_command(shlex.join([str(binary), f"--data-dir={data}-prefix"]), binary, data)
+        print("PASS fixture command identity rejects executable and data-directory prefixes")
         with socket.socket() as occupied:
             occupied.bind(("127.0.0.1", 0))
             occupied.listen()

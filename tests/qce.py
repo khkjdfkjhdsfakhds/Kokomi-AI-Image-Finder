@@ -266,7 +266,7 @@ def terminate_fixture(process, executable, data):
     if process.poll() is not None:
         return
     command = subprocess.check_output(["ps", "-ww", "-p", str(process.pid), "-o", "command="], text=True)
-    if str(executable.resolve()) not in command or f"--data-dir={data}" not in command:
+    if not fixture_command(command, executable, data):
         raise AssertionError("Refusing to signal a process outside its QQ fixture")
     process.terminate()
 
@@ -435,6 +435,108 @@ def auto_close(binary):
             plain.wait(timeout=3)
 
 
+def cancel_before_ready(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-", dir="/tmp") as tmp, mock_service(deferred=True) as mock:
+        root = Path(tmp).resolve()
+        home, data, install = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        executable = build_fixture_process(root)
+        plain_path = home / "Applications/QQ.app/Contents/MacOS/QQ"
+        plain_path.write_bytes(executable)
+        plain_path.chmod(0o700)
+        hosted = install / "QQNapCatRuntime.app/Contents/MacOS/QQ"
+        hosted.parent.mkdir(parents=True)
+        hosted.write_bytes(executable)
+        hosted.chmod(0o700)
+        launcher = install / "launcher-user.sh"
+        launcher.write_text(
+            '#!/bin/sh\nprintf "%s" "$$" > running.pid\n'
+            'exec "$PWD/QQNapCatRuntime.app/Contents/MacOS/QQ" "--data-dir=$KOKOMI_TEST_DATA_DIR"\n')
+        launcher.chmod(0o700)
+        opener = root / "open"
+        opener.write_text('#!/bin/sh\nprintf "%s" "$1" > "${0}ed"\n')
+        opener.chmod(0o700)
+        plain = subprocess.Popen([str(plain_path), f"--data-dir={data}"])
+        try:
+            (root / "processes").write_text(str(plain.pid))
+            env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port),
+                   "KOKOMI_TEST_DATA_DIR": str(data)}
+            with qce_backend(binary, home, data, env) as url:
+                try:
+                    assert request(url, "/api/qce/config", {
+                        "export_dir": str(mock.exports), "groups": ["910002"],
+                        "auto_control": True, "auto_close": True})["ok"]
+                    assert request(url, "/api/qce/update", {"close_qq": True}).get("starting")
+                    wait_for(lambda: (install / "running.pid").exists())
+                    assert plain.wait(timeout=3) < 0
+                    assert request(url, "/api/qce/cancel", {})["ok"]
+                    status = wait_for(lambda: (current if not (current := request(url, "/api/qce/status")["job"])["running"] else None))
+                    assert status["phase"] == "cancelled", status
+                    assert status["done"] == 0 and not status["failed"], status
+                    assert request(url, "/api/qce/status")["injected_qq"] == 0
+                    assert (root / "opened").read_text() == str(plain_path.parents[2])
+                finally:
+                    with contextlib.suppress(Exception):
+                        request(url, "/api/qce/stop", {"reopen_qq": False}, timeout=12)
+            print("PASS cancel before QCE readiness stops launched process and restores closed QQ")
+        finally:
+            terminate_fixture(plain, plain_path, data)
+            plain.wait(timeout=3)
+
+
+def readiness_failure(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-", dir="/tmp") as tmp, mock_service(deferred=True) as mock:
+        root = Path(tmp).resolve()
+        home, data, install = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        executable = build_fixture_process(root)
+        plain_path = home / "Applications/QQ.app/Contents/MacOS/QQ"
+        plain_path.write_bytes(executable)
+        plain_path.chmod(0o700)
+        hosted = install / "QQNapCatRuntime.app/Contents/MacOS/QQ"
+        hosted.parent.mkdir(parents=True)
+        hosted.write_bytes(executable)
+        hosted.chmod(0o700)
+        launcher = install / "launcher-user.sh"
+        launcher.write_text(
+            '#!/bin/sh\nprintf "%s" "$$" > running.pid\n'
+            'exec "$PWD/QQNapCatRuntime.app/Contents/MacOS/QQ" "--data-dir=$KOKOMI_TEST_DATA_DIR"\n')
+        launcher.chmod(0o700)
+        opener = root / "open"
+        opener.write_text('#!/bin/sh\nprintf "%s" "$1" > "${0}ed"\n')
+        opener.chmod(0o700)
+        plain = subprocess.Popen([str(plain_path), f"--data-dir={data}"])
+        try:
+            (root / "processes").write_text(str(plain.pid))
+            env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port),
+                   "KOKOMI_TEST_DATA_DIR": str(data), "KOKOMI_QCE_TEST_READY_ATTEMPTS": "1"}
+            with qce_backend(binary, home, data, env) as url:
+                try:
+                    assert request(url, "/api/qce/config", {
+                        "export_dir": str(mock.exports), "groups": ["910002"],
+                        "auto_control": True, "auto_close": True})["ok"]
+                    assert request(url, "/api/qce/update", {"close_qq": True}).get("starting")
+                    wait_for(lambda: (install / "running.pid").exists())
+                    assert plain.wait(timeout=3) < 0
+                    status = wait_for(
+                        lambda: (current if not (current := request(url, "/api/qce/status")["job"])["running"] else None),
+                        seconds=8)
+                    assert status["phase"] == "error", status
+                    assert request(url, "/api/qce/status")["injected_qq"] == 0
+                    assert (root / "opened").read_text() == str(plain_path.parents[2])
+                finally:
+                    with contextlib.suppress(Exception):
+                        request(url, "/api/qce/cancel", {})
+                        wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=8)
+                        request(url, "/api/qce/stop", {"reopen_qq": True}, timeout=12)
+            print("PASS readiness failure stops launched process and restores closed QQ")
+        finally:
+            terminate_fixture(plain, plain_path, data)
+            plain.wait(timeout=3)
+
+
 def browser(binary):
     with tempfile.TemporaryDirectory(prefix="kokomi-qce-", dir="/tmp") as tmp, mock_service() as mock:
         root = Path(tmp).resolve()
@@ -522,7 +624,8 @@ if __name__ == "__main__":
     import sys
     os.environ["no_proxy"] = "127.0.0.1,localhost"
     binary = Path(sys.argv[1]).resolve()
-    for case in (discovery, isolation, passwordless, control, incremental, auto_close):
+    for case in (discovery, isolation, passwordless, control, incremental, auto_close,
+                 cancel_before_ready, readiness_failure):
         if len(sys.argv) == 2 or case.__name__ == sys.argv[2]:
             case(binary)
 
