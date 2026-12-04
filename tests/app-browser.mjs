@@ -79,7 +79,7 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
   await wait('currentItems.length === 5 && currentItems.filter(item => item.starred).length === 1', 'saved library switch and star persistence');
 
   await evaluate('openGuide("qce")');
-  await wait('document.querySelector("#guideBody").textContent.includes("JSON")', 'macOS QCE import guidance');
+  await wait('document.querySelector("#guideBody").textContent.includes("launcher-user.sh") && document.querySelector("#guideBody").textContent.includes("完全退出桌面 QQ")', 'macOS QCE setup guidance');
   await evaluate('openQceSettings()');
   await wait('document.querySelector("#qceModal details").open && document.querySelector("#qceModal").style.display === "flex"', 'macOS export-directory settings');
   console.log('PASS packaged Chrome multi-library switching, persistent star, Finder and macOS QCE controls');

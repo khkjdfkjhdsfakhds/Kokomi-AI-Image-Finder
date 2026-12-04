@@ -54,7 +54,7 @@ echo "Running tests/qce.py browser integration"
 /usr/bin/time -p python3 -u tests/qce.py "$backend" browser
 test_count=$((test_count + 1))
 echo "Running tests/qce.py signed WebKit integration"
-/usr/bin/time -p python3 -u tests/qce.py "$backend" signed
+/usr/bin/time -p python3 -u tests/qce.py "$app" signed
 test_count=$((test_count + 1))
 
 python3 - "$scratch" <<'PY'

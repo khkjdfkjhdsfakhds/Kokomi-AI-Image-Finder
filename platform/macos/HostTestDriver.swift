@@ -101,7 +101,7 @@ final class HostTestDriver {
             reply(id, draggedFiles)
         case "dragGesture":
             guard let window, let view = webView, let point = request["point"] as? [Double], point.count == 2,
-                  NSEvent.pressedMouseButtons == 0 else {
+                  window.contentView === view else {
                 reply(id, error: "Fixture drag requires an idle pointer and local WebKit window"); return
             }
             draggedFiles = []

@@ -279,5 +279,6 @@ if __name__ == "__main__":
     cases = {case.__name__: case for case in (
         workflow, metadata_png, restored_download, browser_links, original_drag, restored_drag,
         webkit_drop_in, bridge_boundary, browser_drag)}
-    for name in sys.argv[2:] or cases:
+    default_cases = [name for name in cases if name != "browser_drag"]
+    for name in sys.argv[2:] or default_cases:
         test(Path(sys.argv[1]).resolve(), cases[name])

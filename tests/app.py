@@ -6,6 +6,7 @@ from pathlib import Path
 import plistlib
 import signal
 import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -22,8 +23,14 @@ def process_command(pid):
 
 
 def fixture_command(command, executable, data):
-    binary, _, args = command.partition(" ")
-    return f"--data-dir={data}" in args and str(executable) in command
+    try:
+        arguments = shlex.split(command)
+        binary = Path(arguments[0]).resolve(strict=True)
+        expected_binary = Path(executable).resolve(strict=True)
+        expected_data = Path(data).resolve(strict=True)
+    except (IndexError, OSError, ValueError):
+        return False
+    return binary == expected_binary and f"--data-dir={expected_data}" in arguments
 
 
 def fixture_pids(executable, data):
