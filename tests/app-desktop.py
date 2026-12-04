@@ -1,0 +1,283 @@
+"""Exercise desktop transfers and links in the isolated signed WebKit app."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+import sys
+import tempfile
+from threading import Thread
+
+from PIL import Image
+
+from app import isolated_bundle, packaged, verify_bundle, wait_for_web_ui
+from host import request, wait_for
+from images import drop, picture, scan, scramble_square, stealth
+from library import make_libraries
+
+
+def select(host, id):
+    wait_for(lambda: host.javascript(f"""
+        const card = document.querySelector('#grid .card[data-id="{id}"]');
+        card?.click();
+        return !!card;
+    """))
+
+
+def click(host, selector):
+    assert host.javascript(f"""
+        const control = document.querySelector({json.dumps(selector)});
+        control?.click();
+        return !!control;
+    """)
+
+
+def saved(host, path):
+    def exported_file_and_confirmation():
+        return path.is_file() and host.javascript(f"""
+            const text = document.querySelector('#toastWrap').textContent;
+            return text.includes('已保存到下载目录') && text.includes({json.dumps(path.name)});
+        """)
+    try:
+        wait_for(exported_file_and_confirmation, seconds=6)
+    except AssertionError as error:
+        raise AssertionError((sorted(p.name for p in path.parent.iterdir()), host.javascript(
+            "return document.querySelector('#toastWrap').textContent;"))) from error
+
+
+def workflow(host, library, records, nodes):
+    downloads = host.home / "Downloads"
+    existing = downloads / "comfy_api.json"
+    existing.write_bytes(b"existing file")
+    select(host, records["comfy.png"]["id"])
+    result = downloads / "comfy_api (1).json"
+    click(host, "#btnExportWf")
+    saved(host, result)
+    assert json.loads(result.read_bytes()) == nodes
+    result = downloads / "comfy_api (2).json"
+    click(host, "#btnExportWf")
+    saved(host, result)
+    assert json.loads(result.read_bytes()) == nodes
+    assert len(list(downloads.iterdir())) == 3
+    assert existing.read_bytes() == b"existing file"
+    print("PASS real WKWebView HTTP workflow download, confirmation and existing file intact")
+
+
+def metadata_png(host, library, records, nodes):
+    downloads = host.home / "Downloads"
+    existing = downloads / "角色_with_meta.png"
+    existing.write_bytes(b"existing image")
+    select(host, records["角色.png"]["id"])
+    click(host, "#btnExportPng")
+    result = downloads / "角色_with_meta (1).png"
+    saved(host, result)
+    assert "浏览器的下载目录" not in host.javascript("return document.querySelector('#toastWrap').textContent;")
+    assert existing.read_bytes() == b"existing image"
+    with Image.open(result) as image:
+        assert image.format == "PNG" and image.text["Software"] == "NovelAI"
+    exported = drop(host.url, result)
+    assert request(host.url, f"/api/prompt_detail?id={exported['id']}")["positive"] == "cat, long hair, 青空"
+    print("PASS real WKWebView blob export, NovelAI metadata, and existing file intact")
+
+
+def restored_download(host, library, records, nodes):
+    id = records["混淆.png"]["id"]
+    wait_for(lambda: any(item["id"] == id and item.get("tomato") for item in
+                         request(host.url, "/api/query", {})["items"]))
+    select(host, id)
+    wait_for(lambda: host.javascript("return !!document.querySelector('#sideTomato a[download]');"))
+    click(host, "#sideTomato a[download]")
+    result = host.home / "Downloads" / "混淆_已还原.png"
+    saved(host, result)
+    with Image.open(result) as image:
+        assert image.format == "PNG" and image.convert("RGBA").tobytes() == stealth(picture(), True).tobytes()
+    print("PASS real WKWebView HTTP restored Tomato PNG with exact recovered pixels")
+
+
+def browser_links(host, library, records, nodes):
+    requests = []
+    class Unvisited(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            self.send_response(204)
+            self.end_headers()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Unvisited) as other:
+        thread = Thread(target=other.serve_forever)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{other.server_port}"
+            popup, new_tab, same_window = [base + path for path in (
+                "/qce/auth?token=synthetic", "/releases", "/help")]
+            host.javascript(f"""
+                setTimeout(() => window.open({json.dumps(popup)}, '_blank', 'noopener'), 20);
+            """)
+            wait_for(lambda: host.control("browser") == [popup], seconds=5)
+            for url, target in ((new_tab, "_blank"), (same_window, "_self")):
+                host.javascript(f"""
+                    const link = document.createElement('a');
+                    link.href = {json.dumps(url)};
+                    link.target = {json.dumps(target)};
+                    document.body.append(link);
+                    link.click();
+                    link.remove();
+                    return true;
+                """)
+            wait_for(lambda: host.control("browser") == [popup, new_tab, same_window])
+            assert host.javascript(f"""
+                const frame = document.createElement('iframe');
+                frame.srcdoc = '<script>window.open(' + {json.dumps(json.dumps(base + "/unexpected"))}
+                    + ', "_blank");<\/script>';
+                await new Promise(resolve => {{
+                    frame.onload = resolve;
+                    document.body.append(frame);
+                }});
+                frame.remove();
+                window.open('file:///should-not-open', '_blank');
+                await new Promise(resolve => setTimeout(resolve, 250));
+                return true;
+            """)
+            assert host.control("browser") == [popup, new_tab, same_window]
+            assert not requests
+            assert host.javascript("return location.href;") == host.url + "/"
+            host.control("status", action="openWeb")
+            wait_for(lambda: host.control("browser") == [popup, new_tab, same_window, host.url])
+            print("PASS async window.open, target=_blank, ordinary link and menu browser handoffs")
+        finally:
+            other.shutdown()
+            thread.join()
+
+
+def card_gesture(host, id):
+    selector = json.dumps(f'#grid .card[data-id="{id}"]')
+    point = wait_for(lambda: host.javascript(f"""
+        const card = document.querySelector({selector});
+        if (!card) return null;
+        card.scrollIntoView({{block: 'nearest'}});
+        const box = card.querySelector('.thumb-box').getBoundingClientRect();
+        return [box.left + box.width / 2, box.top + box.height / 2];
+    """))
+    host.control("dragGesture", point=point)
+    return selector
+
+
+def dragged_file(host, id):
+    selector = card_gesture(host, id)
+    host.javascript(f"""
+        const card = document.querySelector({selector});
+        const dataTransfer = new DataTransfer();
+        card.dispatchEvent(new DragEvent('dragstart', {{ bubbles: true, cancelable: true, dataTransfer }}));
+        return true;
+    """)
+    def native_file_url():
+        return host.control("draggedFiles")
+    paths = wait_for(native_file_url, seconds=5)
+    assert len(paths) == 1, paths
+    return Path(paths[0]).resolve()
+
+
+def original_drag(host, library, records, nodes):
+    source = library / "隐写.jpg"
+    id = records[source.name]["id"]
+    payload = dragged_file(host, id)
+    assert payload.is_relative_to(host.home) and payload.name == "隐写.png", payload
+    assert payload.read_bytes() == source.read_bytes()
+    item = drop(host.url, payload)
+    assert request(host.url, f"/api/prompt_detail?id={item['id']}")["positive"] == "青空, test character"
+    print("PASS native NSDraggingSession file URL, corrected .png, original bytes and Stealth metadata")
+
+
+def restored_drag(host, library, records, nodes):
+    source = library / "混淆.png"
+    id = records[source.name]["id"]
+    wait_for(lambda: any(item["id"] == id and item.get("tomato") for item in
+                         request(host.url, "/api/query", {})["items"]))
+    payload = dragged_file(host, id)
+    assert payload.is_relative_to(host.home) and payload.name == "混淆_已还原.png", payload
+    assert payload.read_bytes() != source.read_bytes()
+    with Image.open(payload) as image:
+        assert image.format == "PNG" and image.convert("RGBA").tobytes() == stealth(picture(), True).tobytes()
+    item = drop(host.url, payload)
+    assert request(host.url, f"/api/prompt_detail?id={item['id']}")["positive"] == "青空, test character"
+    print("PASS native NSDraggingSession restored Tomato PNG with exact pixels and recovered metadata")
+
+
+def webkit_drop_in(host, library, records, nodes):
+    source = host.home / "包外拖入.png"
+    shutil.copyfile(library / "混淆.png", source)
+    initial = {p: p.read_bytes() for p in [source, *library.rglob("*.png"), *library.glob("*.jpg")]}
+    assert host.control("dropFiles", names=[source.name])
+    wait_for(lambda: host.javascript("""
+        return document.querySelector('#lightbox')?.classList.contains('with-info') &&
+            document.querySelector('#sideDetail')?.textContent.includes('青空, test character');
+    """))
+    assert host.javascript("return selectedItem.untomato;")
+    assert set(records) == {item["name"] for item in request(host.url, "/api/query", {})["items"]}
+    assert all(p.read_bytes() == contents for p, contents in initial.items())
+    print("PASS AppKit drop callbacks into real WKWebView, restored metadata and unchanged library")
+
+
+def bridge_boundary(host, library, records, nodes):
+    id = records["隐写.jpg"]["id"]
+    card_gesture(host, id)
+    assert host.javascript(f"""
+        const bridge = window.webkit.messageHandlers.kokomiGridDrag;
+        for (const payload of [{{id: {id}}}, '/fixture/forbidden.png', '{id}', -1, 1.5, true])
+            bridge.postMessage(payload);
+        const frame = document.createElement('iframe');
+        frame.srcdoc = '<script>window.webkit.messageHandlers.kokomiGridDrag.postMessage({id});<\/script>';
+        await new Promise(resolve => {{
+            frame.onload = resolve;
+            document.body.append(frame);
+        }});
+        const hasBridge = !!frame.contentWindow.webkit?.messageHandlers?.kokomiGridDrag;
+        frame.remove();
+        await new Promise(resolve => setTimeout(resolve, 350));
+        return hasBridge;
+    """)
+    assert not host.control("draggedFiles")
+    assert not list((host.data / "drag-cache").glob("*"))
+    print("PASS native drag rejects paths, non-integer IDs and a child-frame request")
+
+
+def browser_drag(host, library, records, nodes):
+    folder = host.home / "浏览器图库"
+    folder.mkdir()
+    plain = folder / "plain.png"
+    picture().save(plain)
+    disguised = Path(shutil.copyfile(library / "隐写.jpg", folder / "隐写.jpg"))
+    dropped = Path(shutil.copyfile(library / "混淆.png", host.home / "scrambled.png"))
+    scan(host.url, folder, fast_alpha=False)
+    subprocess.run(["node", str(Path(__file__).with_name("drag-browser.mjs")), host.url,
+                    str(host.home), str(dropped), str(plain), str(disguised)],
+                   env={**os.environ, "HOME": str(host.home)}, check=True, timeout=65)
+
+
+def test(app, case):
+    plist = verify_bundle(app)
+    with tempfile.TemporaryDirectory(prefix="kokomi-app-", dir="/tmp") as tmp:
+        home = Path(tmp).resolve()
+        app = isolated_bundle(app, home, plist)
+        library, _, nodes = make_libraries(home)
+        alpha = stealth(picture(), True)
+        alpha.save(library / "隐写.jpg", format="PNG", compress_level=0)
+        scramble_square(alpha).save(library / "混淆.png", compress_level=0)
+        (home / "Downloads").mkdir()
+        with packaged(app, home, home / "state", plist) as (host, launcher):
+            wait_for_web_ui(host)
+            records = scan(host.url, library, fast_alpha=False)
+            host.javascript("location.reload();")
+            wait_for_web_ui(host)
+            case(host, library, records, nodes)
+            host.control("status", action="quit")
+            host.exited(launcher)
+            print("PASS clean signed host/backend exit")
+
+
+if __name__ == "__main__":
+    cases = {case.__name__: case for case in (
+        workflow, metadata_png, restored_download, browser_links, original_drag, restored_drag,
+        webkit_drop_in, bridge_boundary, browser_drag)}
+    for name in sys.argv[2:] or cases:
+        test(Path(sys.argv[1]).resolve(), cases[name])

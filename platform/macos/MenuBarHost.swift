@@ -16,6 +16,7 @@ final class MenuBarHost: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var activation: HostActivation?
     private var window: NSWindow?
     private var webView: WKWebView?
+    private var transfers: WebTransfers?
     private var openOnReady = true
     private var terminationPending = false
     private let background = ProcessInfo.processInfo.environment["KOKOMI_DESKTOP_BACKGROUND"] == "1"
@@ -46,6 +47,7 @@ final class MenuBarHost: NSObject, NSApplicationDelegate, NSWindowDelegate {
         installMenus()
 #if KOKOMI_HOST_TESTING
         testDriver = HostTestDriver(arguments: arguments, home: home, data: folder, statusMenu: statusMenu)
+        if arguments.contains("--host-test") && testDriver == nil { NSApp.terminate(nil); return }
 #endif
         if openOnReady { showWindow() }
         for number in [SIGTERM, SIGINT] {
@@ -159,12 +161,38 @@ final class MenuBarHost: NSObject, NSApplicationDelegate, NSWindowDelegate {
 #if KOKOMI_HOST_TESTING
         if testDriver != nil { configuration.websiteDataStore = .nonPersistent() }
 #endif
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+        let transfers = WebTransfers(openInBrowser: { [weak self] in self?.openInBrowser($0) }) { [weak self] in
+#if KOKOMI_HOST_TESTING
+            if let testDriver = self?.testDriver { return testDriver.downloadsFolder }
+#endif
+            return try FileManager.default.url(for: .downloadsDirectory, in: .userDomainMask,
+                                               appropriateFor: nil, create: true)
+        }
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: "window.kokomiDesktop = true;", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         let page = WKWebView(frame: .zero, configuration: configuration)
+        transfers.origin = webURL
+        transfers.view = page
+        page.navigationDelegate = transfers
+        page.uiDelegate = transfers
+        self.transfers = transfers
         let themeColor = NSColor(srgbRed: 19 / 255, green: 21 / 255, blue: 44 / 255, alpha: 1)
         page.underPageBackgroundColor = themeColor
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1150, height: 760),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                              backing: .buffered, defer: false)
+        let window = GridDragWindow(contentRect: NSRect(x: 0, y: 0, width: 1150, height: 760),
+                                   styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                                   backing: .buffered, defer: false)
+        if let dataFolder {
+            let gridDrag = GridFileDrag(transfers: transfers, data: dataFolder)
+            configuration.userContentController.add(gridDrag, name: GridFileDrag.messageName)
+            window.observeMouse = { [weak gridDrag] event in gridDrag?.observeMouse(event) }
+#if KOKOMI_HOST_TESTING
+            if let testDriver {
+                testDriver.observeMouse = window.observeMouse
+                gridDrag.observeSession = { [weak testDriver] session in testDriver?.recordDrag(session) }
+            }
+#endif
+        }
         window.title = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Kokomi AI Image Finder"
         window.identifier = NSUserInterfaceItemIdentifier("KokomiMainWindow")
         window.isReleasedWhenClosed = false
@@ -226,6 +254,7 @@ final class MenuBarHost: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let url = URL(string: line), url.scheme == "http", url.host == "127.0.0.1",
                   let port = url.port, (1...65535).contains(port) else { continue }
             webURL = url
+            transfers?.origin = url
             webItem?.isEnabled = true
             statusItem?.button?.toolTip = "扣扣米原图检索器 · 运行中"
             webView?.load(URLRequest(url: url))
@@ -236,7 +265,14 @@ final class MenuBarHost: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func reload() { webView?.reload() }
 
     @objc private func openWeb() {
-        if let url = webURL { openInWorkspace(url) }
+        if let url = webURL { openInBrowser(url) }
+    }
+
+    private func openInBrowser(_ url: URL) {
+#if KOKOMI_HOST_TESTING
+        if let testDriver { testDriver.interceptBrowser(url); return }
+#endif
+        openInWorkspace(url)
     }
 
     @objc private func openData() {
@@ -269,6 +305,10 @@ final class MenuBarHost: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let self, self.backend.isRunning { kill(self.backend.processIdentifier, SIGKILL) }
         }
         return .terminateCancel
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        transfers?.discardPartialDownloads()
     }
 
     private func backendDidExit(status: Int32) {
