@@ -719,7 +719,7 @@
         <button class='qce' id='btnQceUpdate' onclick='closeQceMenu(); qceUpdate()' title='（需要时自动开启 QCE）→ 按群只导出上次之后的新消息 → 同步进图片来源档案'><svg class='i'><use href='#i-sync'/></svg>一键更新聊天记录</button>
         <div class='qce-hint' id='qceManualHint' style='display:none;'></div>
         <button class='danger' id='btnQceCancel' onclick='qceCancel()' style='display:none;'><svg class='i'><use href='#i-x'/></svg>取消更新</button>
-        <button class='windows-only' onclick='closeQceMenu(); openQce()' title='免密打开 QCE 自己的网页（手动导出、查看任务）'><svg class='i'><use href='#i-globe'/></svg>打开 QCE 网页</button>
+        <button onclick='closeQceMenu(); openQce()' title='免密打开 QCE 自己的网页（手动导出、查看任务）'><svg class='i'><use href='#i-globe'/></svg>打开 QCE 网页</button>
         <button onclick='closeQceMenu(); openSyncHealth()' title='每个导出文件解析了多少条、各群导出到哪天、有没有写入失败'><svg class='i'><use href='#i-activity'/></svg>同步状态</button>
         <button onclick='closeQceMenu(); openQceSettings()' title='QCE 目录、要更新的群、导出目录等'><svg class='i'><use href='#i-sliders'/></svg>QCE 设置（目录 / 群 / 导出目录）</button>
         <button onclick='closeQceMenu(); openGuide("qce")' title='QCE 是什么、怎么安装、两个版本有什么区别、怎么用'><svg class='i'><use href='#i-help'/></svg>QCE 使用引导</button>
@@ -821,13 +821,13 @@
   <div class='modal'>
     <div class='modal-head'><svg class='i'><use href='#i-sliders'/></svg>QCE 设置<button class='x' onclick='closeQceSettings()' title='关闭'><svg class='i'><use href='#i-x'/></svg></button></div>
     <div class='modal-body'>
-      <div class='windows-only'>
-        <div class='fld-label'>① QCE 所在文件夹（只需要这一项；解压后的目录，里面有 napiLoader.bat 或 launcher.bat）</div>
+      <div>
+        <div class='fld-label' id='qceInstallLabel'>① QCE 所在文件夹（只需要这一项；解压后的目录，里面有 napiLoader.bat 或 launcher.bat）</div>
         <div class='fld-row'><input type='text' id='qceDirInput' placeholder='例如 D:\QCE\NapCat-Framework-QCE-v版本号' onchange='detectQceDirInput()' /><button onclick='pickQceRoot()'><svg class='i'><use href='#i-folder'/></svg>选择…</button></div>
         <div class='qce-detect' id='qceDetect'>尚未选择</div>
       </div>
-      <div class='windows-only'>
-        <div class='fld-label'>② 要更新的群（一键更新时逐个导出这些群的新消息）<span id='grpCount'></span></div>
+      <div>
+        <div class='fld-label'><span id='qceGroupLabel'>② 要更新的群（一键更新时逐个导出这些群的新消息）</span><span id='grpCount'></span></div>
         <div class='fld-row' style='margin-bottom:6px;'>
           <input type='text' id='grpSearch' placeholder='搜索群名 / 群号' oninput='renderQceGroups()' style='flex:1;' />
           <button onclick='setAllQceGroups(true)'>全选</button><button onclick='setAllQceGroups(false)'>全不选</button><button class='icon' onclick='loadQceGroups()' title='重新读取群列表'><svg class='i'><use href='#i-refresh'/></svg></button>
@@ -835,14 +835,14 @@
         <div class='grp-list' id='grpList'><div class='grp-item'>加载中…</div></div>
         <div class='fld-label' id='grpTip' style='margin-top:4px;'></div>
       </div>
-      <div class='fld-row windows-only' style='flex-wrap:wrap;gap:14px;'>
+      <div class='fld-row' style='flex-wrap:wrap;gap:14px;'>
         <label class='chk'>从没导出过的群，首次导出最近
           <select id='qceNewDays'><option value='7'>7 天</option><option value='30'>30 天</option><option value='90'>90 天</option><option value='365'>1 年</option><option value='0'>全部历史</option></select></label>
-        <label class='chk' title='只在 QCE 是由「一键更新」自动开启时才自动关闭'><input type='checkbox' id='qceAutoClose' /> 更新完自动关闭 QCE（Framework 版会恢复普通 QQ）</label>
+        <label class='chk' title='只在 QCE 是由「一键更新」自动开启时才自动关闭'><input type='checkbox' id='qceAutoClose' /> <span id='qceAutoCloseLabel'>更新完自动关闭 QCE（Framework 版会恢复普通 QQ）</span></label>
       </div>
-      <div class='qce-exp windows-only'>
-        <label class='chk'><input type='checkbox' id='qceAutoControl' /> <b>实验功能：让检索器自动开关 QCE、一键更新聊天记录</b></label>
-        <div class='warn-text'>打开后，「开启 / 关闭 QCE」和「一键更新」会由检索器自动结束并重新打开 QQ。这部分还没有在各种电脑上充分测试：从 QQ 里打开的程序（浏览器、文档等）可能被一起关掉、没保存的内容会丢；电脑上跑着 NapCat 机器人时可能被误关。<br>不打开也能用：自己运行 QCE，在 QCE 网页里导出聊天记录，检索器会自动导入。</div>
+      <div class='qce-exp'>
+        <label class='chk'><input type='checkbox' id='qceAutoControl' /> <b id='qceAutoControlLabel'>实验功能：让检索器自动开关 QCE、一键更新聊天记录</b></label>
+        <div class='warn-text' id='qceAutoControlHint'>打开后，「开启 / 关闭 QCE」和「一键更新」会由检索器自动结束并重新打开 QQ。这部分还没有在各种电脑上充分测试：从 QQ 里打开的程序（浏览器、文档等）可能被一起关掉、没保存的内容会丢；电脑上跑着 NapCat 机器人时可能被误关。<br>不打开也能用：自己运行 QCE，在 QCE 网页里导出聊天记录，检索器会自动导入。</div>
       </div>
       <details class='adv'>
         <summary id='qceExportsSummary'>高级：导出目录、手动导入</summary>
@@ -1602,14 +1602,8 @@ function fmtCount(n) { n = n || 0; return n >= 10000 ? (n / 10000).toFixed(n >= 
 function qqAccName(a) { return a.account_label || (a.nick ? `${a.nick}（${a.qq}）` : `QQ ${a.qq}`); }
 async function guideGo(step) {
   guide.step = step;
-  if (step === 'qce' && isMac) {
-    guideSet(ico('chat') + '导入 QCE 聊天记录',
-      '<div>在可用的 QCE 中导出带图片文件名或 MD5 的记录。把导出文件复制到 Mac 后，可以选择一个目录自动同步，或手动导入 JSON、HTML、TXT、CSV。</div>',
-      `<button onclick='closeGuide()'>关闭</button><button onclick='importQqExport()'>手动导入…</button><button class='primary' onclick='closeGuide(); openQceSettings()'>设置导出目录…</button>`);
-    return;
-  }
   if (step === 'qce') {
-    guideSet(ico('chat') + 'QCE 使用引导', `<div class='dhint'>正在检查这台电脑上有没有 QCE…（会搜一遍常见位置和各个磁盘，最多十几秒）</div>`, `<button onclick='closeGuide()'>关闭</button>`);
+    guideSet(ico('chat') + 'QCE 使用引导', `<div class='dhint'>${isMac ? '正在检查 macOS 上常见的 QCE 安装位置…' : '正在检查这台电脑上有没有 QCE…（会搜一遍常见位置和各个磁盘，最多十几秒）'}</div>`, `<button onclick='closeGuide()'>关闭</button>`);
     const r = await api('/api/qce/find');
     if (guide.step !== 'qce') return;
     guide.qceFind = r && !r.error ? r : { candidates: [] };
@@ -1639,9 +1633,17 @@ function renderGuide() {
     const cs = (g.qceFind && g.qceFind.candidates) || [];
     guideSet(ico('chat') + 'QCE 使用引导',
       `<div>找到了 QCE${cs.length > 1 ? '（找到好几个，选要用的那个）' : ''}：</div>
-       <div class='guide-list'>${cs.map((c, i) => `<label class='guide-opt ${g.qceDir === c ? 'on' : ''}'><input type='radio' name='gQce' ${g.qceDir === c ? 'checked' : ''} onchange='guide.qceDir = guide.qceFind.candidates[${i}]; renderGuide()'><div><div class='go-main'>${esc(QCE_EDITION_NAME[c.edition] || c.edition)}${c.qce_version ? ' · QCE ' + esc(c.qce_version) : ''}</div><div class='go-sub'>${esc(c.dir)} · ${esc(c.how)}</div><div class='go-sub'>${c.edition === 'framework' ? '装进你平时用的 QQ 里，可以边聊天边导出' : '后台另开一个没有界面的 QQ，需要单独登录（可以用小号）'}</div></div></label>`).join('')}</div>
-       ${cs.length > 1 ? `<div class='guide-tip'>两个版本有什么区别？点「看看两个版本的区别」。</div>` : ''}`,
-      `<button onclick='guideGo("qce-intro")'>${cs.length > 1 ? '看看两个版本的区别' : '还没装 / 想换个版本'}</button><button onclick='guidePickQceDir()'>${ico('folder-open', 'sm')}自己选择文件夹…</button><button class='primary' onclick='guideUseQce(guide.qceDir)' ${g.qceDir ? '' : 'disabled'}>用这个，下一步</button>`);
+       <div class='guide-list'>${cs.map((c, i) => `<label class='guide-opt ${g.qceDir === c ? 'on' : ''}'><input type='radio' name='gQce' ${g.qceDir === c ? 'checked' : ''} onchange='guide.qceDir = guide.qceFind.candidates[${i}]; renderGuide()'><div><div class='go-main'>${esc(QCE_EDITION_NAME[c.edition] || c.edition)}${c.qce_version ? ' · QCE ' + esc(c.qce_version) : ''}</div><div class='go-sub'>${esc(c.dir)} · ${esc(c.how)}</div><div class='go-sub'>${c.edition === 'macos' ? '使用独立的 QQ 运行副本，启动前需完全退出桌面 QQ' : c.edition === 'framework' ? '装进你平时用的 QQ 里，可以边聊天边导出' : '后台另开一个没有界面的 QQ，需要单独登录（可以用小号）'}</div></div></label>`).join('')}</div>
+       ${cs.length > 1 && !isMac ? `<div class='guide-tip'>两个版本有什么区别？点「看看两个版本的区别」。</div>` : ''}`,
+      `<button onclick='guideGo("qce-intro")'>${cs.length > 1 && !isMac ? '看看两个版本的区别' : '还没装 / 想换个版本'}</button><button onclick='guidePickQceDir()'>${ico('folder-open', 'sm')}自己选择文件夹…</button><button class='primary' onclick='guideUseQce(guide.qceDir)' ${g.qceDir ? '' : 'disabled'}>用这个，下一步</button>`);
+    return;
+  }
+  if (g.step === 'qce-intro' && isMac) {
+    guideSet(ico('chat') + '设置 macOS QCE',
+      `<div>QCE 可导出聊天记录，检索器用这些记录显示图片的发送者和群。</div>
+       <div class='guide-tip'>在 Apple Silicon Mac 上，下载并解压 <b>NapCat-QCE-macOS-arm64</b>。先完全退出桌面 QQ，再在解压目录运行 <code>./launcher-user.sh</code> 并按提示扫码登录。首次启动请按 macOS 的提示授权。</div>
+       <div class='guide-tip'>已有聊天记录文件也可以在 QCE 设置里直接导入或同步。</div>`,
+      `<button onclick='closeGuide(); openQceSettings()'>导入已有记录</button><a href='https://shuakami.github.io/qq-chat-exporter/docs/macos-deploy.html' target='_blank' rel='noopener'>官方 macOS 安装说明</a><button class='primary' onclick='guidePickQceDir()'>选择安装目录…</button>`);
     return;
   }
   if (g.step === 'qce-intro') {
@@ -1672,6 +1674,15 @@ function renderGuide() {
        </div>
        <div class='guide-tip'>电脑 QQ 需要比较新的版本（9.9.19 或更新，QQ 设置 → 关于 里能看到）。</div>`,
       `<button onclick='guideGo("qce-intro")'>上一步</button><button onclick='window.open("https://github.com/shuakami/qq-chat-exporter/releases", "_blank", "noopener")'>${ico('globe', 'sm')}打开下载页</button><button onclick='guideGo("qce")'>${ico('refresh', 'sm')}重新检测</button><button class='primary' onclick='guidePickQceDir()'>${ico('folder-open', 'sm')}选择文件夹…</button>`);
+    return;
+  }
+  if (g.step === 'qce-howto' && isMac) {
+    guideSet(ico('list-check') + '使用 macOS QCE',
+      `<div class='guide-tip'>已设置：${esc(guide.qceSet?.dir || '')}</div>
+       <p>完全退出桌面 QQ，在终端运行 <code>./launcher-user.sh</code>，并按提示登录。QCE 通过专用的 QQ 副本读取聊天记录。</p>
+       <p>在 QCE 设置中勾选需要导出的群。QQ 登录后，点「一键更新聊天记录」导出新消息并同步到来源档案，也可以点击「打开 QCE 网页」自行导出。</p>
+       <p>如需由检索器启停 QCE，可在设置中打开实验功能。首次登录可以先按官方说明从终端完成。</p>`,
+      `<button onclick='closeGuide(); openQceSettings()'>打开 QCE 设置</button><button class='primary' onclick='closeGuide()'>知道了</button>`);
     return;
   }
   if (g.step === 'qce-howto') {
@@ -1754,7 +1765,7 @@ async function guidePickQceDir() {
   const r = await api('/api/qce/pick_dir', {});
   if (r.error) return toast(r.error, 'err');
   if (!r.path) return; // 取消了
-  if (!r.edition || r.edition === 'unknown') return toast('这个文件夹里没找到 QCE：要选解压后的那一层（里面有 napiLoader.bat 或 launcher-user.bat）', 'warn', { timeout: 10000 });
+  if (!r.edition || r.edition === 'unknown') return toast(isMac ? '请选择包含 launcher-user.sh 的 QCE 解压目录。' : '这个文件夹里没找到 QCE：要选解压后的那一层（里面有 napiLoader.bat 或 launcher-user.bat）', 'warn', { timeout: 10000 });
   guideUseQce({ dir: r.path, edition: r.edition, qce_version: r.qce_version });
 }
 async function guideUseQce(c) {
@@ -1993,14 +2004,13 @@ function afterViewerOpened(res, wantTiefsee) {
     toast('没找到 Tiefsee，已用 Windows 看图打开', 'warn', { action: { label: '绑定 Tiefsee', fn: pickTiefsee } });
 }
 async function openQce() {
-  if (isMac) { openGuide('qce'); return; }
   $('syncHint').textContent = '正在连接 QCE…';
   const res = await api('/api/open_qce', {});
   if (res.error) { $('syncHint').textContent = ''; return toast(res.error, 'err'); }
   if (res.need_setup) { $('syncHint').textContent = ''; openGuide('qce'); return; }
   if (res.not_running) {
     $('syncHint').textContent = '';
-    const c = await uiChoice('QCE 没有在运行', `请先自己运行 QCE：双击 QCE 文件夹里的 ${res.launcher || '启动文件'}${res.edition === 'framework' ? '（运行前先完全退出 QQ，它会带着 QCE 重新打开 QQ）' : '（第一次要扫码登录）'}。` + '\n' + 'QCE 启动好以后，再点一次「打开 QCE 网页」。',
+    const c = await uiChoice('QCE 没有在运行', isMac ? res.msg : `请先自己运行 QCE：双击 QCE 文件夹里的 ${res.launcher || '启动文件'}${res.edition === 'framework' ? '（运行前先完全退出 QQ，它会带着 QCE 重新打开 QQ）' : '（第一次要扫码登录）'}。` + '\n' + 'QCE 启动好以后，再点一次「打开 QCE 网页」。',
       [{ key: '', label: '知道了' }, { key: 'dir', label: '打开 QCE 文件夹', cls: 'primary' }]);
     if (c === 'dir') { const r = await api('/api/qce/open_dir', {}); if (r.error) toast(r.error, 'err'); }
     return;
@@ -3462,6 +3472,7 @@ async function exportMetaPng() {
 }
 
 // ===== QCE 集成：状态 / 开关 / 一键更新 / 设置 =====
+let qceActivePoll = null;
 let qceStatus = null, qceBusy = '', qceJobSeen = null, qceGroups = [], qceGroupChecked = new Set(), qceGroupsApiUp = false, qceGroupsLoaded = false;
 
 function isModalOpen() { return ['qceModal', 'choiceModal', 'healthModal', 'helpModal', 'guideModal'].some(id => $(id).style.display !== 'none'); }
@@ -3555,7 +3566,7 @@ async function openSyncHealth() {
   body.innerHTML = h;
 }
 
-const QCE_EDITION_NAME = { framework: 'Framework 版', shell: 'Shell 版' };
+const QCE_EDITION_NAME = { framework: 'Framework 版', shell: 'Shell 版', macos: 'macOS Apple Silicon 版' };
 
 async function refreshQceStatus() {
   let st;
@@ -3564,39 +3575,31 @@ async function refreshQceStatus() {
   renderQceStatus(st);
   // 一键更新任务结束：提示结果、刷新数据
   const job = st.job || {};
+  if (isMac && job.running && qceActivePoll === null) {
+    qceActivePoll = setTimeout(() => { qceActivePoll = null; refreshQceStatus(); }, 850);
+  }
   if (qceJobSeen === null) { qceJobSeen = job.finished_at || 0; return; }
   if (!job.running && job.finished_at && job.finished_at !== qceJobSeen) {
     qceJobSeen = job.finished_at;
     document.getElementById('syncHint').textContent = job.message || '';
     const failed = (job.results || []).filter(r => r.status !== 'completed' && r.status !== 'success');
     if (job.phase === 'error') uiAlert('一键更新没有完成', job.message || '');
-    else if (failed.length) uiAlert('部分群没有导出成功', (job.message || '') + '\n\n' + failed.map(r => `· ${r.name}（${r.code}）：${r.error || r.status}`).join('\n'));
+    else if (job.phase !== 'cancelled' && failed.length) uiAlert('部分群没有导出成功', (job.message || '') + '\n\n' + failed.map(r => `· ${r.name}（${r.code}）：${r.error || r.status}`).join('\n'));
     bgSyncCheck();
   }
 }
 
 function renderQceStatus(st) {
-  if (isMac) {
-    const label = st.configured ? 'QCE 导入' : 'QCE 导入未设置';
-    $('qceTriggerText').textContent = label;
-    $('qcePillText').textContent = label;
-    $('qceTrigger').title = '导出目录、手动导入和同步状态';
-    $('qcePill').title = st.export_dir || label;
-    ['btnQcePower', 'btnQceUpdate', 'btnQceCancel'].forEach(id => { $(id).style.display = 'none'; });
-    const hint = $('qceManualHint');
-    hint.style.display = '';
-    hint.textContent = st.guidance || '导入 QCE 聊天记录，或设置导出目录自动同步。';
-    return;
-  }
   const pill = document.getElementById('qcePill'), txt = document.getElementById('qcePillText');
   const power = document.getElementById('btnQcePower'), upd = document.getElementById('btnQceUpdate');
   const cancel = document.getElementById('btnQceCancel'), jobEl = document.getElementById('qceJob');
   const job = st.job || {};
   const ed = QCE_EDITION_NAME[st.edition] || '';
-  const alive = !!(st.api_ok || st.port_up || st.injected_qq > 0);
+  const alive = !!(st.api_ok || (!isMac && st.port_up) || st.injected_qq > 0);
   let cls = '', label;
-  if (!st.configured) { cls = 'warn'; label = 'QCE 未设置（点这里开始引导）'; }
+  if (!st.configured && !(isMac && st.api_ok)) { cls = 'warn'; label = 'QCE 未设置（点这里开始引导）'; }
   else if (qceBusy) { cls = 'busy'; label = qceBusy; }
+  else if (isMac && st.api_ok && !st.online) { cls = 'warn'; label = 'QCE 等待 QQ 登录'; }
   else if (st.api_ok) { cls = 'on'; label = 'QCE 运行中' + (st.nick || st.uin ? ' · ' + (st.nick || st.uin) : ''); }
   else if (st.port_up) { cls = 'warn'; label = 'QCE 连不上'; }
   else if (st.injected_qq > 0) { cls = 'busy'; label = 'QCE 启动中（等待 QQ 登录）'; }
@@ -3611,21 +3614,24 @@ function renderQceStatus(st) {
   } else lines.push('还没有设置 QCE 所在文件夹');
   lines.push(`接口：${st.api_ok ? '正常' : st.port_up ? '端口开着但请求失败' + (st.api_error ? '（' + st.api_error + '）' : '') : '未开启'}`);
   lines.push(`QQ 进程：带 QCE ${st.injected_qq || 0} 个，普通 ${st.plain_qq || 0} 个`);
-  if (!st.token_found) lines.push('注意：没找到 QCE 访问密钥（%USERPROFILE%\\.qq-chat-exporter\\security.json），请先在 QCE 网页登录一次');
+  if (isMac && st.configured) lines.push(st.qq_path_known ? '已找到 macOS QQ' : '未找到 macOS QQ');
+  if (isMac && !st.token_found) lines.push('未找到 QCE 访问令牌（~/.qq-chat-exporter/security.json）');
+  else if (!isMac && !st.token_found) lines.push('注意：没找到 QCE 访问密钥（%USERPROFILE%\\.qq-chat-exporter\\security.json），请先在 QCE 网页登录一次');
   lines.push('点击打开 QCE 设置');
   pill.title = lines.join('\n');
 
   $('qcePowerText').textContent = alive ? '关闭 QCE' : '开启 QCE';
   power.classList.toggle('on', alive);
   power.disabled = !!qceBusy || !!job.running;
-  power.title = alive ? '关闭 QCE' + (st.edition === 'framework' ? '（关掉带 QCE 的 QQ，可选恢复普通 QQ）' : '') : '开启 QCE' + (st.edition === 'framework' ? '（会先退出普通 QQ，再打开带 QCE 的同一个 QQ）' : '');
+  power.title = alive ? '关闭 QCE' + ((st.edition === 'framework' || isMac) ? '（关掉带 QCE 的 QQ，可选恢复普通 QQ）' : '') : '开启 QCE' + ((st.edition === 'framework' || isMac) ? '（会先退出普通 QQ，再打开带 QCE 的同一个 QQ）' : '');
   upd.disabled = !!job.running || !!qceBusy;
-  // 实验功能「自动开关 QCE」没打开：不显示开关和一键更新，改为说明手动用法（审查 A1）
   const auto = !!st.auto_control;
-  power.style.display = auto ? '' : 'none'; upd.style.display = auto ? '' : 'none';
+  power.style.display = auto ? '' : 'none';
+  upd.style.display = auto || (isMac && st.online) ? '' : 'none';
   const mh = $('qceManualHint');
   mh.style.display = st.configured && !auto ? '' : 'none';
-  if (st.configured && !auto) mh.innerHTML = `自己运行 QCE（双击 QCE 文件夹里的 ${esc(st.edition === 'framework' ? 'napiLoader.bat' : 'launcher-user.bat')}${st.edition === 'framework' ? '，先退出 QQ' : ''}），再点下面「打开 QCE 网页」导出聊天记录，检索器会自动导入。<br><span style='color:var(--faint)'>想让检索器自动开关 QCE、一键更新：QCE 设置 → 实验功能。</span>`;
+  if (isMac) mh.textContent = st.online ? '可以直接更新选中的群。' : '完全退出桌面 QQ 后，在终端运行 ./launcher-user.sh 并登录，即可一键更新。';
+  else if (st.configured && !auto) mh.innerHTML = `自己运行 QCE（双击 QCE 文件夹里的 ${esc(st.edition === 'framework' ? 'napiLoader.bat' : 'launcher-user.bat')}${st.edition === 'framework' ? '，先退出 QQ' : ''}），再点下面「打开 QCE 网页」导出聊天记录，检索器会自动导入。<br><span style='color:var(--faint)'>想让检索器自动开关 QCE、一键更新：QCE 设置 → 实验功能。</span>`;
   cancel.style.display = job.running ? '' : 'none';
   jobEl.textContent = job.running ? (job.message || '处理中…') : '';
   jobEl.title = job.running ? (job.message || '') : '';
@@ -3634,8 +3640,9 @@ function renderQceStatus(st) {
   const trig = document.getElementById('qceTrigger'), ttxt = document.getElementById('qceTriggerText');
   let short;
   if (job.running) short = '更新中' + (job.total > 0 ? ` ${job.done || 0}/${job.total}` : '…');
-  else if (!st.configured) short = 'QCE 未设置';
+  else if (!st.configured && !(isMac && st.api_ok)) short = 'QCE 未设置';
   else if (qceBusy) short = qceBusy;
+  else if (isMac && st.api_ok && !st.online) short = 'QCE 等待 QQ 登录';
   else if (st.api_ok) short = 'QCE 运行中';
   else if (st.port_up) short = 'QCE 连不上';
   else if (st.injected_qq > 0) short = 'QCE 启动中';
@@ -3668,13 +3675,15 @@ document.addEventListener('mousedown', e => {
 async function toggleQcePower() {
   const st = qceStatus || await api('/api/qce/status');
   if (!st.configured) return openGuide('qce');
-  if (st.api_ok || st.port_up || st.injected_qq > 0) await qceStop(); else await qceStart();
+  if (st.api_ok || (!isMac && st.port_up) || st.injected_qq > 0) await qceStop(); else await qceStart();
 }
 
 async function askCloseQq(edition, n) {
-  if (edition === 'framework') {
+  if (edition === 'macos' || edition === 'framework') {
     const c = await uiChoice('需要先退出正在运行的 QQ',
-      `Framework 版 QCE 会用「带 QCE」的方式重新打开你平时用的 QQ。\n如果普通 QQ 不退出，同一个号就有两个电脑端同时在线，会互相挤下线。\n\n继续将关闭当前的普通 QQ（${n} 个），再打开带 QCE 的 QQ（可能需要重新登录）。之后关闭 QCE 时可以一键恢复普通 QQ。`,
+      edition === 'macos'
+        ? `macOS QCE 的 QQ 副本与桌面 QQ 共用登录名额和聊天数据。继续将退出目前运行的普通 QQ（${n} 个），再启动 QCE。`
+        : `Framework 版 QCE 会用「带 QCE」的方式重新打开你平时用的 QQ。\n如果普通 QQ 不退出，同一个号就有两个电脑端同时在线，会互相挤下线。\n\n继续将关闭当前的普通 QQ（${n} 个），再打开带 QCE 的 QQ（可能需要重新登录）。之后关闭 QCE 时可以一键恢复普通 QQ。`,
       [{ key: '', label: '取消' }, { key: 'close', label: '退出普通 QQ 并开启', cls: 'primary' }]);
     return c === 'close' ? { close_qq: true } : null;
   }
@@ -3704,7 +3713,7 @@ async function qceStart() {
 
 async function qceStop() {
   const st = qceStatus || {};
-  const fw = st.edition === 'framework';
+  const fw = st.edition === 'framework' || st.edition === 'macos';
   const c = await uiChoice('关闭 QCE',
     fw ? '会关掉当前「带 QCE」的 QQ。\n选「关闭并恢复普通 QQ」会接着用普通方式重新打开 QQ（可能需要重新登录）。' : '会结束 QCE 在后台登录的 QQ。',
     fw ? [{ key: '', label: '取消' }, { key: 'only', label: '只关闭' }, { key: 'reopen', label: '关闭并恢复普通 QQ', cls: 'primary' }]
@@ -3749,11 +3758,13 @@ async function openQceSettings() {
   document.getElementById('qceDirInput').value = cfg.qce_dir || '';
   document.getElementById('qceExportDirInput').value = cfg.qce_export_dir || '';
   if (isMac) {
-    $('qceModal').style.display = 'flex';
-    $('qceModal').querySelector('details').open = true;
-    $('qceExportsSummary').textContent = '导出目录和手动导入';
-    $('qceExportLabel').textContent = 'QCE 导出目录';
-    return;
+    $('qceInstallLabel').textContent = 'QCE 安装目录';
+    $('qceDirInput').placeholder = '选择包含 launcher-user.sh 的文件夹';
+    $('qceGroupLabel').textContent = '要更新的群';
+    $('qceAutoCloseLabel').textContent = '更新完自动关闭由检索器启动的 QCE，并恢复本次退出的普通 QQ';
+    $('qceAutoControlLabel').textContent = '实验功能：让检索器自动开关 QCE';
+    $('qceAutoControlHint').textContent = '需要退出桌面 QQ 时会先询问。关闭此功能时，手动启动 QCE 并登录后仍可一键更新。';
+    $('qceModal').querySelector('details').open = !st.configured;
   }
   restoreSelect('qceNewDays', String(typeof st.new_group_days === 'number' ? st.new_group_days : 30));
   document.getElementById('qceAutoClose').checked = !!st.auto_close;
@@ -3772,11 +3783,13 @@ async function detectQceDirInput() {
   const r = await api('/api/qce/detect', { dir });
   if (r.error) { box.className = 'qce-detect bad'; box.textContent = r.error; return; }
   if (!r.exists) { box.className = 'qce-detect bad'; box.textContent = '文件夹不存在'; return; }
-  if (r.edition === 'unknown') { box.className = 'qce-detect bad'; box.textContent = '这里没有找到 QCE 的启动程序（napiLoader.bat / launcher.bat）。请选 QCE 解压后、能直接看到这些文件的那一层文件夹。'; return; }
+  if (r.edition === 'unknown') { box.className = 'qce-detect bad'; box.textContent = isMac ? '这里没有 launcher-user.sh，请选择 QCE 解压目录。' : '这里没有找到 QCE 的启动程序（napiLoader.bat / launcher.bat）。请选 QCE 解压后、能直接看到这些文件的那一层文件夹。'; return; }
   box.className = 'qce-detect ok';
   const ver = [r.qce_version ? 'QCE v' + r.qce_version : '', r.napcat_version ? 'NapCat ' + r.napcat_version : ''].filter(Boolean).join(' · ');
   const acc = r.accounts && r.accounts.length ? ' · 登录过的账号：' + r.accounts.join('、') : '';
-  const tip = r.edition === 'framework'
+  const tip = r.edition === 'macos'
+    ? `启动文件：launcher-user.sh · ${r.qq_path_known ? '已找到 macOS QQ' : '未找到 macOS QQ，请检查安装位置'}`
+    : r.edition === 'framework'
     ? 'Framework 版把 QCE 装进你平时用的 QQ：开启时先退出普通 QQ，再打开带 QCE 的同一个 QQ；关闭时可恢复普通 QQ。不会出现两个 QQ 互相挤下线。'
     : 'Shell 版会另外登录一个无界面 QQ（首次需扫码）。和平时用的 QQ 是同一个号时会互相挤下线，建议用小号登录 QCE。';
   box.innerHTML = `${ico('check-square', 'sm')} <b>${esc(QCE_EDITION_NAME[r.edition] || r.edition)}</b>${ver ? ' · ' + esc(ver) : ''}${esc(acc)}<div class='tip'>${esc(tip)}</div>`;
