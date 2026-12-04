@@ -2,7 +2,8 @@
 
 --dev without a valid KOKOMI_QCE_TEST_ROOT and KOKOMI_QCE_TEST_PORT
 disables QCE network probes and process inspection/control. Fixtures use a
-0700 root under /tmp containing distinct HOME/DataDir, a loopback mock port,
+0700 root under /tmp containing HOME/DataDir (HOME may also be the root),
+a loopback mock port,
 an optional "processes" file with fixture PIDs, and an optional "open"
 executable which records browser/QQ handoffs without invoking Launch Services.
 Run this file with the backend path; append "browser" for the real WebKit case.
@@ -18,14 +19,38 @@ import tempfile
 import threading
 from urllib.parse import parse_qs, quote, urlsplit
 
-from host import backend, request, wait_for
+from host import request, start, wait_for
 
 
 TOKEN = "synthetic+token/with?symbols"
 
 
-def fixture(root):
-    home = root / "home"
+@contextlib.contextmanager
+def qce_backend(binary, home, data, env):
+    process = start(binary, home, data, env=env, args=("--dev",))
+    try:
+        def owned_listener():
+            state = json.loads((data / "instance.json").read_text(encoding="utf-8-sig"))
+            port = state["port"]
+            assert state["pid"] == process.pid and process.poll() is None
+            assert isinstance(port, int) and port > 0 and port not in (18742, 40653, 40654)
+            owner = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-p", str(process.pid),
+                                    f"-iTCP:{port}", "-sTCP:LISTEN", "-Fn"],
+                                   capture_output=True, text=True, timeout=3)
+            return (f"http://127.0.0.1:{port}", state) if f"n127.0.0.1:{port}" in owner.stdout.splitlines() else None
+
+        url, state = wait_for(owned_listener)
+        assert request(url, "/api/health") == state
+        yield url
+    finally:
+        if process.poll() is None:
+            process.terminate()
+        stdout, stderr = process.communicate(timeout=12)
+        assert process.returncode == 0, (process.returncode, stdout, stderr)
+
+
+def fixture(root, home=None):
+    home = home or root / "home"
     data = root / "data"
     install = home / "qce/NapCat-QCE-macOS-arm64"
     (install / "config").mkdir(parents=True)
@@ -157,7 +182,7 @@ def discovery(binary):
         root = Path(temp).resolve()
         home, data, install = fixture(root)
         env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_DESKTOP_BACKGROUND": "1"}
-        with backend(binary, home, data, env=env, args=("--dev",)) as (_, url, _):
+        with qce_backend(binary, home, data, env) as url:
             detected = request(url, "/api/qce/detect", {"dir": str(install)})
             assert detected.get("edition") == "macos", detected
             assert detected["qce_version"] == "6.2.8", detected
@@ -182,7 +207,7 @@ def isolation(binary):
             (str(root), "40653"), (str(root), "18742"),
         ):
             env = {"KOKOMI_QCE_TEST_ROOT": candidate_root, "KOKOMI_QCE_TEST_PORT": port}
-            with backend(binary, home, data, env=env, args=("--dev",)) as (_, url, _):
+            with qce_backend(binary, home, data, env) as url:
                 state = request(url, "/api/qce/status")
                 assert not state["port_up"] and not state["plain_qq"] and not state["injected_qq"], state
                 assert not request(url, "/api/open_qce", {}).get("ok")
@@ -201,7 +226,7 @@ def passwordless(binary):
         opener.write_text('#!/bin/sh\nprintf "%s" "$1" > "${0}ed"\n')
         opener.chmod(0o700)
         env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
-        with backend(binary, home, data, env=env, args=("--dev",)) as (_, url, _):
+        with qce_backend(binary, home, data, env) as url:
             mock.name = "Unrelated localhost server"
             assert request(url, "/api/open_qce", {}).get("error"), "unrecognized localhost server must be rejected"
             assert mock.requests and all("Authorization" not in headers and "X-Access-Token" not in headers
@@ -259,7 +284,7 @@ def control(binary):
         try:
             (root / "processes").write_text(f"{plain.pid}\n{other.pid}\n")
             env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(reserved.getsockname()[1])}
-            with backend(binary, home, data, env=env, args=("--dev",)) as (_, url, _):
+            with qce_backend(binary, home, data, env) as url:
                 start = lambda **opt: request(url, "/api/qce/start", opt, timeout=12)
                 status = lambda: request(url, "/api/qce/status")
                 assert status()["plain_qq"] == 1, status()
@@ -295,7 +320,7 @@ def incremental(binary):
         chat_export(initial, "910004", "Synthetic source archive group", 1770000000)
 
         env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
-        with backend(binary, home, data, env=env, args=("--dev",)) as (_, url, _):
+        with qce_backend(binary, home, data, env) as url:
             assert request(url, "/api/import_qq_export", {"paths": [str(initial)]})["ok"]
             reply = request(url, "/api/qce/config", {
                 "export_dir": str(mock.exports), "groups": ["910002"], "new_group_days": 7, "auto_sync_qce": False})
@@ -350,13 +375,13 @@ def auto_close(binary):
         launcher.write_text('#!/bin/sh\nprintf "%s" "$$" > running.pid\nexec "$PWD/QQNapCatRuntime.app/Contents/MacOS/QQ"\n')
         launcher.chmod(0o700)
         opener = root / "open"
-        opener.write_text('#!/bin/sh\nprintf "%s" "$1" > "\${0}ed"\n')
+        opener.write_text('#!/bin/sh\nprintf "%s" "$1" > "${0}ed"\n')
         opener.chmod(0o700)
         plain = subprocess.Popen([str(plain_path)])
         try:
             (root / "processes").write_text(str(plain.pid))
             env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
-            with backend(binary, home, data, env=env, args=("--dev",)) as (_, url, _):
+            with qce_backend(binary, home, data, env) as url:
                 assert request(url, "/api/qce/config", {"export_dir": str(mock.exports), "groups": ["910002"],
                                                         "auto_control": True, "auto_close": True})["ok"]
                 confirmation = request(url, "/api/qce/update", {"keep_qq": True})
@@ -406,14 +431,82 @@ def browser(binary):
         subprocess.run(["/usr/bin/xcrun", "swiftc", "-parse-as-library",
                         str(Path(__file__).with_name("qce-browser.swift")), "-o", str(runner)], check=True)
         env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
-        with backend(binary, home, data, env=env, args=("--dev",)) as (_, url, _):
+        with qce_backend(binary, home, data, env) as url:
             assert request(url, "/api/qce/config", {"export_dir": str(mock.exports), "groups": ["910002"]})["ok"]
             subprocess.run([str(runner), url], check=True, timeout=80, env={**os.environ, "HOME": str(home)})
             assert mock.tasks["1"]["cancelled"]
 
 
+def signed(app):
+    """Use #11's signed-host WebKit seam with the QCE fixture."""
+    from app import SignedHost, isolated_bundle, verify_bundle
+
+    with tempfile.TemporaryDirectory(prefix="kokomi-app-qce-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, _ = fixture(root, home=root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        mock.hold = True
+        plist = verify_bundle(app)
+        host = SignedHost(isolated_bundle(app, home, plist), home, data, plist["CFBundleExecutable"])
+        args = ["/usr/bin/open", "-n", "-g", "-W"]
+        for name, value in {
+            "HOME": str(home), "KOKOMI_DESKTOP_BACKGROUND": "1",
+            "KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port),
+        }.items():
+            args.extend(["--env", f"{name}={value}"])
+        args.extend([str(host.app), "--args", "--dev", "--host-test", f"--data-dir={data}", "--port=0"])
+        launcher = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        host.launchers.append((launcher, data))
+        try:
+            host.ready()
+            assert request(host.url, "/api/qce/config", {
+                "export_dir": str(mock.exports), "groups": ["910002"]})["ok"]
+            def visible_text(selector, content):
+                return host.javascript(
+                    f"return document.querySelector({json.dumps(selector)})?.textContent.includes({json.dumps(content)});")
+            status = request(host.url, "/api/qce/status")
+            assert status["online"] and status["configured"], status
+            wait_for(lambda: host.javascript('return document.body?.dataset.platform === "macos";'))
+            assert host.visible()
+            host.javascript('document.querySelector("#qceTrigger").click()')
+            wait_for(lambda: visible_text("#qceTriggerText", "运行中"))
+            host.javascript('document.querySelector("#btnQceUpdate").click()')
+            wait_for(lambda: visible_text("#qceTriggerText", "更新中"))
+            host.javascript('document.querySelector("#qceTrigger").click()')
+            wait_for(lambda: visible_text("#qceJob", "37%"))
+            host.javascript('document.querySelector("#btnQceCancel").click()')
+            wait_for(lambda: visible_text("#syncHint", "已取消"))
+            assert mock.tasks["1"]["cancelled"]
+            mock.shutdown()
+            mock.server_close()
+            plain_path = home / "Applications/QQ.app/Contents/MacOS/QQ"
+            plain_path.write_bytes(build_fixture_process(root))
+            plain = subprocess.Popen([str(plain_path)])
+            try:
+                (root / "processes").write_text(str(plain.pid))
+                assert request(host.url, "/api/qce/config", {"auto_control": True})["ok"]
+                host.javascript('document.querySelector("#qceTrigger").click(); document.querySelector("#qceTrigger").click()')
+                wait_for(lambda: visible_text("#qcePowerText", "开启 QCE"))
+                host.javascript('document.querySelector("#btnQcePower").click()')
+                wait_for(lambda: visible_text("#choiceBody", "共用登录名额和聊天数据"))
+                host.javascript('document.querySelector("#choiceFoot button").click()')
+                wait_for(lambda: host.javascript('return document.querySelector("#choiceModal").style.display === "none";'))
+                assert plain.poll() is None
+            finally:
+                if plain.poll() is None:
+                    plain.terminate()
+                plain.wait(timeout=3)
+            assert request(host.url, "/api/shutdown", {})["ok"]
+            host.exited(launcher)
+            print("PASS isolated signed app, WebKit export/progress/cancel, QQ conflict confirmation, and clean quit")
+        finally:
+            host.clean_up()
+
+
 if __name__ == "__main__":
     import sys
+    os.environ["no_proxy"] = "127.0.0.1,localhost"
     binary = Path(sys.argv[1]).resolve()
     for case in (discovery, isolation, passwordless, control, incremental, auto_close):
         if len(sys.argv) == 2 or case.__name__ == sys.argv[2]:
@@ -421,3 +514,5 @@ if __name__ == "__main__":
 
     if len(sys.argv) == 3 and sys.argv[2] == "browser":
         browser(binary)
+    if len(sys.argv) == 3 and sys.argv[2] == "signed":
+        signed(binary)

@@ -13,6 +13,7 @@ internal static partial class Program
 {
     private const string LibProc = "/usr/lib/libproc.dylib";
     private const string MacLibSystem = "/usr/lib/libSystem.B.dylib";
+    private const int MacBsdInfoFlavor = 3, MacBsdInfoSize = 136, MacProcessZombie = 5;
     private static readonly object MacQceControlLock = new();
     private static MacProcess _macQceLauncher;
     private static string _macQceLaunchDir = "", _macQqToRestore = "";
@@ -58,10 +59,9 @@ internal static partial class Program
 
     private static MacProcess InspectMacProcess(int pid)
     {
-        const int bsdInfo = 3, zombie = 5, infoSize = 136;
         if (pid <= 1 || pid == Environment.ProcessId ||
-            ReadMacBsdInfo(pid, bsdInfo, 0, out var info, infoSize) != infoSize ||
-            info.Pid != pid || info.Uid != MacUid() || info.Status == zombie || info.StartedSeconds == 0) return null;
+            ReadMacBsdInfo(pid, MacBsdInfoFlavor, 0, out var info, MacBsdInfoSize) != MacBsdInfoSize ||
+            info.Pid != pid || info.Uid != MacUid() || info.Status == MacProcessZombie || info.StartedSeconds == 0) return null;
         var buffer = new byte[4096];
         int length = ReadMacExecutable(pid, buffer, (uint)buffer.Length);
         if (length <= 0) return null;
@@ -133,8 +133,9 @@ internal static partial class Program
         => dir.Length > 0 && Within(path, dir) && Path.GetFileName(path) == "qce-server";
 
     private static bool IsMacQceLauncher(MacProcess proc, string dir)
-        => _macQceLaunchDir == dir && _macQceLauncher?.SameInstance(proc) == true &&
-            (proc.Executable == _macQceLauncher.Executable || IsQceRuntime(proc.Executable, dir));
+        => _macQceLauncher is { } launcher && _macQceLaunchDir == dir && launcher.SameInstance(proc) &&
+            (proc.Executable == launcher.Executable || IsQceRuntime(proc.Executable, dir) ||
+             proc.Executable is "/bin/sh" or "/bin/bash" or "/bin/zsh");
 
     private static List<MacProcess> MacQceProcesses(QceInfo info, List<MacProcess> snapshot)
         => snapshot.Where(p => IsMacQceLauncher(p, info.Dir) ||
@@ -165,7 +166,7 @@ internal static partial class Program
     }
 
     private static bool IsSameMacProcessAlive(MacProcess process)
-        => ReadMacBsdInfo(process.Pid, 3, 0, out var info, 136) == 136 && info.Status != 5 &&
+        => ReadMacBsdInfo(process.Pid, MacBsdInfoFlavor, 0, out var info, MacBsdInfoSize) == MacBsdInfoSize && info.Status != MacProcessZombie &&
             process.Seconds == info.StartedSeconds && process.Microseconds == info.StartedMicroseconds;
 
     private static bool TerminateMacProcesses(List<MacProcess> targets)

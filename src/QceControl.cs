@@ -65,11 +65,13 @@ namespace TiefseeFilterApp
 #endif
             if (dir.Length == 0 || !Directory.Exists(dir)) return info;
             info.Exists = true; info.Dir = dir;
-            Func<string, string> f = n => Path.Combine(dir, n);
 #if MACOS
-            if (File.Exists(f("launcher-user.sh")) && LocalMacQcePath(f("launcher-user.sh")).Length > 0)
-            { info.Edition = "macos"; info.Launcher = f("launcher-user.sh"); }
+            Func<string, string> f = n => LocalMacQcePath(Path.Combine(dir, n));
+            string launcher = f("launcher-user.sh");
+            if (launcher == Path.Combine(dir, "launcher-user.sh") && File.Exists(launcher))
+            { info.Edition = "macos"; info.Launcher = launcher; }
 #else
+            Func<string, string> f = n => Path.Combine(dir, n);
             if (File.Exists(f("napiLoader.bat")) && (File.Exists(f("napiloader.dll")) || File.Exists(f("napimain.exe"))))
             { info.Edition = "framework"; info.Launcher = f("napiLoader.bat"); }
             else
@@ -83,9 +85,9 @@ namespace TiefseeFilterApp
                 string readme = File.Exists(f("README.txt")) ? File.ReadAllText(f("README.txt"), Encoding.UTF8) : (File.Exists(f("README.md")) ? File.ReadAllText(f("README.md"), Encoding.UTF8) : "");
                 var m1 = QceReadmeVerRe.Match(readme); if (m1.Success) info.QceVersion = m1.Groups[1].Value;
                 var m2 = NapcatReadmeVerRe.Match(readme); if (m2.Success) info.NapcatVersion = m2.Groups[1].Value;
-                string pkg = Path.Combine(dir, "plugins", "napcat-plugin-qce", "package.json");
+                string pkg = f(Path.Combine("plugins", "napcat-plugin-qce", "package.json"));
 #if MACOS
-                if (!File.Exists(pkg)) pkg = Path.Combine(dir, "plugins", "qq-chat-exporter", "package.json");
+                if (!File.Exists(pkg)) pkg = f(Path.Combine("plugins", "qq-chat-exporter", "package.json"));
 #endif
                 if (info.QceVersion.Length == 0 && File.Exists(pkg))
                 {
@@ -104,7 +106,7 @@ namespace TiefseeFilterApp
                         var m = NapcatAccountCfgRe.Match(fi.Name);
                         if (m.Success) info.Accounts.Add(m.Groups[1].Value);
                     }
-                    string qqPathFile = Path.Combine(cfg, "qq_path.txt");
+                    string qqPathFile = f(Path.Combine("config", "qq_path.txt"));
                     if (File.Exists(qqPathFile)) info.QqPath = (File.ReadAllText(qqPathFile, Encoding.Default) ?? "").Trim().Trim('"');
                 }
             }
@@ -485,7 +487,15 @@ namespace TiefseeFilterApp
                 if (!d.ContainsKey("known")) d["known"] = false;
                 Dictionary<string, object> s;
                 long lastEnd = 0;
-                if (state.TryGetValue(code, out s)) long.TryParse(ToInvariantString(JGet(s, "last_end")), out lastEnd);
+                if (state.TryGetValue(code, out s))
+                {
+#if MACOS
+                    long.TryParse(FirstNonEmpty(ToInvariantString(JGet(s, "last_export")),
+                        ToInvariantString(JGet(s, "last_end"))), out lastEnd);
+#else
+                    long.TryParse(ToInvariantString(JGet(s, "last_end")), out lastEnd);
+#endif
+                }
                 d["last_export"] = lastEnd > 0 ? new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(lastEnd).ToLocalTime().ToString("yyyy-MM-dd HH:mm") : "";
             }
             var list = byCode.Values.OrderByDescending(d => (bool)d["checked"]).ThenByDescending(d => (bool)d["known"]).ThenBy(d => (string)d["name"], StringComparer.CurrentCulture).Cast<object>().ToList();

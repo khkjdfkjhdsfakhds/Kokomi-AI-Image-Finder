@@ -26,7 +26,7 @@ internal static partial class Program
             if (!Within(root, temp) || File.GetUnixFileMode(root) !=
                 (UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute)) return "";
             string home = NativeMethods.ResolveExistingPath(UserHome);
-            return Within(home, root) && Within(DataDir, root) && home != DataDir ? root : "";
+            return (home == root || Within(home, root)) && Within(DataDir, root) && home != DataDir ? root : "";
         }
         catch (IOException) { return ""; }
         catch (UnauthorizedAccessException) { return ""; }
