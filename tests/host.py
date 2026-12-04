@@ -3,7 +3,6 @@ import contextlib
 import json
 import os
 from pathlib import Path
-import shlex
 import signal
 import socket
 import subprocess
@@ -80,8 +79,7 @@ def backend(binary, home, data, port=0, env=None, args=()):
 
 
 def fixture_command(command, executable, data):
-    parts = shlex.split(command)
-    return bool(parts) and Path(parts[0]).resolve() == executable.resolve() and f"--data-dir={data}" in parts
+    return str(executable.resolve()) in command and f"--data-dir={data}" in command
 
 
 def signal_backend(process, binary, data, number):

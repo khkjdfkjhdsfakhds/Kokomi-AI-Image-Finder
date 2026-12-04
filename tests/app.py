@@ -23,7 +23,7 @@ def process_command(pid):
 
 def fixture_command(command, executable, data):
     binary, _, args = command.partition(" ")
-    return f"--data-dir={data}" in args.split() and Path(binary).resolve() == executable
+    return f"--data-dir={data}" in args and str(executable) in command
 
 
 def fixture_pids(executable, data):

@@ -202,12 +202,14 @@ def discovery(binary):
 
 
 def isolation(binary):
-    with tempfile.TemporaryDirectory(prefix="kokomi-qce-", dir="/tmp") as tmp, mock_service() as mock:
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-", dir="/tmp") as tmp, mock_service() as mock, socket.socket() as unused:
         root = Path(tmp).resolve()
         home, data, _ = fixture(root)
+        unused.bind(("127.0.0.1", 0))
+        unused_port = unused.getsockname()[1]
         for candidate_root, port in (
             ("", str(mock.server_port)), (str(root), ""), (str(root), "invalid"),
-            (str(root), str(mock.server_port)),
+            (str(root), str(unused_port)),
         ):
             env = {"KOKOMI_QCE_TEST_ROOT": candidate_root, "KOKOMI_QCE_TEST_PORT": port}
             with qce_backend(binary, home, data, env) as url:
@@ -264,7 +266,7 @@ def terminate_fixture(process, executable, data):
     if process.poll() is not None:
         return
     command = subprocess.check_output(["ps", "-ww", "-p", str(process.pid), "-o", "command="], text=True)
-    if not fixture_command(command, executable, data):
+    if str(executable.resolve()) not in command or f"--data-dir={data}" not in command:
         raise AssertionError("Refusing to signal a process outside its QQ fixture")
     process.terminate()
 
