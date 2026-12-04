@@ -24,6 +24,7 @@ namespace TiefseeFilterApp
         private static string PicDirOf(string root, string qq) { return Path.Combine(root, qq, "nt_qq", "nt_data", "Pic"); }
 #endif
 
+#if !MACOS
         /// <summary>数据文件夹里有图片的 QQ 号（文件夹名是 QQ 号，且有 nt_qq\nt_data\Pic）。</summary>
         private static List<string> QqAccountsUnder(string root)
         {
@@ -34,16 +35,13 @@ namespace TiefseeFilterApp
                 foreach (string d in Directory.GetDirectories(root))
                 {
                     string name = Path.GetFileName(d);
-#if MACOS
-                    if (IsMacQqAccount(name) && Directory.Exists(PicDirOf(root, name))) res.Add(name);
-#else
                     if (QqAccountDirRe.IsMatch(name) && Directory.Exists(PicDirOf(root, name))) res.Add(name);
-#endif
                 }
             }
             catch { }
             return res;
         }
+#endif
 
         /// <summary>把用户选的或日志里找到的路径规范成数据文件夹：可以是 Tencent Files 本身、它下面的 QQ 号 / Pic / 月份文件夹，或它的上一级。</summary>
         private static string NormalizeQqRoot(string path)
@@ -78,14 +76,15 @@ namespace TiefseeFilterApp
             var sw = Stopwatch.StartNew();
             var roots = new List<KeyValuePair<string, string>>();   // (数据文件夹, 怎么找到的)
             var seen = new HashSet<string>(PathComparer);
-            Action<string, string> add = (path, how) =>
+            void AddRoot(string root, string how)
             {
-                string r = NormalizeQqRoot(path);
-                if (r != null && seen.Add(r)) roots.Add(new KeyValuePair<string, string>(r, how));
-            };
+                if (root != null && seen.Add(root)) roots.Add(new KeyValuePair<string, string>(root, how));
+            }
+            void AddCandidate(string path, string how) => AddRoot(NormalizeQqRoot(path), how);
 
 #if MACOS
-            AddMacQqRoots(add);
+            bool permissionDenied = false;
+            AddMacQqRoots(AddRoot, () => permissionDenied = true);
 #else
             // ① QQ 自己的日志（最新的 20 个）
             string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
@@ -109,36 +108,42 @@ namespace TiefseeFilterApp
                         }
                         catch { continue; }
                         foreach (Match m in TencentFilesInTextRe.Matches(text))
-                            add(m.Groups[1].Value.Replace("\\\\", "\\").Replace('/', '\\'), "从 QQ 的运行记录里找到");
+                            AddCandidate(m.Groups[1].Value.Replace("\\\\", "\\").Replace('/', '\\'), "从 QQ 的运行记录里找到");
                         if (roots.Count > 0) break;
                     }
                 }
                 catch { }
             }
             // ② 默认位置：文档\Tencent Files
-            add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Tencent Files"), "QQ 的默认位置");
+            AddCandidate(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Tencent Files"), "QQ 的默认位置");
             // ③ 旧版 QQ 记录的自定义位置
             try
             {
                 string ini = Path.Combine(appData, "Tencent", "QQ", "UserDataInfo.ini");
                 if (File.Exists(ini))
                     foreach (string line in File.ReadAllLines(ini, Encoding.Default))
-                        if (line.StartsWith("UserDataSavePath=", StringComparison.OrdinalIgnoreCase)) add(line.Substring(17), "从旧版 QQ 的设置里找到");
+                        if (line.StartsWith("UserDataSavePath=", StringComparison.OrdinalIgnoreCase)) AddCandidate(line.Substring(17), "从旧版 QQ 的设置里找到");
             }
             catch { }
 #endif
             // ④ 上次用过的图库在 QQ 目录里
-            if (!string.IsNullOrEmpty(_config.last_folder)) add(_config.last_folder, "上次用过的图库");
-            foreach (var fav in FolderFavsSnapshot()) add(fav.path, "收藏的图库");
+            if (!string.IsNullOrEmpty(_config.last_folder)) AddCandidate(_config.last_folder, "上次用过的图库");
+            foreach (var fav in FolderFavsSnapshot()) AddCandidate(fav.path, "收藏的图库");
 #if !MACOS
             // ⑤ 都没找到：各个本地磁盘浅层搜索「Tencent Files」（最多 3 层、最多 5 秒）
-            if (roots.Count == 0) SearchDrivesForTencentFiles(add, 5000);
+            if (roots.Count == 0) SearchDrivesForTencentFiles(AddCandidate, 5000);
 #endif
 
             var list = new List<object>();
             foreach (var kv in roots) list.Add(new Dictionary<string, object> { { "root", kv.Key }, { "how", kv.Value }, { "accounts", DescribeQqAccounts(kv.Key) } });
             LogInfo("查找 QQ 数据文件夹：找到 " + roots.Count + " 个，耗时 " + sw.ElapsedMilliseconds + " ms");
-            return new Dictionary<string, object> { { "ok", true }, { "roots", list } };
+            return new Dictionary<string, object>
+            {
+                { "ok", true }, { "roots", list },
+#if MACOS
+                { "permission_denied", permissionDenied }
+#endif
+            };
         }
 
 #if !MACOS

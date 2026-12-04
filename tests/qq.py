@@ -1,7 +1,9 @@
 """Verify QQ and QCE against synthetic account trees, chat exports and log identifiers."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 import tempfile
 
@@ -20,10 +22,81 @@ FIRST = "912345001"
 SECOND = "912345002"
 GROUPS = ("912340101", "912340102", "912340103", "912340104", "912340105")
 NAMES = ("隐私群甲", "隐私群乙", "隐私群丙", "隐私群丁", "隐私群戊")
+FULL_DISK_ACCESS_PANE = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
 
 
 def qq_pic(root):
     return root / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_fixturehash/nt_data/Pic"
+
+
+@contextmanager
+def unreadable_qq_directory(home, directory):
+    if home.resolve() not in directory.resolve().parents:
+        raise AssertionError("Refusing to change permissions outside the QQ fixture")
+    mode = stat.S_IMODE(directory.stat().st_mode)
+    directory.chmod(0)
+    try:
+        try:
+            list(directory.iterdir())
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("The chmod 000 fixture is readable by the test user")
+        yield
+    finally:
+        directory.chmod(mode)
+
+
+@contextmanager
+def qq_discovery_backend(binary, home):
+    data = home / "state"
+    data.mkdir()
+    exports = home / "exports"
+    exports.mkdir()
+    (data / "tiefsee_filter_config.json").write_text(json.dumps({
+        "auto_check_update": False, "auto_sync_qce": False, "qce_export_dir": str(exports),
+    }))
+    env = {"KOKOMI_VERIFY_QQ_SETTINGS": "1"}
+    with backend(binary, home, data, env=env, args=("--dev",)) as (_, url, _):
+        config = request(url, "/api/config")
+        assert config["data_dir"] == str(data.resolve()), config
+        assert config["qce_export_dir"] == str(exports), config
+        yield url, data
+
+
+def test_discovery(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-qq-discovery-") as temp:
+        home = Path(temp).resolve()
+        container = home / "Library/Containers/com.tencent.qq"
+        with qq_discovery_backend(binary, home) as (url, data):
+            absent = request(url, "/api/qq_detect")
+            assert absent["ok"] and not absent["roots"], absent
+
+            pic = qq_pic(home)
+            (pic / "2026-11").mkdir(parents=True)
+            with unreadable_qq_directory(home, container):
+                blocked = request(url, "/api/qq_detect")
+                assert blocked["ok"] and not blocked["roots"] and blocked.get("permission_denied") is True, blocked
+            assert absent["permission_denied"] is False, absent
+
+            tencent = home / "Documents/Tencent Files"
+            (tencent / ACCOUNT / "nt_qq/nt_data/Pic/2026-12").mkdir(parents=True)
+            regular = request(url, "/api/qq_detect")
+            assert regular["ok"] and regular["permission_denied"] is False, regular
+            by_root = {item["root"]: item["accounts"] for item in regular["roots"]}
+            assert set(by_root) == {str(pic.parents[2]), str(tencent)}, regular
+            assert by_root[str(pic.parents[2])][0]["latest_month"] == "2026-11", regular
+            assert by_root[str(tencent)][0]["qq"] == ACCOUNT, regular
+
+            with unreadable_qq_directory(home, pic):
+                mixed = request(url, "/api/qq_detect")
+                assert mixed["ok"] and mixed["permission_denied"] is True, mixed
+                assert [item["root"] for item in mixed["roots"]] == [str(tencent)], mixed
+            handoff = request(url, "/api/qq_open_full_disk_access", {})
+            assert handoff["ok"], handoff
+            assert (data / "verify-qq-settings.txt").read_text(encoding="utf-8-sig") == FULL_DISK_ACCESS_PANE
+        print("PASS missing, readable, chmod 000 macOS QQ container, and mixed discovery")
+        print("PASS Full Disk Access handoff through the isolated HTTP API")
 
 
 def make_chat(folder, group, group_name, qq, nick, image, time, indent=None):
@@ -123,4 +196,7 @@ def test(binary):
 
 
 if __name__ == "__main__":
-    test(Path(sys.argv[1]).resolve())
+    binary = Path(sys.argv[1]).resolve()
+    test_discovery(binary)
+    if sys.argv[2:] != ["--discovery-only"]:
+        test(binary)
