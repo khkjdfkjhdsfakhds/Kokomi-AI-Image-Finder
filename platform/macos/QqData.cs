@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text.RegularExpressions;
 
@@ -22,35 +23,65 @@ internal static partial class Program
     private static bool IsMacQqAccount(string account)
         => QqAccountDirRe.IsMatch(account) || MacNtAccount.IsMatch(account);
 
-    private static string NormalizeMacQqRoot(string path)
+    private static string[] ReadMacQqDirectories(string path, Action onPermissionDenied)
+    {
+        try { return Directory.GetDirectories(path); }
+        catch (UnauthorizedAccessException) { onPermissionDenied?.Invoke(); }
+        catch (IOException) { }
+        catch (ArgumentException) { }
+        return null;
+    }
+
+    private static List<string> QqAccountsUnder(string root, Action onPermissionDenied = null)
+    {
+        var accounts = new List<string>();
+        foreach (string path in ReadMacQqDirectories(root, onPermissionDenied) ?? Array.Empty<string>())
+        {
+            string account = Path.GetFileName(path);
+            if (IsMacQqAccount(account) && ReadMacQqDirectories(MacPicDirOf(root, account), onPermissionDenied) != null)
+                accounts.Add(account);
+        }
+        return accounts;
+    }
+
+    private static string NormalizeMacQqRoot(string path, Action onPermissionDenied = null)
     {
         if (string.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path)) return null;
         string root = NormDir(path);
-        if (!Directory.Exists(root)) return null;
         var pic = MacNtPic.Match(root);
         if (pic.Success)
         {
             root = root.Substring(0, pic.Index + (pic.Value.StartsWith("/") ? 1 : 0));
-            return QqAccountsUnder(root).Count > 0 ? TrimDirectoryEnd(root) : null;
+            return QqAccountsUnder(root, onPermissionDenied).Count > 0 ? TrimDirectoryEnd(root) : null;
         }
 
-        if (QqAccountsUnder(root).Count > 0) return root;
+        if (QqAccountsUnder(root, onPermissionDenied).Count > 0) return root;
         string parent = Path.GetDirectoryName(root);
-        if (IsMacQqAccount(Path.GetFileName(root)) && parent != null && QqAccountsUnder(parent).Count > 0) return parent;
+        if (IsMacQqAccount(Path.GetFileName(root)) && parent != null && QqAccountsUnder(parent, onPermissionDenied).Count > 0) return parent;
         string inside = Path.Combine(root, "Tencent Files");
-        return QqAccountsUnder(inside).Count > 0 ? inside : null;
+        return QqAccountsUnder(inside, onPermissionDenied).Count > 0 ? inside : null;
     }
 
-    private static void AddMacQqRoots(Action<string, string> add)
+    private static void AddMacQqRoots(Action<string, string> addRoot, Action onPermissionDenied)
     {
-        string library = Path.Combine(UserHome, "Library");
+        // Keep discovery relative to the supplied home, even when that home has no QQ data.
+        // In particular, don't fall back to the login user's home in an isolated run.
+        string home = Environment.GetEnvironmentVariable("HOME");
+        if (string.IsNullOrEmpty(home) || !Path.IsPathFullyQualified(home)) return;
+
+        string library = Path.Combine(home, "Library");
         string container = Path.Combine(library, "Containers", "com.tencent.qq", "Data");
-        add(Path.Combine(container, "Library", "Application Support", "QQ"), "macOS QQ 容器");
-        add(Path.Combine(container, "Documents", "Tencent Files"), "macOS QQ 容器");
-        add(Path.Combine(container, "Documents", "QQ"), "macOS QQ 容器");
-        add(Path.Combine(library, "Application Support", "QQ"), "macOS QQ 数据");
-        add(Path.Combine(UserHome, "Documents", "Tencent Files"), "文稿中的 Tencent Files");
-        add(Path.Combine(UserHome, "Tencent Files"), "用户目录中的 Tencent Files");
+        foreach (string path in new[]
+        {
+            Path.Combine(container, "Library", "Application Support", "QQ"),
+            Path.Combine(container, "Documents", "Tencent Files"),
+            Path.Combine(container, "Documents", "QQ")
+        })
+            addRoot(NormalizeMacQqRoot(path, onPermissionDenied), "macOS QQ 容器");
+
+        addRoot(NormalizeMacQqRoot(Path.Combine(library, "Application Support", "QQ")), "macOS QQ 数据");
+        addRoot(NormalizeMacQqRoot(Path.Combine(home, "Documents", "Tencent Files")), "文稿中的 Tencent Files");
+        addRoot(NormalizeMacQqRoot(Path.Combine(home, "Tencent Files")), "用户目录中的 Tencent Files");
     }
 
     private static bool ParseMacQqPicPath(string path, out string qq, out string month)

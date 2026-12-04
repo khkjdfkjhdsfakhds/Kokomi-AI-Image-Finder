@@ -165,6 +165,28 @@ internal static partial class Program
         RunDesktopProcess("/usr/bin/open", 12000, args.ToArray());
     }
 
+    private static Dictionary<string, object> OpenMacFullDiskAccessSettings()
+    {
+        const string destination = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
+        try
+        {
+            string verify = Environment.GetEnvironmentVariable("KOKOMI_VERIFY_QQ_SETTINGS");
+            if (verify != null)
+            {
+                if (!_devMode || verify != "1")
+                    return new() { { "error", "完全磁盘访问权限设置的测试模式未启用。" } };
+                WriteTextAtomic(Path.Combine(DataDir, "verify-qq-settings.txt"), destination, false);
+            }
+            else RunDesktopProcess("/usr/bin/open", 10000, destination);
+            return new() { { "ok", true } };
+        }
+        catch (Exception ex)
+        {
+            LogError("打开完全磁盘访问权限设置失败", ex);
+            return new() { { "error", "无法打开系统设置，请手动前往「隐私与安全性 → 完全磁盘访问权限」。" } };
+        }
+    }
+
     private static Dictionary<string, object> OpenMacPath(string path, bool reveal)
     {
         if (string.IsNullOrEmpty(path) || (!File.Exists(path) && !Directory.Exists(path)))
