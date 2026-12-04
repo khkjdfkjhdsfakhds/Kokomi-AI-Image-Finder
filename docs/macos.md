@@ -18,7 +18,9 @@ Apple Silicon Mac，macOS 14 Sonoma 或更新版本。[.NET 10 系统支持说�
 
 ## QQ 和 QCE
 
-引导会检查 macOS QQ 容器和常见的 `Tencent Files` 位置。遇到只提供内部目录名的 NTQQ 版本时，引导会显示容器账号。也可以手选同步到 Mac 的数据目录。
+引导会检查 `~/Library/Containers/com.tencent.qq/Data` 和常见的 QQ 数据目录。遇到只提供内部目录名的 NTQQ 版本时，引导会显示容器账号。也可以手选同步到 Mac 的数据目录。
+
+如果引导提示 macOS 阻止读取 QQ 容器，点「打开完全磁盘访问权限设置」，在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中添加并开启「扣扣米原图检索器」，然后退出并重新打开应用。
 
 要识别图片发送者，在可用的 QCE 中导出含发送者 QQ 号和图片文件名或 MD5 的记录，然后复制到 Mac。在「QCE 设置」指定导出目录并开启自动同步，或用「手动导入」选择 JSON、JSONL、HTML、TXT、CSV。归属精度取决于导出文件包含的字段。部分 HTML/TXT 导出只有昵称，适合用带发送者号码的 JSON 重导。macOS 版使用导出文件同步，Windows 版 QCE/NapCat 的 QQ 开关和导出自动化留在 Windows 端。
 

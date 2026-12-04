@@ -315,6 +315,9 @@ namespace TiefseeFilterApp
                 if (path == "/api/update_install") { SendJson(ns, StartUpdateInstall()); return; }
                 if (path == "/api/update_settings") { SendJson(ns, SaveUpdateSettings(body)); return; }
                 if (path == "/api/tiefsee_set") { SendJson(ns, SetTiefseePath(GetBodyStr(body, "path", ""))); return; }
+#if MACOS
+                if (path == "/api/qq_open_full_disk_access") { SendJson(ns, OpenMacFullDiskAccessSettings()); return; }
+#endif
                 if (path == "/api/qq_pick_root")
                 {
                     string initial = GetBodyStr(body, "initial_dir", "");
@@ -322,7 +325,12 @@ namespace TiefseeFilterApp
                     string p = PickPathOnUiThread("qq_root", initial, "");
                     if (string.IsNullOrEmpty(p)) { SendJson(ns, new Dictionary<string, object> { { "path", "" } }); return; }
                     string root = NormalizeQqRoot(p);
-                    if (root == null) { SendJson(ns, new Dictionary<string, object> { { "path", p }, { "error", "这个文件夹里没找到 QQ 的聊天图片。要选的是 QQ 的数据文件夹（名字通常叫「Tencent Files」，里面有以 QQ 号命名的文件夹）。" } }); return; }
+#if MACOS
+                    const string notQqRoot = "这个文件夹里没找到 QQ 的聊天图片。请选择 Mac 版 QQ 的数据文件夹，或从其他电脑同步过来的 QQ 数据文件夹。";
+#else
+                    const string notQqRoot = "这个文件夹里没找到 QQ 的聊天图片。要选的是 QQ 的数据文件夹（名字通常叫「Tencent Files」，里面有以 QQ 号命名的文件夹）。";
+#endif
+                    if (root == null) { SendJson(ns, new Dictionary<string, object> { { "path", p }, { "error", notQqRoot } }); return; }
                     SendJson(ns, new Dictionary<string, object> { { "path", p }, { "root", root }, { "accounts", DescribeQqAccounts(root) } });
                     return;
                 }

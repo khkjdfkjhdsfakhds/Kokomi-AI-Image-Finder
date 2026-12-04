@@ -1,9 +1,26 @@
+import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { withChrome } from './chrome.mjs';
 
-const [url, home] = process.argv.slice(2);
+const [url, home, slice] = process.argv.slice(2);
 await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) => {
   await send('Page.navigate', { url });
+  if (slice === '--qq-privacy') {
+    await wait('document.querySelector("#guideModal").style.display === "flex"', 'first-run guide');
+    await click('#guideBody button[onclick=\'guideGo("qq")\']');
+    await wait(`document.querySelector('#guideFoot button[onclick="guidePickQqRoot()"]') !== null`, 'QQ discovery results');
+    const guidance = await evaluate('document.querySelector("#guideBody").textContent');
+    assert.match(guidance, /权限.*QQ/);
+    assert.match(guidance, /~\/Library\/Containers\/com\.tencent\.qq/);
+    assert.match(guidance, /完全磁盘访问权限/);
+    assert.doesNotMatch(guidance, /存储管理|Tencent Files/);
+    const settings = '#qqFullDiskAccess';
+    assert.equal(await evaluate(`document.querySelector('${settings}')?.textContent`),
+      '打开完全磁盘访问权限设置', 'Full Disk Access Settings button');
+    await click(settings);
+    console.log('PASS macOS QQ onboarding explains the blocked container and Full Disk Access');
+    return;
+  }
   await wait('document.querySelectorAll("#grid .card").length === 5', 'first library grid');
   const card = '#grid .card[data-id]';
   await evaluate(`(() => {
@@ -41,4 +58,4 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
   await send('Page.reload');
   await wait('document.querySelector("#promptInput")?.value === "青空" && document.querySelector("#sideTitle")?.textContent === "角色.png"', 'restored search and selection after browser reload');
   console.log('PASS Chrome saved preset, library switch and reload restored search and selected image');
-});
+}, slice === '--qq-privacy' ? ['--use-mock-keychain'] : []);
