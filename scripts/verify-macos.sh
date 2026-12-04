@@ -15,6 +15,7 @@ PY
 }
 trap cleanup EXIT
 mkdir -p "$scratch/runtime"
+chmod 700 "$scratch" "$scratch/runtime"
 export TMPDIR="$scratch/runtime"
 export KOKOMI_API_EVIDENCE="$scratch/http-routes.txt"
 
@@ -45,6 +46,13 @@ for test in host images library browser_library desktop viewer qq update contrac
     run "$test" "$backend"
 done
 run app "$app"
+run qce "$backend"
+echo "Running tests/qce.py browser integration"
+/usr/bin/time -p python3 -u tests/qce.py "$backend" browser
+test_count=$((test_count + 1))
+echo "Running tests/qce.py signed WebKit integration"
+/usr/bin/time -p python3 -u tests/qce.py "$backend" signed
+test_count=$((test_count + 1))
 
 python3 - "$scratch" <<'PY'
 from pathlib import Path

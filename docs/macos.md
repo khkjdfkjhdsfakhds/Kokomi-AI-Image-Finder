@@ -24,7 +24,9 @@ Apple Silicon Mac，macOS 14 Sonoma 或更新版本。[.NET 10 系统支持说�
 
 如果引导提示 macOS 阻止读取 QQ 容器，点「打开完全磁盘访问权限设置」，在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中添加并开启「扣扣米原图检索器」，然后退出并重新打开应用。
 
-要识别图片发送者，在可用的 QCE 中导出含发送者 QQ 号和图片文件名或 MD5 的记录，然后复制到 Mac。在「QCE 设置」指定导出目录并开启自动同步，或用「手动导入」选择 JSON、JSONL、HTML、TXT、CSV。归属精度取决于导出文件包含的字段。部分 HTML/TXT 导出只有昵称，适合用带发送者号码的 JSON 重导。macOS 版使用导出文件同步，Windows 版 QCE/NapCat 的 QQ 开关和导出自动化留在 Windows 端。
+要使用 macOS QCE，请从 [QQ 聊天记录导出工具发布页](https://github.com/shuakami/qq-chat-exporter/releases)单独下载并安装官方 Apple Silicon 版本。应用不会安装或启动 QCE。首次启动前先完全退出普通桌面 QQ，因为 QCE 使用专用 QQ 副本，会与普通 QQ 共用登录名额和聊天数据。按官方说明在终端运行 QCE 目录里的 `./launcher-user.sh`，完成登录和 macOS 授权。
+
+检索器会默认关闭「自动开关 QCE」实验功能。你可以手动运行 QCE，再用「打开 QCE 网页」登录或导出；QCE 在线时仍可使用「一键更新聊天记录」。若主动开启自动开关，启动前会检查普通 QQ 并要求确认后再关闭，结束后可按设置重新打开普通 QQ。也可以在「QCE 设置」指定导出目录并开启自动同步，或用「手动导入」选择 JSON、JSONL、HTML、TXT、CSV。归属精度取决于导出文件包含的字段。部分 HTML/TXT 导出只有昵称，适合用带发送者号码的 JSON 重导。
 
 ## 从源码构建与验证
 

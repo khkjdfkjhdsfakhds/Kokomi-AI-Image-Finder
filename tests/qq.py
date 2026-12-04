@@ -152,14 +152,17 @@ def test(binary):
             assert next(m for m in months["months"] if m["name"] == "2026-11")["indexed"] == 5, months
             print("PASS metadata-first Ori/Thumb deduplication and month cache counts")
 
-            configured = request(url, "/api/qce/config", {"qce_export_dir": str(exports), "qce_auto_control": True})
+            configured = request(url, "/api/qce/config", {"export_dir": str(exports), "auto_sync_qce": True})
             assert configured.get("ok"), configured
             make_chat(exports, GROUPS[0], NAMES[0], FIRST, "先发者", MD5, 1770000000)
             make_chat(exports, GROUPS[1], NAMES[1], SECOND, "再发者", MD5, 1770000040, indent=2)
             first = wait_for(lambda: (result if len((result := image_sources(url, records[name])).get("groups", [])) == 2 else None))
             assert first["primary"]["qq"] == FIRST and first["primary"]["name"] == "先发者", first
             assert {g["name"] for g in first["groups"]} == {NAMES[0], NAMES[1]}, first
-            assert set(query(url, group=GROUPS[0], qq=FIRST)) == {name}
+            def filtered_record_is_ready():
+                return set(query(url, group=GROUPS[0], qq=FIRST)) == {name}
+
+            wait_for(filtered_record_is_ready)
             assert request(url, "/api/save_favs", {"fav_qqs": [{"qq": FIRST, "note": "常用"}]})["ok"]
             assert request(url, "/api/config")["fav_qqs"][0]["qq"] == FIRST
             print("PASS background JSON sync, earliest sender, group/sender filtering, cross-group appearances and favorite")
@@ -182,17 +185,12 @@ def test(binary):
             assert request(url, "/api/sync_qce_now", {})["files"] == 0
             print("PASS manual HTML, TXT and CSV source import with group and time, repeated sync is idempotent")
 
-            for action in ("start", "stop", "update", "cancel"):
-                response = request(url, "/api/qce/" + action, {"close_qq": True})
-                assert response.get("code") == "unsupported_platform" and "导出" in response["error"], response
-            status = request(url, "/api/qce/status")
-            assert not status["auto_control"] and status["edition"] == "manual", status
-            assert Path(status["export_dir"]).resolve() == exports.resolve()
+            assert Path(request(url, "/api/config")["qce_export_dir"]).resolve() == exports.resolve()
             log = (runtime / "运行日志.log").read_text()
             for secret in (USER, ACCOUNT, FIRST, SECOND, *GROUPS, *NAMES):
                 assert secret not in log, secret
             assert "/Users/[user]" in log and "[已打码]" in log
-            print("PASS structured Mac QCE guidance and redacted QQ IDs, group IDs/names and macOS username")
+            print("PASS redacted QQ IDs, group IDs/names and macOS username")
 
 
 if __name__ == "__main__":
