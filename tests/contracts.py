@@ -47,7 +47,8 @@ def test(binary):
             exports = home / "exports"
             exports.mkdir()
             assert request(url, "/api/qce/config", {"export_dir": str(exports)})["ok"]
-            assert request(url, "/api/qce/find")["edition"] == "manual"
+            found = request(url, "/api/qce/find")
+            assert found["ok"] and found["candidates"] == [] and found["current"] == "", found
             assert request(url, "/api/qce/detect", {})["configured"]
             assert not request(url, "/api/qce/groups")["api_up"]
             assert request(url, "/api/sync_health")["ok"]
