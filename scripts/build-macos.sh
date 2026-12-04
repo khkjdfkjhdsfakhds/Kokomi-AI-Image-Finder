@@ -46,7 +46,7 @@ python3 scripts/bundle-notices.py "$stage/dotnet/obj/Kokomi.Mac/project.assets.j
 host_flags=()
 if [[ "${KOKOMI_BUILD_HOST_TESTING:-0}" == 1 ]]; then host_flags=(-D KOKOMI_HOST_TESTING); fi
 xcrun swiftc -parse-as-library -O -target arm64-apple-macos14.0 ${host_flags[@]+"${host_flags[@]}"} \
-    platform/macos/{MenuBarHost,HostActivation,HostTestDriver}.swift -o "$app/Contents/MacOS/KokomiMenu"
+    platform/macos/{MenuBarHost,HostActivation,HostTestDriver,WebTransfers,GridFileDrag}.swift -o "$app/Contents/MacOS/KokomiMenu"
 xcrun swiftc -parse-as-library -O -target arm64-apple-macos14.0 platform/macos/DesktopBridge.swift -o "$backend/Kokomi.DesktopBridge"
 
 iconset="$stage/Kokomi.iconset"

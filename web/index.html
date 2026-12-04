@@ -2610,8 +2610,9 @@ function prepareCardDrag(card, seq) {
 }
 function initDragOut() {
   const grid = document.getElementById('grid');
+  const nativeDrag = window.kokomiDesktop && window.webkit?.messageHandlers?.kokomiGridDrag;
   grid.addEventListener('mouseover', e => {
-    if (pageDragging) return;
+    if (nativeDrag || pageDragging) return;
     const card = e.target.closest ? e.target.closest('.card') : null;
     if (card === dragPrep.card) return;
     clearDragPrep();
@@ -2625,6 +2626,11 @@ function initDragOut() {
     const card = e.target.closest ? e.target.closest('.card') : null;
     const it = card && cardItem(card);
     if (!it) { e.preventDefault(); return; }
+    if (nativeDrag) {
+      e.preventDefault();
+      nativeDrag.postMessage(it.id);
+      return;
+    }
     pageDragging = true;
     const isImageDrag = e.target.classList && e.target.classList.contains('drag-src');
     setDragOutData(e.dataTransfer, it, isImageDrag);
@@ -2660,7 +2666,7 @@ function initDropInspect() {
   const ov = $('dropOverlay');
   let depth = 0, innerDrag = false;
   // 页面自己发起的拖动（拖出原图、拖选文字）不算
-  document.addEventListener('dragstart', () => { innerDrag = true; }, true);
+  document.addEventListener('dragstart', e => { innerDrag = !e.defaultPrevented; });
   document.addEventListener('dragend', () => { innerDrag = false; }, true);
   const isFiles = e => !innerDrag && !pageDragging && e.dataTransfer && Array.from(e.dataTransfer.types || []).indexOf('Files') >= 0;
   const hide = () => { depth = 0; ov.style.display = 'none'; };
@@ -2896,7 +2902,7 @@ function exportWorkflow() {
   a.href = `/api/comfy_workflow?id=${encodeURIComponent(selectedItem.id)}`;
   a.download = '';
   document.body.appendChild(a); a.click(); a.remove();
-  toast('已开始下载 ComfyUI 工作流（在浏览器的下载目录里）', 'ok');
+  if (!window.kokomiDesktop) toast('已开始下载 ComfyUI 工作流（在浏览器的下载目录里）', 'ok');
 }
 
 // ===== 图片来源（来源档案：首发者、出现在哪些群、也发过的人、引用 / 转发记录）=====
@@ -3470,7 +3476,7 @@ async function exportMetaPng() {
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 5000);
   setStatus(formatStatusCount(totalMatched));
-  toast(`已下载 ${name}（在浏览器的下载目录里）`, 'ok');
+  if (!window.kokomiDesktop) toast(`已下载 ${name}（在浏览器的下载目录里）`, 'ok');
 }
 
 // ===== QCE 集成：状态 / 开关 / 一键更新 / 设置 =====

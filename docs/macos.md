@@ -13,7 +13,8 @@ Apple Silicon Mac，macOS 14 Sonoma 或更新版本。[.NET 10 系统支持说�
 ## 图库与看图
 
 - 第一次打开可选 QQ 聊天图片或任意图片文件夹。「已有图库」可以切换扫描过的目录，浏览器会记住各图库的筛选和选中图片。
-- 双击图片或按 Enter 打开大图。滚轮缩放，拖动平移，方向键翻页。可以把 Finder 或 QQ 里的图片拖进网页看参数，也可以从 Chrome 或 Edge 拖出带参数的图片。
+- 双击图片或按 Enter 打开大图。滚轮缩放，拖动平移，方向键翻页。可以把 Finder 或 QQ 里的图片拖进窗口看参数，也可以从独立窗口、Chrome 或 Edge 的网格拖出带参数的原图。小番茄混淆图拖出时使用还原后的 PNG。
+- 独立窗口把导出的带参数 PNG、ComfyUI 工作流和还原图保存到「下载」，同名文件会加编号。外部网页会用系统默认浏览器打开。
 - 「绑定看图应用」可选 Preview、Pixea、XnView MP、LilyView、Phoenix Slides、qView 或其他 `.app`。默认使用「预览」。要在同一个预览窗口翻看一组图片，可在「预览 → 设置 → 图像」选择将同组文件在同一个窗口打开。[Apple 的预览窗口说明](https://support.apple.com/en-ae/guide/preview/prvw1085/mac)
 - 翻看队列按当前顺序创建，退出时清理。卷不支持硬链接时最多复制 300 张。硬链接与原图共享内容，外部看图应用对硬链接的原地编辑可能影响原图。
 - Finder 定位、图片复制和应用选择使用 macOS 原生接口。复制图片会同时提供文件 URL 和 PNG。用于粘贴的小番茄临时文件会在下次启动时清理。
@@ -57,6 +58,14 @@ KOKOMI_SKIP_BROWSER=1 python3 -u tests/app.py "$PWD/dist/host-test/Kokomi-AI-Ima
 ```
 
 `tests/app.py` 的 `isolated_bundle` 和 `packaged` 可复用。测试用临时签名包与唯一 Launch Services 标识，以后台方式启动，并在核对宿主、后台和监听端口身份后访问 API。`host.javascript("return document.title;")` 在实际嵌入的页面中执行异步函数体。`host.control("state")` 可观察窗口状态。`host.control("status", action="quit")` 可通过菜单退出。
+
+要单独验证下载、浏览器交接和拖放，用同一个测试包运行：
+
+```sh
+python3 -u tests/app-desktop.py "$PWD/dist/host-test/Kokomi-AI-Image-Finder.app"
+```
+
+桌面测试使用临时下载目录，在默认浏览器入口记录交接目标。拖出测试读取真实 AppKit 拖动会话提供的文件 URL，拖入测试以私有拖动剪贴板调用 WebKit。默认还运行已安装的 Chrome 的隔离拖放测试，可以在命令末尾指定用例名称单独运行。
 
 测试命令通过数据目录中的私有文件交换，不提供网络服务。只有显式编入测试入口的包，在符合要求的临时 HOME 内以 `--dev --host-test --port=0 --data-dir=…` 启动时，才启用此入口。
 
