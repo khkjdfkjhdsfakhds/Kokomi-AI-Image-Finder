@@ -692,7 +692,7 @@ namespace TiefseeFilterApp
                             }
                         }
 
-                        if ((status == "failed" || status == "error") && !job.Cancel && IsQceNoMoreMsgError(taskErr))
+                        if ((status == "failed" || status == "error") && !job.Cancel && (IsQceNoMoreMsgError(taskErr) || IsQceRetryLimitError(taskErr)))
                         {
                             bool exhausted = true;
                             foreach (long days in new long[] { 180, 90, 30, 7, 1 })
@@ -700,6 +700,11 @@ namespace TiefseeFilterApp
                                 if (job.Cancel) { exhausted = false; break; }
                                 long candStart = now - days * 86400L;
                                 if (start > 0 && candStart <= start) continue;
+                                if (IsQceRetryLimitError(taskErr))
+                                {
+                                    Thread.Sleep(_devMode ? 50 : 3000);
+                                    if (job.Cancel) { exhausted = false; break; }
+                                }
                                 start = candStart;
                                 result["range_from"] = formatRangeFrom(candStart);
                                 status = RunSingleQceExport(job, code, name, outDir, candStart, now, out msgCount, out fileName, out taskErr);
@@ -709,7 +714,7 @@ namespace TiefseeFilterApp
                                     if (!job.Cancel)
                                         status = RunSingleQceExport(job, code, name, outDir, candStart, now, out msgCount, out fileName, out taskErr);
                                 }
-                                if (status == "completed" || status == "success" || !IsQceNoMoreMsgError(taskErr))
+                                if (status == "completed" || status == "success" || (!IsQceNoMoreMsgError(taskErr) && !IsQceRetryLimitError(taskErr)))
                                 {
                                     exhausted = false;
                                     break;

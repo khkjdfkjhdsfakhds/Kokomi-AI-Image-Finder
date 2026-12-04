@@ -223,6 +223,8 @@ namespace TiefseeFilterApp
                         {
                             foreach (string fp in Directory.GetFiles(cur))
                             {
+                                string fileName = Path.GetFileName(fp);
+                                if (string.IsNullOrEmpty(fileName) || fileName.StartsWith(".")) continue;
                                 string ext = Path.GetExtension(fp);
                                 if (string.IsNullOrEmpty(ext) || !ExportExts.Contains(ext)) continue;
                                 var fi = new FileInfo(fp);
@@ -236,6 +238,8 @@ namespace TiefseeFilterApp
                             }
                             foreach (string sub in Directory.GetDirectories(cur))
                             {
+                                string subName = Path.GetFileName(sub);
+                                if (string.IsNullOrEmpty(subName) || subName.StartsWith(".") || subName.Equals("resources", StringComparison.OrdinalIgnoreCase)) continue;
 #if MACOS
                                 if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0) continue;
 #endif

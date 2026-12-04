@@ -187,6 +187,16 @@ def test(binary):
 
             configured = request(url, "/api/qce/config", {"export_dir": str(exports), "auto_sync_qce": True})
             assert configured.get("ok"), configured
+            spool = exports / ".qce_spool_export_1796400000000_deadbeef.jsonl"
+            spool.write_text(json.dumps({
+                "id": "fixture-spool", "timestamp": 1770000000, "sender": {"uin": "912399999", "nickname": "临时缓冲"},
+                "content": {"elements": [{"type": "image", "data": {"md5": "f1111111111111111111111111111111", "filename": "f1111111111111111111111111111111.png"}}]}
+            }, ensure_ascii=False) + "\n")
+            res_txt = exports / "resources/files/shared_note.txt"
+            res_txt.parent.mkdir(parents=True)
+            res_txt.write_text("2026-11-12 12:34:56 Note(912399999)\n[CQ:image,file=f2222222222222222222222222222222.png]\n")
+            for ignored_path in (spool, res_txt):
+                os.utime(ignored_path, (1770000000, 1770000000))
             make_chat(exports, GROUPS[0], NAMES[0], FIRST, "先发者", MD5, 1770000000)
             make_chat(exports, GROUPS[1], NAMES[1], SECOND, "再发者", MD5, 1770000040, indent=2)
             first = wait_for(lambda: (result if len((result := image_sources(url, records[name])).get("groups", [])) == 2 else None))
@@ -216,6 +226,11 @@ def test(binary):
                 assert sources["found"] and sources["primary"]["qq"] == SECOND and sources["primary"]["group"] == group, sources
                 assert sources["primary"]["time"], sources
             assert request(url, "/api/sync_qce_now", {})["files"] == 0
+            synced_paths = json.loads((runtime / "qce_synced_files.json").read_text(encoding="utf-8-sig"))
+            assert not any(".qce_spool_export_" in k or "shared_note.txt" in k for k in synced_paths), synced_paths
+            sources_tsv = (runtime / "image_sources.tsv").read_text(encoding="utf-8")
+            assert "f1111111111111111111111111111111" not in sources_tsv and "f2222222222222222222222222222222" not in sources_tsv
+            print("PASS hidden QCE spool files and resources attachments ignored during sync")
             print("PASS manual HTML, TXT and CSV source import with group and time, repeated sync is idempotent")
 
             assert Path(request(url, "/api/config")["qce_export_dir"]).resolve() == exports.resolve()
