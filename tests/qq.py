@@ -112,6 +112,22 @@ def test_discovery(binary):
                 detected = request(url, "/api/qq_detect")
                 assert str(synced_pic.parents[2]) in {item["root"] for item in detected["roots"]}, (candidate, detected)
                 assert request(url, "/api/folder_favs", {"folder_favs": []}).get("ok")
+
+            empty_dir = home / "empty_library"
+            empty_dir.mkdir()
+            assert request(url, "/api/scan", {"folder": str(empty_dir), "recursive": True}).get("ok")
+            empty_status = wait_for(lambda: (st if not (st := request(url, "/api/scan_status"))["scanning"] else None))
+            assert empty_status["total"] == 0 and not empty_status["scan_error"], empty_status
+
+            blocked_dir = home / "blocked_library"
+            blocked_dir.mkdir()
+            with unreadable_qq_directory(home, blocked_dir):
+                assert request(url, "/api/scan", {"folder": str(blocked_dir), "recursive": True}).get("ok")
+                blocked_status = wait_for(lambda: (st if not (st := request(url, "/api/scan_status"))["scanning"] else None))
+            assert blocked_status["total"] == 0, blocked_status
+            assert "无权访问" in blocked_status["scan_error"] and "完全磁盘访问权限" in blocked_status["scan_error"], blocked_status
+            assert "toExclusive" not in blocked_status["scan_error"], blocked_status
+        print("PASS empty-folder and permission-denied scan handling without crash")
         print("PASS missing, readable, chmod 000 macOS QQ container, and mixed discovery")
         print("PASS Full Disk Access handoff through the isolated HTTP API")
 

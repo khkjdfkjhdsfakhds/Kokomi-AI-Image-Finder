@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 
 namespace TiefseeFilterApp;
 
@@ -72,6 +74,54 @@ internal static partial class Program
         return null;
     }
 
+    private sealed class MacQqProbeResult
+    {
+        public string Root;
+        public bool Denied;
+    }
+
+    private static readonly ConcurrentDictionary<string, Task<MacQqProbeResult>> _macRootProbes = new(PathComparer);
+
+    private static string NormalizeMacQqRootBounded(string path, int timeoutMs, Action onPermissionDenied)
+    {
+        string key = NormDir(path);
+        bool reused = false;
+        Task<MacQqProbeResult> task;
+        if (_macRootProbes.TryGetValue(key, out var existing) && !existing.IsCompleted)
+        {
+            task = existing;
+            reused = true;
+        }
+        else
+        {
+            task = Task.Run(() =>
+            {
+                bool denied = false;
+                string root = NormalizeMacQqRoot(path, () => denied = true);
+                return new MacQqProbeResult { Root = root, Denied = denied };
+            });
+            _macRootProbes[key] = task;
+        }
+
+        int waitMs = reused ? Math.Min(timeoutMs, 300) : timeoutMs;
+        if (task.Wait(waitMs))
+        {
+            ((ICollection<KeyValuePair<string, Task<MacQqProbeResult>>>)_macRootProbes)
+                .Remove(new KeyValuePair<string, Task<MacQqProbeResult>>(key, task));
+            var result = task.Result;
+            if (result.Denied) onPermissionDenied?.Invoke();
+            return result.Root;
+        }
+
+        task.ContinueWith(
+            t => ((ICollection<KeyValuePair<string, Task<MacQqProbeResult>>>)_macRootProbes)
+                .Remove(new KeyValuePair<string, Task<MacQqProbeResult>>(key, t)),
+            TaskContinuationOptions.ExecuteSynchronously);
+        LogWarn("探测 QQ 目录超时（可能正在等待系统文件访问授权）：" + path);
+        onPermissionDenied?.Invoke();
+        return null;
+    }
+
     private static void AddMacQqRoots(Action<string, string> addRoot, Action onPermissionDenied)
     {
         // Keep discovery relative to the supplied home, even when that home has no QQ data.
@@ -89,9 +139,9 @@ internal static partial class Program
         })
             addRoot(NormalizeMacQqRoot(path, onPermissionDenied), "macOS QQ 容器");
 
-        addRoot(NormalizeMacQqRoot(Path.Combine(library, "Application Support", "QQ")), "macOS QQ 数据");
-        addRoot(NormalizeMacQqRoot(Path.Combine(home, "Documents", "Tencent Files")), "文稿中的 Tencent Files");
-        addRoot(NormalizeMacQqRoot(Path.Combine(home, "Tencent Files")), "用户目录中的 Tencent Files");
+        addRoot(NormalizeMacQqRoot(Path.Combine(library, "Application Support", "QQ"), onPermissionDenied), "macOS QQ 数据");
+        addRoot(NormalizeMacQqRootBounded(Path.Combine(home, "Documents", "Tencent Files"), 2500, onPermissionDenied), "文稿中的 Tencent Files");
+        addRoot(NormalizeMacQqRoot(Path.Combine(home, "Tencent Files"), onPermissionDenied), "用户目录中的 Tencent Files");
     }
 
     private static bool ParseMacQqPicPath(string path, out string qq, out string month)

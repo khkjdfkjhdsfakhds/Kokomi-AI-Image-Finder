@@ -191,7 +191,14 @@ namespace TiefseeFilterApp
         /// </summary>
         private static List<FileInfo> EnumerateImagesSafe(string folder, bool recursive)
         {
+            bool ignored;
+            return EnumerateImagesSafe(folder, recursive, out ignored);
+        }
+
+        private static List<FileInfo> EnumerateImagesSafe(string folder, bool recursive, out bool permissionDenied)
+        {
             // 先找出所有子文件夹（数量少），再多个文件夹同时列文件（v3.4：固态硬盘上快很多，QQ 图库按月份 / Ori / Thumb 正好分成几十个文件夹）
+            int denied = 0;
             var dirs = new List<DirectoryInfo>();
             var stack = new Stack<DirectoryInfo>();
             stack.Push(new DirectoryInfo(folder));
@@ -210,6 +217,7 @@ namespace TiefseeFilterApp
                         if (!sub.Name.Equals(ViewDirName, StringComparison.OrdinalIgnoreCase)) stack.Push(sub);
                     }
                 }
+                catch (UnauthorizedAccessException ex) { Interlocked.Increment(ref denied); LogWarn("枚举目录无权限 " + dir.FullName + "：" + ex.Message); }
                 catch (Exception ex) { LogWarn("枚举目录失败 " + dir.FullName + "：" + ex.Message); }
             }
             var parts = new List<FileInfo>[dirs.Count];
@@ -228,9 +236,11 @@ namespace TiefseeFilterApp
                         if (!string.IsNullOrEmpty(ext) && ImageExts.Contains(ext) && fi.Length > 0) local.Add(fi);
                     }
                 }
+                catch (UnauthorizedAccessException ex) { Interlocked.Increment(ref denied); LogWarn("枚举目录无权限 " + dirs[i].FullName + "：" + ex.Message); }
                 catch (Exception ex) { LogWarn("枚举目录失败 " + dirs[i].FullName + "：" + ex.Message); }
                 parts[i] = local;
             });
+            permissionDenied = denied > 0;
             int total = 0;
             foreach (var p in parts) total += p.Count;
             var list = new List<FileInfo>(total);
@@ -509,7 +519,8 @@ namespace TiefseeFilterApp
                 var qqMapTask = Task.Factory.StartNew(() => LoadQqMap(folder));
                 var cacheTask = Task.Factory.StartNew(() => LoadCache());
                 var srcTask = Task.Factory.StartNew(() => { lock (_srcLock) { EnsureSourcesLoadedLocked(); } });
-                var fileInfos = EnumerateImagesSafe(folder, recursive);
+                bool enumPermissionDenied;
+                var fileInfos = EnumerateImagesSafe(folder, recursive, out enumPermissionDenied);
                 long enumMs = scanWatch.ElapsedMilliseconds;
                 var lap = new StringBuilder();   // 各步骤耗时，写进「扫描完成」日志，方便找慢在哪
                 long lapAt = enumMs;
@@ -536,25 +547,28 @@ namespace TiefseeFilterApp
                 var emptyChunks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
                 // 缓存命中的记录构建是纯 CPU 计算、彼此独立：分块并行（65 万个文件单线程要 9 秒多）
-                Parallel.ForEach(System.Collections.Concurrent.Partitioner.Create(0, fileInfos.Count, 4096), delegate(Tuple<int, int> range)
+                if (fileInfos.Count > 0)
                 {
-                    int hits = 0;
-                    for (int i = range.Item1; i < range.Item2; i++)
+                    Parallel.ForEach(System.Collections.Concurrent.Partitioner.Create(0, fileInfos.Count, 4096), delegate(Tuple<int, int> range)
                     {
-                        var fi = fileInfos[i];
-                        CacheEntry ce;
-                        cache.TryGetValue(fi.FullName, out ce);
-                        if (IsCacheHit(ce, fi.LastWriteTimeUtc.Ticks, fi.Length, targetCacheVer))
+                        int hits = 0;
+                        for (int i = range.Item1; i < range.Item2; i++)
                         {
-                            string qq = ce.qq ?? "";
-                            if (qqMap.Count > 0) { string mapped = ResolveSenderQq(fi.FullName, emptyChunks, qqMap); if (!string.IsNullOrEmpty(mapped)) qq = mapped; }
-                            results[i] = NewRecordFromCache(fi, ce, qq);
-                            hits++;
+                            var fi = fileInfos[i];
+                            CacheEntry ce;
+                            cache.TryGetValue(fi.FullName, out ce);
+                            if (IsCacheHit(ce, fi.LastWriteTimeUtc.Ticks, fi.Length, targetCacheVer))
+                            {
+                                string qq = ce.qq ?? "";
+                                if (qqMap.Count > 0) { string mapped = ResolveSenderQq(fi.FullName, emptyChunks, qqMap); if (!string.IsNullOrEmpty(mapped)) qq = mapped; }
+                                results[i] = NewRecordFromCache(fi, ce, qq);
+                                hits++;
+                            }
+                            else needParse[i] = true;
                         }
-                        else needParse[i] = true;
-                    }
-                    Interlocked.Add(ref _done, hits);
-                });
+                        Interlocked.Add(ref _done, hits);
+                    });
+                }
                 var toParse = new List<int>();
                 for (int i = 0; i < needParse.Length; i++) if (needParse[i]) toParse.Add(i);
                 mark("建记录");
@@ -647,6 +661,14 @@ namespace TiefseeFilterApp
                     _knownPaths = known;
                     RebuildRecordIndexLocked();
                     RecountStatsLocked();
+                    if (totalFiles == 0 && enumPermissionDenied)
+                    {
+#if MACOS
+                        _scanError = "无权访问这个文件夹：请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中允许 Kokomi（若刚更新过应用，请移除旧条目后重新添加或重新开关一次）";
+#else
+                        _scanError = "无权访问这个文件夹，请检查系统权限设置";
+#endif
+                    }
                     _scanning = false; _dataVersion++;
                 }
                 mark("建索引");
