@@ -67,7 +67,7 @@ KOKOMI_SKIP_BROWSER=1 python3 -u tests/app.py "$PWD/dist/host-test/Kokomi-AI-Ima
 python3 -u tests/app-desktop.py "$PWD/dist/host-test/Kokomi-AI-Image-Finder.app"
 ```
 
-桌面测试使用临时下载目录，在默认浏览器入口记录交接目标。拖出测试读取真实 AppKit 拖动会话提供的文件 URL，拖入测试以私有拖动剪贴板调用 WebKit。默认还运行已安装的 Chrome 的隔离拖放测试，可以在命令末尾指定用例名称单独运行。
+桌面测试使用临时下载目录，在默认浏览器入口记录交接目标。拖出测试读取真实 AppKit 拖动会话提供的文件 URL，拖入测试以私有拖动剪贴板调用 WebKit。可以在命令末尾指定用例名称单独运行（包括可选的 `browser_drag` Chrome 拖放用例；完整验收中的 `tests/desktop.py` 已默认运行隔离的 Chrome 拖放测试）。
 
 测试命令通过数据目录中的私有文件交换，不提供网络服务。只有显式编入测试入口的包，在符合要求的临时 HOME 内以 `--dev --host-test --port=0 --data-dir=…` 启动时，才启用此入口。
 

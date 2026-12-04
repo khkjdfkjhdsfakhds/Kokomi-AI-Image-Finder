@@ -339,13 +339,22 @@ namespace TiefseeFilterApp
                     if (!Directory.Exists(initial)) initial = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
                     string p = PickPathOnUiThread("qq_root", initial, "");
                     if (string.IsNullOrEmpty(p)) { SendJson(ns, new Dictionary<string, object> { { "path", "" } }); return; }
-                    string root = NormalizeQqRoot(p);
 #if MACOS
-                    const string notQqRoot = "这个文件夹里没找到 QQ 的聊天图片。请选择 Mac 版 QQ 的数据文件夹，或从其他电脑同步过来的 QQ 数据文件夹。";
+                    bool permissionDenied = false;
+                    string root = NormalizeMacQqRoot(p, () => permissionDenied = true);
+                    if (root == null)
+                    {
+                        string notQqRoot = permissionDenied
+                            ? "macOS 权限阻止读取这个 QQ 文件夹。请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中添加并开启「扣扣米原图检索器」，退出并重新打开应用后再试。"
+                            : "这个文件夹里没找到 QQ 的聊天图片。请选择 Mac 版 QQ 的数据文件夹，或从其他电脑同步过来的 QQ 数据文件夹。";
+                        SendJson(ns, new Dictionary<string, object> { { "path", p }, { "error", notQqRoot }, { "permission_denied", permissionDenied } });
+                        return;
+                    }
 #else
+                    string root = NormalizeQqRoot(p);
                     const string notQqRoot = "这个文件夹里没找到 QQ 的聊天图片。要选的是 QQ 的数据文件夹（名字通常叫「Tencent Files」，里面有以 QQ 号命名的文件夹）。";
-#endif
                     if (root == null) { SendJson(ns, new Dictionary<string, object> { { "path", p }, { "error", notQqRoot } }); return; }
+#endif
                     SendJson(ns, new Dictionary<string, object> { { "path", p }, { "root", root }, { "accounts", DescribeQqAccounts(root) } });
                     return;
                 }

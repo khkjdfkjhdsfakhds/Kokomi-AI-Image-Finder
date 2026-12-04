@@ -93,9 +93,16 @@ final class GridFileDrag: NSObject, WKScriptMessageHandler, NSDraggingSource {
         return (NSEvent.pressedMouseButtons & 1) != 0
     }
 
+    private static let loopbackSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.connectionProxyDictionary = [:]
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: configuration)
+    }()
+
     private func fetchPayload(_ url: URL) async throws -> URL {
         let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-        let (temp, response) = try await URLSession.shared.download(for: request)
+        let (temp, response) = try await Self.loopbackSession.download(for: request)
         let files = FileManager.default
         defer { try? files.removeItem(at: temp) }
         try Task.checkCancellation()

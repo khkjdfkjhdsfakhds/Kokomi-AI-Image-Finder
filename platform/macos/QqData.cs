@@ -58,8 +58,18 @@ internal static partial class Program
         if (QqAccountsUnder(root, onPermissionDenied).Count > 0) return root;
         string parent = Path.GetDirectoryName(root);
         if (IsMacQqAccount(Path.GetFileName(root)) && parent != null && QqAccountsUnder(parent, onPermissionDenied).Count > 0) return parent;
-        string inside = Path.Combine(root, "Tencent Files");
-        return QqAccountsUnder(inside, onPermissionDenied).Count > 0 ? inside : null;
+        foreach (string inside in new[]
+        {
+            Path.Combine(root, "Tencent Files"),
+            Path.Combine(root, "Library", "Application Support", "QQ"),
+            Path.Combine(root, "Documents", "Tencent Files"),
+            Path.Combine(root, "Documents", "QQ"),
+            Path.Combine(root, "Data", "Library", "Application Support", "QQ"),
+            Path.Combine(root, "Data", "Documents", "Tencent Files"),
+            Path.Combine(root, "Data", "Documents", "QQ")
+        })
+            if (QqAccountsUnder(inside, onPermissionDenied).Count > 0) return inside;
+        return null;
     }
 
     private static void AddMacQqRoots(Action<string, string> addRoot, Action onPermissionDenied)

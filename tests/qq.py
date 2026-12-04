@@ -95,6 +95,15 @@ def test_discovery(binary):
             handoff = request(url, "/api/qq_open_full_disk_access", {})
             assert handoff["ok"], handoff
             assert (data / "verify-qq-settings.txt").read_text(encoding="utf-8-sig") == FULL_DISK_ACCESS_PANE
+
+            synced = home / "SyncedContainer"
+            synced_pic = synced / "Data/Library/Application Support/QQ/nt_qq_synced/nt_data/Pic"
+            (synced_pic / "2026-12").mkdir(parents=True)
+            for candidate in (synced / "Data", synced):
+                assert request(url, "/api/folder_favs/add", {"path": str(candidate)}).get("ok")
+                detected = request(url, "/api/qq_detect")
+                assert str(synced_pic.parents[2]) in {item["root"] for item in detected["roots"]}, (candidate, detected)
+                assert request(url, "/api/folder_favs", {"folder_favs": []}).get("ok")
         print("PASS missing, readable, chmod 000 macOS QQ container, and mixed discovery")
         print("PASS Full Disk Access handoff through the isolated HTTP API")
 
