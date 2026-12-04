@@ -6,13 +6,12 @@ from pathlib import Path
 import plistlib
 import signal
 import shutil
-import shlex
 import subprocess
 import sys
 import tempfile
 import uuid
 
-from host import request, wait_for
+from host import fixture_command, request, wait_for
 from library import make_libraries, png
 from qq import qq_pic
 
@@ -20,17 +19,6 @@ from qq import qq_pic
 def process_command(pid):
     return subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "command="],
                           text=True, capture_output=True, check=False).stdout.strip()
-
-
-def fixture_command(command, executable, data):
-    try:
-        arguments = shlex.split(command)
-        binary = Path(arguments[0]).resolve(strict=True)
-        expected_binary = Path(executable).resolve(strict=True)
-        expected_data = Path(data).resolve(strict=True)
-    except (IndexError, OSError, ValueError):
-        return False
-    return binary == expected_binary and f"--data-dir={expected_data}" in arguments
 
 
 def fixture_pids(executable, data):
