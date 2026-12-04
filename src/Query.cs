@@ -93,7 +93,7 @@ namespace TiefseeFilterApp
                     if (fav != null && !string.IsNullOrEmpty(fav.qq) && !string.IsNullOrEmpty(fav.note) && fav.note.IndexOf(tok, StringComparison.OrdinalIgnoreCase) >= 0)
                         qqTargets.Add(fav.qq);
                 // 非纯数字：按 QQ 昵称 / 群名片模糊找人
-                if (!PureQqRe.IsMatch(tok)) lock (_srcLock) { EnsureSourcesLoadedLocked(); foreach (string q in FindQqByNameLocked(tok)) qqTargets.Add(q); }
+                if (!PureQqRe.IsMatch(tok)) lock (_srcLock) { EnsureDirectoriesLoadedLocked(); foreach (string q in FindQqByNameLocked(tok)) qqTargets.Add(q); }
             }
             long groupFilter = 0; bool hasGroupFilter = false;
             if (!string.IsNullOrEmpty(spec.group))
@@ -130,7 +130,7 @@ namespace TiefseeFilterApp
             {
                 // 先按群过滤（在该群出现过），再走其余条件
                 var inGroup = new List<ImageRecord>();
-                lock (_srcLock) { EnsureSourcesLoadedLocked(); foreach (var r in snapshot) if (ImageSeenInGroupLocked(r.md5, groupFilter)) inGroup.Add(r); }
+                lock (_srcLock) { EnsureDirectoriesLoadedLocked(); foreach (var r in snapshot) if (ImageSeenInGroupLocked(r.md5, groupFilter)) inGroup.Add(r); }
                 snapshot = inGroup;
             }
             var matched = new List<ImageRecord>();
@@ -324,7 +324,7 @@ namespace TiefseeFilterApp
             var epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
             lock (_srcLock)
             {
-                EnsureSourcesLoadedLocked();
+                EnsureDirectoriesLoadedLocked();
                 for (int i = start; i < end; i++)
                 {
                     var r = matched[i];
@@ -527,7 +527,7 @@ namespace TiefseeFilterApp
             int unknown = 0;
             lock (_srcLock)
             {
-                EnsureSourcesLoadedLocked();
+                EnsureDirectoriesLoadedLocked();
                 var seen = new HashSet<long>();
                 foreach (var r in snapshot)
                 {

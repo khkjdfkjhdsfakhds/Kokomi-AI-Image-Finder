@@ -38,17 +38,10 @@ namespace TiefseeFilterApp
             var groupRows = new List<object>();
             lock (_srcLock)
             {
-                EnsureSourcesLoadedLocked();
                 var latest = new Dictionary<long, long>();
                 var count = new Dictionary<long, int>();
-                int sightings = 0;
-                foreach (var list in _srcByMd5.Values)
-                    foreach (var s in list)
-                    {
-                        sightings++;
-                        long t; latest.TryGetValue(s.Group, out t); if (s.Time > t) latest[s.Group] = s.Time;
-                        int c; count.TryGetValue(s.Group, out c); count[s.Group] = c + 1;
-                    }
+                int sightings, uniqueImages;
+                ScanAllSourceStatsLocked(out sightings, out uniqueImages, latest, count);
                 var state = LoadQceExportState();
                 var ids = new HashSet<long>(count.Keys);
                 foreach (string code in state.Keys) { long g; if (long.TryParse(code, out g)) ids.Add(g); }
@@ -66,7 +59,7 @@ namespace TiefseeFilterApp
                     groupRows.Add(new Dictionary<string, object> { { "id", g.ToString(CultureInfo.InvariantCulture) }, { "name", GroupNameLocked(g) }, { "latest", t > 0 ? UnixToLocal(t) : "" }, { "last_export", lastExport }, { "count", c } });
                 }
                 res["sightings"] = sightings;
-                res["images"] = _srcByMd5.Count;
+                res["images"] = uniqueImages;
                 res["people"] = _people != null ? _people.Count : 0;
                 res["groups_known"] = _groups != null ? _groups.Count : 0;
                 res["pending_rows"] = _srcPendingRows.Count;

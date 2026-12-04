@@ -234,6 +234,52 @@ def test(binary):
             print("PASS manual HTML, TXT and CSV source import with group and time, repeated sync is idempotent")
 
             assert Path(request(url, "/api/config")["qce_export_dir"]).resolve() == exports.resolve()
+            new_ai = "c3333333333333333333333333333333"
+            future_json = exports / f"group_{NAMES[0]}_{GROUPS[0]}_20261113_000001.json"
+            future_json.write_text(json.dumps({
+                "chatInfo": {"type": "group", "peerUid": GROUPS[0], "name": NAMES[0]},
+                "messages": [{
+                    "id": "fixture-future-ai", "timestamp": 1770000100,
+                    "sender": {"uin": FIRST, "nickname": "先发者"},
+                    "content": {"elements": [{"type": "image", "data": {"md5": new_ai, "filename": new_ai + ".png"}}]}
+                }]
+            }, ensure_ascii=False))
+            os.utime(future_json, (1770000100, 1770000100))
+            assert request(url, "/api/sync_qce_now", {}).get("ok")
+
+            ai_records = scan(url, pic / "2026-11", ai_only=True)
+            assert set(ai_records) == {name}, ai_records
+            ai_status = request(url, "/api/scan_status")
+            assert ai_status["ai_only"] is True and ai_status["stats"]["none"] == 0 and ai_status["stats"]["all"] == 1, ai_status
+            assert set(query(url, group=GROUPS[0], qq=FIRST)) == {name}
+            assert image_sources(url, ai_records[name])["found"]
+
+            plain_drop = ori / "d4444444444444444444444444444444.png"
+            ai_drop = ori / (new_ai + ".png")
+            png(plain_drop, {})
+            png(ai_drop, {"Software": "NovelAI", "Description": "starlight"})
+            wait_for(lambda: ai_drop.name in query(url))
+            assert plain_drop.name not in query(url), query(url)
+            ai_dropped_rec = query(url)[ai_drop.name]
+            assert ai_dropped_rec["sender_qq"] == FIRST, ai_dropped_rec
+            assert image_sources(url, ai_dropped_rec)["primary"]["qq"] == FIRST
+
+            restored_records = scan(url, pic / "2026-11", ai_only=False)
+            assert plain_drop.name in restored_records and (OTHER + ".png") in restored_records, restored_records
+            assert request(url, "/api/config")["ai_only"] is False
+
+            bom_dir = home / "bom_qq_map_test"
+            bom_dir.mkdir()
+            bom_md5 = "e5555555555555555555555555555555"
+            png(bom_dir / (bom_md5 + ".png"), {"Software": "NovelAI", "Description": "moon"})
+            png(bom_dir / "bom_plain.png", {})
+            (bom_dir / "qq_map.json").write_text(json.dumps({bom_md5: FIRST}), encoding="utf-8-sig")
+            bom_recs = scan(url, bom_dir, ai_only=True)
+            assert set(bom_recs) == {bom_md5 + ".png"}, bom_recs
+            assert bom_recs[bom_md5 + ".png"]["sender_qq"] == FIRST, bom_recs
+            assert scan(url, pic / "2026-11", ai_only=False)
+            print("PASS ai_only library loading, watcher filtering, BOM qq_map streaming, and on-demand source archive matching")
+
             log = (runtime / "运行日志.log").read_text()
             for secret in (USER, ACCOUNT, FIRST, SECOND, *GROUPS, *NAMES):
                 assert secret not in log, secret

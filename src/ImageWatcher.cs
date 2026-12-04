@@ -152,9 +152,9 @@ namespace TiefseeFilterApp
 
         private static void FlushPendingImagesCore()
         {
-            bool isScanningNow, enableStealth, fastAlpha, dedupe, recursive;
+            bool isScanningNow, enableStealth, fastAlpha, dedupe, recursive, aiOnly;
             string folder;
-            lock (_stateLock) { isScanningNow = _scanning; folder = _currentFolder; enableStealth = _currentStealth; fastAlpha = _currentFastAlpha; dedupe = _currentDedupe; recursive = _currentRecursive; }
+            lock (_stateLock) { isScanningNow = _scanning; folder = _currentFolder; enableStealth = _currentStealth; fastAlpha = _currentFastAlpha; dedupe = _currentDedupe; recursive = _currentRecursive; aiOnly = _currentAiOnly; }
             if (isScanningNow || string.IsNullOrEmpty(folder)) return;
 
             if (Interlocked.Exchange(ref _watcherOverflow, 0) == 1)
@@ -192,7 +192,7 @@ namespace TiefseeFilterApp
                 catch { }
             }
 
-            var qqMap = readyInfos.Count > 0 ? LoadQqMap(folder) : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var qqMap = readyInfos.Count > 0 ? LoadQqMapForKeys(folder, BuildWantKeysForPaths(readyInfos.Select(f => f.FullName))) : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             int cacheVer = GetTargetCacheVer(enableStealth, fastAlpha);
             var newRecs = new List<ImageRecord>();
             var newCache = new List<CacheEntry>();
@@ -234,7 +234,8 @@ namespace TiefseeFilterApp
                 catch (Exception ex) { LogError("收录新图失败 " + fi.FullName, ex); }
             }
             if (newCache.Count > 0) AppendCacheEntries(newCache);
-            if (newRecs.Count > 0) ApplySourceArchive(newRecs);
+            var archiveTargets = aiOnly ? newRecs.Where(r => !string.Equals(r.source, "none", StringComparison.Ordinal)).ToList() : newRecs;
+            if (archiveTargets.Count > 0) ApplySourceArchive(archiveTargets);
             // Keep all paths here so the watcher can promote a hidden duplicate after deletion.
 
             var reevaluate = new List<string>();
@@ -260,6 +261,15 @@ namespace TiefseeFilterApp
                 {
                     bool wasKnown = !_knownPaths.Add(nr.path);
                     ImageRecord old;
+                    if (aiOnly && string.Equals(nr.source, "none", StringComparison.Ordinal))
+                    {
+                        if (_recByPath.TryGetValue(nr.path, out old))
+                        {
+                            RemoveRecordLocked(old);
+                            removedCount++;
+                        }
+                        continue;
+                    }
                     if (_recByPath.TryGetValue(nr.path, out old))
                     {
                         ReplaceRecordLocked(old, nr);

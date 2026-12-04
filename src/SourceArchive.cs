@@ -39,6 +39,7 @@ namespace TiefseeFilterApp
         private const string SourceArchiveVersionKey = "__source_archive_version";
         private static readonly object _srcLock = new object();
         private static Dictionary<string, List<Sighting>> _srcByMd5;
+        private static HashSet<string> _srcLoadedMd5s;
         private static HashSet<long> _srcKeys;
         private static Dictionary<long, PersonInfo> _people;
         private static Dictionary<long, GroupInfo> _groups;
@@ -50,34 +51,156 @@ namespace TiefseeFilterApp
         private static string GroupsPath { get { return Path.Combine(DataDir, "qq_groups.json"); } }
 
         // ---------- 载入 ----------
+        private static void EnsureDirectoriesLoadedLocked()
+        {
+            if (_srcByMd5 == null) _srcByMd5 = new Dictionary<string, List<Sighting>>(StringComparer.OrdinalIgnoreCase);
+            if (_srcLoadedMd5s == null) _srcLoadedMd5s = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (_people == null) _people = LoadPeople();
+            if (_groups == null) _groups = LoadGroups();
+        }
+
+        private static IEnumerable<string> EnumerateSourceLinesLocked()
+        {
+            if (File.Exists(SourcesTsvPath))
+            {
+                IEnumerable<string> lines = null;
+                try { lines = File.ReadLines(SourcesTsvPath, Encoding.UTF8); }
+                catch (Exception ex) { LogError("读取图片来源档案失败", ex); }
+                if (lines != null)
+                    foreach (string line in lines) yield return line;
+            }
+            for (int i = 0; i < _srcPendingRows.Count; i++) yield return _srcPendingRows[i];
+        }
+
+        private static bool TryParseSourceRow(string line, out string md5, out Sighting sighting, out long key)
+        {
+            md5 = ""; sighting = new Sighting(); key = 0;
+            if (string.IsNullOrEmpty(line) || line.Length < 40 || line[0] == '#' || line[32] != '\t') return false;
+            string[] c = line.Split('\t');
+            long qq, g, t, a;
+            if (c.Length < 7 || c[0].Length != 32 || c[4].Length != 1 || !long.TryParse(c[1], out qq) || !long.TryParse(c[2], out g) || !long.TryParse(c[3], out t) || !long.TryParse(c[5], out a))
+                return false;
+            md5 = c[0];
+            char kind = c[4][0];
+            sighting = new Sighting { Qq = qq, Group = g, Time = t, Kind = kind, Actor = a };
+            key = SightingKey(md5, c[6], kind, qq, a);
+            return true;
+        }
+
+        private static void EnsureSourcesForMd5sLocked(IEnumerable<string> md5s, bool replaceExisting)
+        {
+            EnsureDirectoriesLoadedLocked();
+            if (replaceExisting)
+            {
+                _srcByMd5 = new Dictionary<string, List<Sighting>>(StringComparer.OrdinalIgnoreCase);
+                _srcLoadedMd5s = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            }
+            var missing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (md5s != null)
+                foreach (string m in md5s)
+                    if (!string.IsNullOrEmpty(m) && m.Length == 32 && !_srcLoadedMd5s.Contains(m)) missing.Add(m);
+            if (missing.Count == 0) return;
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var dedupKeys = new HashSet<long>();
+            int rows = 0;
+            try
+            {
+                foreach (string line in EnumerateSourceLinesLocked())
+                {
+                    if (string.IsNullOrEmpty(line) || line.Length < 40 || line[0] == '#' || line[32] != '\t') continue;
+                    string cand = line.Substring(0, 32);
+                    if (!missing.Contains(cand)) continue;
+                    string md5; Sighting s; long k;
+                    if (!TryParseSourceRow(line, out md5, out s, out k)) continue;
+                    if (!dedupKeys.Add(k)) continue;
+                    AddSightingToIndex(_srcByMd5, md5, s);
+                    rows++;
+                }
+            }
+            catch (Exception ex) { LogError("按需读取图片来源档案失败", ex); }
+            foreach (string m in missing) _srcLoadedMd5s.Add(m);
+            if (replaceExisting)
+                LogInfo(string.Format("图片来源档案已按需载入：{0} 条记录（匹配 {1} 张图），耗时 {2} ms", rows, _srcByMd5.Count, sw.ElapsedMilliseconds));
+        }
+
+        private static void EnsureSourceImportKeysLocked()
+        {
+            EnsureDirectoriesLoadedLocked();
+            if (_srcKeys != null) return;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var keys = new HashSet<long>();
+            int bad = 0;
+            try
+            {
+                foreach (string line in EnumerateSourceLinesLocked())
+                {
+                    if (string.IsNullOrEmpty(line) || line[0] == '#') continue;
+                    string md5; Sighting s; long k;
+                    if (!TryParseSourceRow(line, out md5, out s, out k)) { bad++; continue; }
+                    keys.Add(k);
+                }
+            }
+            catch (Exception ex) { LogError("载入图片来源去重键失败", ex); }
+            _srcKeys = keys;
+            LogInfo(string.Format("图片来源去重键已载入：{0} 条{1}，耗时 {2} ms", keys.Count, bad > 0 ? "（跳过损坏行 " + bad + "）" : "", sw.ElapsedMilliseconds));
+        }
+
+        private static void ReleaseSourceImportKeys()
+        {
+            lock (_srcLock) { _srcKeys = null; }
+        }
+
+        private static void ScanAllSourceStatsLocked(out int sightings, out int uniqueImages, Dictionary<long, long> latestByGroup, Dictionary<long, int> countByGroup)
+        {
+            EnsureDirectoriesLoadedLocked();
+            sightings = 0;
+            var dedupKeys = new HashSet<long>();
+            var imgs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                foreach (string line in EnumerateSourceLinesLocked())
+                {
+                    if (string.IsNullOrEmpty(line) || line[0] == '#') continue;
+                    string md5; Sighting s; long k;
+                    if (!TryParseSourceRow(line, out md5, out s, out k)) continue;
+                    if (!dedupKeys.Add(k)) continue;
+                    sightings++;
+                    imgs.Add(md5);
+                    if (latestByGroup != null) { long t; latestByGroup.TryGetValue(s.Group, out t); if (s.Time > t) latestByGroup[s.Group] = s.Time; }
+                    if (countByGroup != null) { int c; countByGroup.TryGetValue(s.Group, out c); countByGroup[s.Group] = c + 1; }
+                }
+            }
+            catch (Exception ex) { LogError("统计图片来源档案失败", ex); }
+            uniqueImages = imgs.Count;
+        }
+
         private static void EnsureSourcesLoadedLocked()
         {
-            if (_srcByMd5 != null) return;
+            EnsureDirectoriesLoadedLocked();
+            if (_srcLoadedMd5s.Count > 0 && _srcKeys != null) return;
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var byMd5 = new Dictionary<string, List<Sighting>>(StringComparer.OrdinalIgnoreCase);
             var keys = new HashSet<long>();
+            var loaded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             int rows = 0, bad = 0;
-            if (File.Exists(SourcesTsvPath))
+            try
             {
-                try
+                foreach (string line in EnumerateSourceLinesLocked())
                 {
-                    foreach (string line in File.ReadLines(SourcesTsvPath, Encoding.UTF8))
-                    {
-                        if (line.Length == 0 || line[0] == '#') continue;
-                        string[] c = line.Split('\t');
-                        long qq, g, t, a;
-                        if (c.Length < 7 || c[0].Length != 32 || c[4].Length != 1 || !long.TryParse(c[1], out qq) || !long.TryParse(c[2], out g) || !long.TryParse(c[3], out t) || !long.TryParse(c[5], out a)) { bad++; continue; }
-                        if (!keys.Add(SightingKey(c[0], c[6], c[4][0], qq, a))) continue;
-                        AddSightingToIndex(byMd5, c[0], new Sighting { Qq = qq, Group = g, Time = t, Kind = c[4][0], Actor = a });
-                        rows++;
-                    }
+                    if (string.IsNullOrEmpty(line) || line[0] == '#') continue;
+                    string md5; Sighting s; long k;
+                    if (!TryParseSourceRow(line, out md5, out s, out k)) { bad++; continue; }
+                    if (!keys.Add(k)) continue;
+                    AddSightingToIndex(byMd5, md5, s);
+                    loaded.Add(md5);
+                    rows++;
                 }
-                catch (Exception ex) { LogError("读取图片来源档案失败", ex); }
             }
+            catch (Exception ex) { LogError("读取图片来源档案失败", ex); }
             _srcByMd5 = byMd5;
+            _srcLoadedMd5s = loaded;
             _srcKeys = keys;
-            _people = LoadPeople();
-            _groups = LoadGroups();
             LogInfo(string.Format("图片来源档案已载入：{0} 条出现记录，{1} 张图，{2} 个 QQ，{3} 个群{4}，耗时 {5} ms",
                 rows, byMd5.Count, _people.Count, _groups.Count, bad > 0 ? "（跳过损坏行 " + bad + "）" : "", sw.ElapsedMilliseconds));
         }
@@ -362,9 +485,10 @@ namespace TiefseeFilterApp
         {
             lock (_srcLock)
             {
-                EnsureSourcesLoadedLocked();
+                EnsureSourceImportKeysLocked();
                 if (!_srcKeys.Add(SightingKey(md5, msgId, kind, qq, actor))) return;
-                AddSightingToIndex(_srcByMd5, md5, new Sighting { Qq = qq, Group = ctx.Group, Time = time, Kind = kind, Actor = actor });
+                if (_srcByMd5 != null && (_srcLoadedMd5s == null || _srcLoadedMd5s.Contains(md5)))
+                    AddSightingToIndex(_srcByMd5, md5, new Sighting { Qq = qq, Group = ctx.Group, Time = time, Kind = kind, Actor = actor });
                 ctx.NewRows.Add(md5 + "\t" + qq + "\t" + ctx.Group + "\t" + time + "\t" + kind + "\t" + actor + "\t" + msgId);
             }
         }
@@ -378,7 +502,7 @@ namespace TiefseeFilterApp
         {
             lock (_srcLock)
             {
-                EnsureSourcesLoadedLocked();
+                EnsureDirectoriesLoadedLocked();
                 PersonInfo p;
                 if (!_people.TryGetValue(qq, out p)) _people[qq] = p = new PersonInfo();
                 if (p.First == 0 || (time > 0 && time < p.First)) p.First = time;
@@ -404,7 +528,7 @@ namespace TiefseeFilterApp
             if (ctx == null) return 0;
             lock (_srcLock)
             {
-                EnsureSourcesLoadedLocked();
+                EnsureDirectoriesLoadedLocked();
                 if (ctx.IsGroup && ctx.Group > 0)
                 {
                     GroupInfo gi;
@@ -457,15 +581,23 @@ namespace TiefseeFilterApp
         }
 
         /// <summary>按来源档案给记录补上发送者 / 昵称 / 群；档案里没有的图保留旧映射的 QQ 并标记为 legacy。</summary>
-        private static void ApplySourceArchive(IEnumerable<ImageRecord> recs)
+        private static void ApplySourceArchive(IEnumerable<ImageRecord> recs, bool replaceScope = false)
         {
+            if (recs == null) return;
+            var list = recs as IList<ImageRecord> ?? recs.ToList();
+            var md5s = new List<string>(list.Count);
+            foreach (var r in list)
+            {
+                if (r == null) continue;
+                if (r.md5 == null || r.md5.Length == 0) r.md5 = ExtractNtqqMd5Key(r.path);
+                if (!string.IsNullOrEmpty(r.md5) && r.md5.Length == 32) md5s.Add(r.md5);
+            }
             lock (_srcLock)
             {
-                EnsureSourcesLoadedLocked();
-                foreach (var r in recs)
+                EnsureSourcesForMd5sLocked(md5s, replaceScope);
+                foreach (var r in list)
                 {
                     if (r == null) continue;
-                    if (r.md5 == null || r.md5.Length == 0) r.md5 = ExtractNtqqMd5Key(r.path);
                     Sighting s;
                     if (TryGetPrimarySourceLocked(r.md5, out s))
                     {
@@ -541,8 +673,8 @@ namespace TiefseeFilterApp
             if (rec == null) return new Dictionary<string, object> { { "error", "记录不存在，请刷新后重试" } };
             lock (_srcLock)
             {
-                EnsureSourcesLoadedLocked();
                 string md5 = string.IsNullOrEmpty(rec.md5) ? ExtractNtqqMd5Key(rec.path) : rec.md5;
+                EnsureSourcesForMd5sLocked(!string.IsNullOrEmpty(md5) && md5.Length == 32 ? new[] { md5 } : Array.Empty<string>(), false);
                 List<Sighting> list;
                 if (string.IsNullOrEmpty(md5) || !_srcByMd5.TryGetValue(md5, out list) || list.Count == 0)
                 {

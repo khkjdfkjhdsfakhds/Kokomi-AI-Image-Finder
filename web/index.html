@@ -601,6 +601,7 @@
       <div class='ff-head'>扫描（改了以后点「扫描 / 刷新」生效）</div>
       <label class='chk'><input type='checkbox' id='chkRecursive' checked /> 包含子目录</label>
       <label class='chk qq-only' title='先读取全部元数据再按 32 位 MD5 去重：永远优先保留含 AI 提示词的副本'><input type='checkbox' id='chkDedupe' checked onchange='saveOptions()' /> 无损去重</label>
+      <label class='chk' title='扫描与新图监控只载入带 AI 元数据（NovelAI / ComfyUI / 其它 AI）的图片，跳过表情包与普通聊天图（不会删除本地文件）'><input type='checkbox' id='chkAiOnly' onchange='onAiOnlyChange()' /> 仅加载带 AI 元数据的图</label>
       <label class='chk' title='识别藏在像素里的 NovelAI 元数据（隐写）。自动跳过小于 100KB 或短边小于 512px 的小图与表情包'><input type='checkbox' id='chkStealth' checked /> 隐写识别</label>
       <label class='chk' title='NovelAI 官方隐写只存在 Alpha 透明通道，勾选后快 5~10 倍'><input type='checkbox' id='chkFastAlpha' checked onchange='saveOptions()' /> 只查透明通道</label>
       <div class='ff-head'>新图</div>
@@ -1390,6 +1391,7 @@ async function init() {
   $('chkWatchAuto').checked = lsGet('tf_watch_auto') !== '0'; // 默认直接显示
   document.getElementById('chkFastAlpha').checked = cfg.fast_alpha_only !== false;
   document.getElementById('chkDedupe').checked = cfg.dedupe_ori_thumb !== false;
+  document.getElementById('chkAiOnly').checked = !!cfg.ai_only;
 
   if (cfg.page_size) {
     pageSize = parseInt(cfg.page_size, 10) || 100;
@@ -1472,6 +1474,7 @@ async function resumeOrScan(folder) {
   $('chkStealth').checked = !!st.stealth;
   $('chkFastAlpha').checked = !!st.fast_alpha;
   $('chkDedupe').checked = !!st.dedupe;
+  $('chkAiOnly').checked = !!st.ai_only;
   lastWatchVersion = st.watch_version || 0; lastWatchAdded = st.watch_added || 0;
   if (st.scanning) { isScanning = true; schedulePoll(0); return; }
   applyLibraryMode(st.qq_library); // 程序启动时已在后台载入上次的图库：等它载完
@@ -1509,9 +1512,14 @@ async function saveOptions() {
     auto_sync_qce: document.getElementById('chkAutoQce').checked,
     auto_watch_images: document.getElementById('chkAutoWatch').checked,
     fast_alpha_only: document.getElementById('chkFastAlpha').checked,
-    dedupe_ori_thumb: document.getElementById('chkDedupe').checked
+    dedupe_ori_thumb: document.getElementById('chkDedupe').checked,
+    ai_only: document.getElementById('chkAiOnly').checked
   });
   if (r.error) toast('保存设置失败：' + r.error, 'err');
+}
+async function onAiOnlyChange() {
+  await saveOptions();
+  if (lastScannedFolder && !isScanning) startScan();
 }
 
 async function onPageSizeChange() {
@@ -2157,7 +2165,8 @@ async function startScan() {
     folder: folder, recursive: $('chkRecursive').checked,
     stealth: $('chkStealth').checked,
     fast_alpha: $('chkFastAlpha').checked,
-    dedupe: $('chkDedupe').checked
+    dedupe: $('chkDedupe').checked,
+    ai_only: $('chkAiOnly').checked
   });
   if (r.error) {
     // 后台没接受（例如文件夹已经不在了）：路径框退回正在看的图库，界面状态不变（审查 B11）

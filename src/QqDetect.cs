@@ -305,7 +305,7 @@ namespace TiefseeFilterApp
                 if (!long.TryParse(qq, out q)) return "";
                 // 不等太久：扫描线程正在载入来源档案时（持有锁约 2 秒）先不取昵称，免得接口卡住
                 if (!System.Threading.Monitor.TryEnter(_srcLock, 300)) return "";
-                try { EnsureSourcesLoadedLocked(); PersonInfo p; if (_people != null && _people.TryGetValue(q, out p)) return p.Nick ?? ""; }
+                try { EnsureDirectoriesLoadedLocked(); PersonInfo p; if (_people != null && _people.TryGetValue(q, out p)) return p.Nick ?? ""; }
                 finally { System.Threading.Monitor.Exit(_srcLock); }
             }
             catch { }

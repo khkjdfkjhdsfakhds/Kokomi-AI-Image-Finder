@@ -443,7 +443,7 @@ namespace TiefseeFilterApp
         private static List<string> DefaultQceExportGroups()
         {
             if (_config.qce_groups_set) return new List<string>(_config.qce_export_groups ?? new List<string>());
-            lock (_srcLock) { EnsureSourcesLoadedLocked(); return _groups.Keys.Where(k => k > 0).Select(k => k.ToString(CultureInfo.InvariantCulture)).ToList(); }
+            lock (_srcLock) { EnsureDirectoriesLoadedLocked(); return _groups.Keys.Where(k => k > 0).Select(k => k.ToString(CultureInfo.InvariantCulture)).ToList(); }
         }
 
         private static Dictionary<string, object> GetQceGroupsForUi()
@@ -470,7 +470,7 @@ namespace TiefseeFilterApp
             }
             lock (_srcLock)
             {
-                EnsureSourcesLoadedLocked();
+                EnsureDirectoriesLoadedLocked();
                 foreach (var g in _groups)
                 {
                     if (g.Key <= 0) continue;
@@ -644,8 +644,7 @@ namespace TiefseeFilterApp
                 var latest = new Dictionary<long, long>();
                 lock (_srcLock)
                 {
-                    EnsureSourcesLoadedLocked();
-                    foreach (var list in _srcByMd5.Values) foreach (var s in list) { long cur; if (!latest.TryGetValue(s.Group, out cur) || s.Time > cur) latest[s.Group] = s.Time; }
+                    ScanAllSourceStatsLocked(out _, out _, latest, null);
                 }
                 string outDir = (_config.qce_export_dir ?? "").Trim();
 

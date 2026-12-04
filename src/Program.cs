@@ -93,6 +93,7 @@ namespace TiefseeFilterApp
         private static bool _currentStealth = true;
         private static bool _currentFastAlpha = true;
         private static bool _currentDedupe = true;
+        private static bool _currentAiOnly = false;
         private static bool _scanning = false;
         private static int _total = 0;
         private static int _done = 0;
@@ -183,13 +184,13 @@ namespace TiefseeFilterApp
                 if (started)
                 {
                     LogInfo("启动时自动载入上次的图库：" + folder);
-                    StartScan(folder, _config.last_recursive, _config.last_stealth, _config.fast_alpha_only, _config.dedupe_ori_thumb);
+                    StartScan(folder, _config.last_recursive, _config.last_stealth, _config.fast_alpha_only, _config.dedupe_ori_thumb, _config.ai_only);
                 }
                 if (exists) AutoAddLibrary(folder); // 升级前就在用的图库也进「已有图库」（v2.4）；放在开始扫描之后
                 if (!started)
                 {
                     lock (_cacheFileLock) { EnsureCacheLoadedLocked(); }
-                    lock (_srcLock) { EnsureSourcesLoadedLocked(); }
+                    lock (_srcLock) { EnsureDirectoriesLoadedLocked(); }
                 }
             }
             catch (Exception ex) { LogError("启动预载", ex); }

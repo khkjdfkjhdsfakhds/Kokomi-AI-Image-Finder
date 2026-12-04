@@ -10,6 +10,9 @@ using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
+#if MACOS
+using System.Text.Json;
+#endif
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -79,8 +82,13 @@ namespace TiefseeFilterApp
         private static int ApplyQqMapToLoadedRecords()
         {
             string folder;
-            lock (_stateLock) { folder = _currentFolder; }
-            var qqMap = LoadQqMap(folder);
+            HashSet<string> wantKeys;
+            lock (_stateLock)
+            {
+                folder = _currentFolder;
+                wantKeys = BuildWantKeysForPaths(_records.Where(r => r != null && !string.IsNullOrEmpty(r.path)).Select(r => r.path));
+            }
+            var qqMap = LoadQqMapForKeys(folder, wantKeys);
             if (qqMap.Count == 0) return 0;
 
             var emptyChunks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -110,14 +118,55 @@ namespace TiefseeFilterApp
             return updated;
         }
 
-        // QQ 映射表缓存：按「路径|修改时间|大小」签名复用上次解析结果（24MB 文件解析约 1 秒），文件变动后自动重读。
-        // 返回的字典是共享只读对象，调用方不得修改。
+        private static HashSet<string> BuildWantKeysForPaths(IEnumerable<string> paths)
+        {
+            var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (paths == null) return keys;
+            foreach (string p in paths)
+            {
+                if (string.IsNullOrEmpty(p)) continue;
+                string fname = Path.GetFileName(p);
+                if (!string.IsNullOrEmpty(fname)) keys.Add(fname);
+                string stem = Path.GetFileNameWithoutExtension(p);
+                if (!string.IsNullOrEmpty(stem)) keys.Add(stem);
+                string md5 = ExtractNtqqMd5Key(p);
+                if (!string.IsNullOrEmpty(md5)) keys.Add(md5);
+            }
+            return keys;
+        }
+
+        private static void ApplyQqMapSubset(string folder, List<ImageRecord> recs)
+        {
+            if (recs == null || recs.Count == 0) return;
+            var wantKeys = BuildWantKeysForPaths(recs.Where(r => r != null && !string.IsNullOrEmpty(r.path)).Select(r => r.path));
+            if (wantKeys.Count == 0) return;
+            var qqMap = LoadQqMapForKeys(folder, wantKeys);
+            if (qqMap.Count == 0) return;
+            var emptyChunks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in recs)
+            {
+                if (r == null || string.IsNullOrEmpty(r.path)) continue;
+                string mapped = ResolveSenderQq(r.path, emptyChunks, qqMap);
+                if (!string.IsNullOrEmpty(mapped)) r.sender_qq = mapped;
+            }
+        }
+
+        // QQ 映射表缓存：按「路径|修改时间|大小」签名复用小文件；大于 2MB 或传入 wantKeys 时按需流式读取、不常驻大字典。
         private static readonly object _qqMapLock = new object();
         private static string _qqMapSig;
         private static Dictionary<string, string> _qqMapCached;
+        private const long MaxResidentQqMapBytes = 2L * 1024 * 1024;
 
         private static Dictionary<string, string> LoadQqMap(string folder)
         {
+            return LoadQqMapForKeys(folder, null);
+        }
+
+        private static Dictionary<string, string> LoadQqMapForKeys(string folder, HashSet<string> wantKeys)
+        {
+            if (wantKeys != null && wantKeys.Count == 0)
+                return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
             var raw = new List<string> { Path.Combine(DataDir, "qq_map.json") };
             if (!string.IsNullOrEmpty(folder)) raw.Add(Path.Combine(folder, "qq_map.json"));
             if (!string.IsNullOrEmpty(_config.qq_map_path)) raw.Add(_config.qq_map_path);
@@ -133,13 +182,23 @@ namespace TiefseeFilterApp
                 if (!laterDup && File.Exists(full[i])) candidates.Add(full[i]);
             }
 
+            if (candidates.Count == 0)
+                return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            long totalBytes = 0;
             var sig = new StringBuilder();
-            foreach (string p in candidates) { try { var fi = new FileInfo(p); sig.Append(p).Append('|').Append(fi.LastWriteTimeUtc.Ticks).Append('|').Append(fi.Length).Append(';'); } catch { } }
+            foreach (string p in candidates) { try { var fi = new FileInfo(p); totalBytes += fi.Length; sig.Append(p).Append('|').Append(fi.LastWriteTimeUtc.Ticks).Append('|').Append(fi.Length).Append(';'); } catch { } }
             string sigStr = sig.ToString();
 
             lock (_qqMapLock)
             {
-                if (_qqMapCached != null && sigStr == _qqMapSig) return _qqMapCached;
+                if (_qqMapCached != null && sigStr == _qqMapSig)
+                {
+                    if (wantKeys == null) return _qqMapCached;
+                    var sub = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (string k in wantKeys) { string v; if (_qqMapCached.TryGetValue(k, out v)) sub[k] = v; }
+                    return sub;
+                }
                 var sw = Stopwatch.StartNew();
                 var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 bool anyFailed = false;
@@ -147,34 +206,114 @@ namespace TiefseeFilterApp
                 {
                     try
                     {
+#if MACOS
+                        ReadJsonStringMapFiltered(p, wantKeys, map);
+#else
                         var obj = NewJson().DeserializeObject(File.ReadAllText(p, Encoding.UTF8)) as IDictionary<string, object>;
                         if (obj != null)
                             foreach (var kv in obj)
-                                if (kv.Value != null) { string v = kv.Value.ToString().Trim(); if (!string.IsNullOrEmpty(v)) map[kv.Key.Trim()] = string.Intern(v); } // QQ 号大量重复：共用字符串省内存（审查 P1）
+                            {
+                                string k = kv.Key.Trim();
+                                if (wantKeys != null && !wantKeys.Contains(k)) continue;
+                                if (kv.Value != null) { string v = kv.Value.ToString().Trim(); if (!string.IsNullOrEmpty(v)) map[k] = string.Intern(v); }
+                            }
+#endif
                     }
                     catch (Exception ex) { anyFailed = true; LogError("读取 QQ 映射表失败 " + p, ex); }
                 }
-                // 有文件没读出来时不记签名：下次用到时重读，而不是整次运行都用不完整的映射
-                _qqMapCached = map;
-                _qqMapSig = anyFailed ? null : sigStr;
-                LogInfo("QQ 映射表已载入：" + map.Count + " 条，来自 " + candidates.Count + " 个文件，耗时 " + sw.ElapsedMilliseconds + " ms");
+                bool keepCached = (wantKeys == null && totalBytes <= MaxResidentQqMapBytes);
+                _qqMapCached = keepCached ? map : null;
+                _qqMapSig = (keepCached && !anyFailed) ? sigStr : null;
+                LogInfo("QQ 映射表已载入：" + map.Count + " 条，来自 " + candidates.Count + " 个文件" + (wantKeys != null ? "（按需过滤）" : "") + "，耗时 " + sw.ElapsedMilliseconds + " ms");
                 return map;
             }
         }
+
+#if MACOS
+        private static void ReadJsonStringMapFiltered(string path, HashSet<string> wantKeys, Dictionary<string, string> map)
+        {
+            byte[] buffer = new byte[65536];
+            int leftovers = 0;
+            bool checkBom = true;
+            var state = new JsonReaderState();
+            string currentKey = null;
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536))
+            {
+                while (true)
+                {
+                    int bytesRead = fs.Read(buffer, leftovers, buffer.Length - leftovers);
+                    bool isFinalBlock = bytesRead == 0;
+                    int validBytes = leftovers + bytesRead;
+                    if (validBytes == 0 && isFinalBlock) break;
+
+                    int startOffset = 0;
+                    if (checkBom)
+                    {
+                        if (validBytes < 3 && !isFinalBlock) { leftovers = validBytes; continue; }
+                        checkBom = false;
+                        if (validBytes >= 3 && buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF) startOffset = 3;
+                    }
+
+                    var reader = new Utf8JsonReader(buffer.AsSpan(startOffset, validBytes - startOffset), isFinalBlock, state);
+                    while (reader.Read())
+                    {
+                        if (reader.TokenType == JsonTokenType.PropertyName)
+                        {
+                            currentKey = reader.GetString();
+                        }
+                        else if (reader.TokenType == JsonTokenType.String)
+                        {
+                            if (!string.IsNullOrEmpty(currentKey))
+                            {
+                                string k = currentKey.Trim();
+                                if (wantKeys == null || wantKeys.Contains(k))
+                                {
+                                    string v = (reader.GetString() ?? "").Trim();
+                                    if (!string.IsNullOrEmpty(v)) map[k] = string.Intern(v);
+                                }
+                            }
+                            currentKey = null;
+                        }
+                        else if (reader.TokenType != JsonTokenType.StartObject)
+                        {
+                            currentKey = null;
+                        }
+                    }
+
+                    state = reader.CurrentState;
+                    int consumed = startOffset + (int)reader.BytesConsumed;
+                    leftovers = validBytes - consumed;
+                    if (isFinalBlock) break;
+                    if (consumed == 0)
+                    {
+                        Array.Resize(ref buffer, buffer.Length * 2);
+                    }
+                    else if (leftovers > 0)
+                    {
+                        Buffer.BlockCopy(buffer, consumed, buffer, 0, leftovers);
+                    }
+                }
+            }
+        }
+#endif
 
         private static readonly string[] SenderMetaKeys = new string[] { "SenderQQ", "sender_qq", "QQ", "qq" };
 
         private static string ResolveSenderQq(string filePath, Dictionary<string, string> chunks, Dictionary<string, string> qqMap)
         {
             string fname = Path.GetFileName(filePath), stem = Path.GetFileNameWithoutExtension(filePath), mapped;
-            if (qqMap.TryGetValue(fname, out mapped)) return mapped;
-            if (qqMap.TryGetValue(stem, out mapped)) return mapped;
-            string md5 = ExtractNtqqMd5Key(filePath);
-            if (!string.IsNullOrEmpty(md5) && qqMap.TryGetValue(md5, out mapped)) return mapped;
+            if (qqMap != null && qqMap.Count > 0)
+            {
+                if (qqMap.TryGetValue(fname, out mapped)) return mapped;
+                if (qqMap.TryGetValue(stem, out mapped)) return mapped;
+                string md5 = ExtractNtqqMd5Key(filePath);
+                if (!string.IsNullOrEmpty(md5) && qqMap.TryGetValue(md5, out mapped)) return mapped;
+            }
+            string md5Check = ExtractNtqqMd5Key(filePath);
             if (chunks != null && chunks.Count > 0)
                 foreach (string k in SenderMetaKeys) { string mv = GetDict(chunks, k).Trim(); if (!string.IsNullOrEmpty(mv)) return mv; }
             // NTQQ 文件名（32 位 MD5 开头）里不会有 QQ 号：跳过下面三个正则（扫描时 65 万个文件都要走这里）
-            if (md5.Length == 32) return "";
+            if (md5Check.Length == 32) return "";
             Match m1 = QqExplicitRe.Match(fname); if (m1.Success && !IsLikelyDate(m1.Groups[1].Value)) return m1.Groups[1].Value;
             Match m2 = QqPrefixRe.Match(fname); if (m2.Success && !IsLikelyDate(m2.Groups[1].Value)) return m2.Groups[1].Value;
             string parent = Path.GetFileName(Path.GetDirectoryName(filePath) ?? "");

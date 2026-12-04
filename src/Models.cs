@@ -46,6 +46,7 @@ namespace TiefseeFilterApp
         public bool auto_watch_images = true;
         public bool fast_alpha_only = true;
         public bool dedupe_ori_thumb = true;
+        public bool ai_only = false;
         public List<QqFavorite> fav_qqs = new List<QqFavorite>();
         // 新增字段（2026-12）：旧版 exe 读取时会忽略未知字段，向后兼容
         // （目录书签 folder_bookmarks 已于 2026-12-01 按用户要求移除，旧配置里的该字段读取时会被忽略）

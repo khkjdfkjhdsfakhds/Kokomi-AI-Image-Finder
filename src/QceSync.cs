@@ -261,18 +261,22 @@ namespace TiefseeFilterApp
                 if (reparseAll) LogInfo((archiveMissing ? "建立图片来源档案" : "QQ 记录解析器已升级到 v" + QceParserVersion) + "：重新解析全部 " + toImport.Count + " 个 QCE 导出文件");
                 var extracted = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 int notMarked = 0;
-                foreach (var fi in toImport)
+                try
                 {
-                    try
+                    foreach (var fi in toImport)
                     {
-                        ParseAnyQqExportFile(fi.FullName, extracted);
-                        RecordSyncFile(fi.FullName, 0, 0, null, true); // JSON 导出已在来源档案提交时记下了条数，这里只补 html / txt 等
-                        // 来源档案有没写进磁盘的行（文件被占用等）：先不标记为已同步，下次启动还会重新导入这份（审查 D8）
-                        if (SourcePendingRowCount() == 0) syncedState[fi.FullName] = fi.LastWriteTimeUtc.Ticks + "|" + fi.Length;
-                        else notMarked++;
+                        try
+                        {
+                            ParseAnyQqExportFile(fi.FullName, extracted);
+                            RecordSyncFile(fi.FullName, 0, 0, null, true); // JSON 导出已在来源档案提交时记下了条数，这里只补 html / txt 等
+                            // 来源档案有没写进磁盘的行（文件被占用等）：先不标记为已同步，下次启动还会重新导入这份（审查 D8）
+                            if (SourcePendingRowCount() == 0) syncedState[fi.FullName] = fi.LastWriteTimeUtc.Ticks + "|" + fi.Length;
+                            else notMarked++;
+                        }
+                        catch (Exception ex) { LogQceFileError("解析 QCE 导出失败", fi.FullName, ex); RecordSyncFile(fi.FullName, 0, 0, "解析失败：" + ex.Message, false); }
                     }
-                    catch (Exception ex) { LogQceFileError("解析 QCE 导出失败", fi.FullName, ex); RecordSyncFile(fi.FullName, 0, 0, "解析失败：" + ex.Message, false); }
                 }
+                finally { ReleaseSourceImportKeys(); }
                 if (notMarked > 0) LogWarn("来源档案写入失败，" + notMarked + " 个导出文件暂不标记为已同步，之后会自动补写 / 重新导入");
                 syncedState[QceParserVersionKey] = QceParserVersion;
                 syncedState[SourceArchiveVersionKey] = SourceArchiveVersion;
@@ -317,7 +321,8 @@ namespace TiefseeFilterApp
             lock (_qceSyncLock)
             {
                 var extracted = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                foreach (string fp in files) if (File.Exists(fp)) try { ParseAnyQqExportFile(fp, extracted); } catch (Exception ex) { LogQceFileError("手动导入解析失败", fp, ex); }
+                try { foreach (string fp in files) if (File.Exists(fp)) try { ParseAnyQqExportFile(fp, extracted); } catch (Exception ex) { LogQceFileError("手动导入解析失败", fp, ex); } }
+                finally { ReleaseSourceImportKeys(); }
                 FlushDirectoriesIfDirty(true);
                 if (extracted.Count == 0) return new Dictionary<string, object> { { "error", "未识别到「图片文件名/MD5 + 发送者QQ号」的对应关系。" } };
                 int added, total;

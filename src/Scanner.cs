@@ -20,7 +20,7 @@ namespace TiefseeFilterApp
     internal static partial class Program
     {
         // === 扫描、无损去重与筛选 ===
-        private static void StartScan(string folder, bool recursive, bool enableStealth, bool fastAlphaOnly, bool dedupeOriThumb)
+        private static void StartScan(string folder, bool recursive, bool enableStealth, bool fastAlphaOnly, bool dedupeOriThumb, bool aiOnly = false)
         {
             int token;
             WarmLibrary restore = null, stashed = null;
@@ -29,16 +29,16 @@ namespace TiefseeFilterApp
             {
                 _scanToken++; token = _scanToken;
                 // v3.4：切换图库时把刚才那个图库整理好的结果留在内存里 10 分钟；切回来直接显示，再在后台和文件夹对账
-                bool sameAsCurrent = SameLibrarySettings(_currentFolder, _currentRecursive, _currentStealth, _currentFastAlpha, _currentDedupe, folder, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb);
+                bool sameAsCurrent = SameLibrarySettings(_currentFolder, _currentRecursive, _currentStealth, _currentFastAlpha, _currentDedupe, _currentAiOnly, folder, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly);
                 var w = _warm;
-                if (!sameAsCurrent && w != null && SameLibrarySettings(w.Folder, w.Recursive, w.Stealth, w.FastAlpha, w.Dedupe, folder, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb)) restore = w;
+                if (!sameAsCurrent && w != null && SameLibrarySettings(w.Folder, w.Recursive, w.Stealth, w.FastAlpha, w.Dedupe, w.AiOnly, folder, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly)) restore = w;
                 if (!sameAsCurrent)
                 {
                     if (!_scanning && !string.IsNullOrEmpty(_currentFolder) && _records.Count > 0)
                     {
                         stashed = new WarmLibrary
                         {
-                            Folder = _currentFolder, Recursive = _currentRecursive, Stealth = _currentStealth, FastAlpha = _currentFastAlpha, Dedupe = _currentDedupe,
+                            Folder = _currentFolder, Recursive = _currentRecursive, Stealth = _currentStealth, FastAlpha = _currentFastAlpha, Dedupe = _currentDedupe, AiOnly = _currentAiOnly,
                             Records = _records, ById = _recordsById, Known = _knownPaths, ByPath = _recByPath, ByMd5 = _recByMd5, Deduped = _dedupedCount, SavedAt = DateTime.UtcNow
                         };
                         _warm = stashed;
@@ -46,7 +46,7 @@ namespace TiefseeFilterApp
                     else if (restore != null) _warm = null;
                 }
                 _currentFolder = folder; _currentRecursive = recursive;
-                _currentStealth = enableStealth; _currentFastAlpha = fastAlphaOnly; _currentDedupe = dedupeOriThumb;
+                _currentStealth = enableStealth; _currentFastAlpha = fastAlphaOnly; _currentDedupe = dedupeOriThumb; _currentAiOnly = aiOnly;
                 _total = 0; _done = 0; _scanError = "";
                 ResetRecordIndexLocked();
                 if (restore != null)
@@ -76,13 +76,13 @@ namespace TiefseeFilterApp
                 ScheduleSimIndex(15000);
                 ThreadPool.QueueUserWorkItem(delegate { VerifyRestoredLibrary(token, folder, recursive); });
             }
-            else ThreadPool.QueueUserWorkItem(delegate { RunScan(token, folder, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb); });
+            else ThreadPool.QueueUserWorkItem(delegate { RunScan(token, folder, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly); });
         }
 
         // ---------- 记住上一个图库（v3.4）----------
         private sealed class WarmLibrary
         {
-            public string Folder; public bool Recursive, Stealth, FastAlpha, Dedupe;
+            public string Folder; public bool Recursive, Stealth, FastAlpha, Dedupe, AiOnly;
             public List<ImageRecord> Records; public Dictionary<int, ImageRecord> ById; public HashSet<string> Known;
             public Dictionary<string, ImageRecord> ByPath, ByMd5; public int Deduped; public DateTime SavedAt;
         }
@@ -91,10 +91,10 @@ namespace TiefseeFilterApp
         private const int WarmKeepMinutes = 10;
         private static int _warmKeepSecondsOverride = 0; // 测试用：--warm-seconds=N
 
-        private static bool SameLibrarySettings(string f1, bool r1, bool s1, bool a1, bool d1, string f2, bool r2, bool s2, bool a2, bool d2)
+        private static bool SameLibrarySettings(string f1, bool r1, bool s1, bool a1, bool d1, bool ai1, string f2, bool r2, bool s2, bool a2, bool d2, bool ai2)
         {
             if (string.IsNullOrEmpty(f1) || string.IsNullOrEmpty(f2)) return false;
-            return string.Equals(TrimDirectoryEnd(f1.Trim()), TrimDirectoryEnd(f2.Trim()), PathComparison) && r1 == r2 && s1 == s2 && a1 == a2 && d1 == d2;
+            return string.Equals(TrimDirectoryEnd(f1.Trim()), TrimDirectoryEnd(f2.Trim()), PathComparison) && r1 == r2 && s1 == s2 && a1 == a2 && d1 == d2 && ai1 == ai2;
         }
 
         /// <summary>10 分钟后还没切回来：放掉记住的图库，内存还给系统。</summary>
@@ -133,7 +133,7 @@ namespace TiefseeFilterApp
                 var sw = Stopwatch.StartNew();
                 List<ImageRecord> snapshot;
                 lock (_stateLock) { if (token != _scanToken) return; snapshot = new List<ImageRecord>(_records); }
-                ApplySourceArchive(snapshot);
+                ApplySourceArchive(snapshot, true);
                 lock (_stateLock) { if (token != _scanToken) return; RecountStatsLocked(); _dataVersion++; }
 
                 var files = EnumerateImagesSafe(folder, recursive);
@@ -264,14 +264,16 @@ namespace TiefseeFilterApp
         {
             if (_cacheMem != null) return _cacheMem;
             var sw = Stopwatch.StartNew();
-            var dict = new Dictionary<string, CacheEntry>(400000, PathComparer);
-            int bad = 0, fallback = 0; long lines = 0;
+            int initCap = 1024;
             string loadPath = CachePath;
             // 正式缓存不存在但上次压缩留下了完整的 .tmp（替换前被结束）：用它
             if (!File.Exists(loadPath) && File.Exists(CachePath + ".tmp"))
             {
                 try { File.Move(CachePath + ".tmp", CachePath); LogWarn("缓存文件缺失，已用上次压缩留下的临时文件恢复"); } catch (Exception ex) { LogError("用临时文件恢复缓存失败", ex); loadPath = CachePath + ".tmp"; }
             }
+            try { if (File.Exists(loadPath)) initCap = Math.Min(262144, Math.Max(1024, (int)(new FileInfo(loadPath).Length / 240))); } catch { }
+            var dict = new Dictionary<string, CacheEntry>(initCap, PathComparer);
+            int bad = 0, fallback = 0; long lines = 0;
             if (File.Exists(loadPath))
             {
                 JavaScriptSerializer jss = null;
@@ -510,15 +512,13 @@ namespace TiefseeFilterApp
             return ce.src == "none" ? (ce.v >= targetCacheVer) : (ce.mv >= CurrentModelVer);
         }
 
-        private static void RunScan(int token, string folder, bool recursive, bool enableStealth, bool fastAlphaOnly, bool dedupeOriThumb)
+        private static void RunScan(int token, string folder, bool recursive, bool enableStealth, bool fastAlphaOnly, bool dedupeOriThumb, bool aiOnly)
         {
             var scanWatch = Stopwatch.StartNew();
             try
             {
-                // 映射表、缓存、来源档案与目录枚举互不依赖：并行做（重启后可用时间主要花在这几步，审查 P2）
-                var qqMapTask = Task.Factory.StartNew(() => LoadQqMap(folder));
+                // 缓存与目录枚举互不依赖：并行做；映射表和来源档案在去重 / 过滤后按需加载，不常驻整份全量表（2026-12）
                 var cacheTask = Task.Factory.StartNew(() => LoadCache());
-                var srcTask = Task.Factory.StartNew(() => { lock (_srcLock) { EnsureSourcesLoadedLocked(); } });
                 bool enumPermissionDenied;
                 var fileInfos = EnumerateImagesSafe(folder, recursive, out enumPermissionDenied);
                 long enumMs = scanWatch.ElapsedMilliseconds;
@@ -538,13 +538,11 @@ namespace TiefseeFilterApp
                 int totalFiles = fileInfos.Count;
                 lock (_stateLock) { if (token != _scanToken) return; _total = totalFiles; }
 
-                var qqMap = qqMapTask.Result;
                 var cache = cacheTask.Result;
-                mark("等映射表和缓存");
+                mark("等缓存");
                 int targetCacheVer = GetTargetCacheVer(enableStealth, fastAlphaOnly);
                 var results = new ImageRecord[fileInfos.Count];
                 var needParse = new bool[fileInfos.Count];
-                var emptyChunks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
                 // 缓存命中的记录构建是纯 CPU 计算、彼此独立：分块并行（65 万个文件单线程要 9 秒多）
                 if (fileInfos.Count > 0)
@@ -560,7 +558,6 @@ namespace TiefseeFilterApp
                             if (IsCacheHit(ce, fi.LastWriteTimeUtc.Ticks, fi.Length, targetCacheVer))
                             {
                                 string qq = ce.qq ?? "";
-                                if (qqMap.Count > 0) { string mapped = ResolveSenderQq(fi.FullName, emptyChunks, qqMap); if (!string.IsNullOrEmpty(mapped)) qq = mapped; }
                                 results[i] = NewRecordFromCache(fi, ce, qq);
                                 hits++;
                             }
@@ -572,8 +569,6 @@ namespace TiefseeFilterApp
                 var toParse = new List<int>();
                 for (int i = 0; i < needParse.Length; i++) if (needParse[i]) toParse.Add(i);
                 mark("建记录");
-                srcTask.Wait();
-                mark("等来源档案");
 
                 var allNewEntries = new ConcurrentBag<CacheEntry>();
                 var pendingCheckpoint = new List<CacheEntry>();
@@ -596,7 +591,7 @@ namespace TiefseeFilterApp
                             // 读不了（被占用等）：有旧缓存就先用旧结果显示，都不写缓存，下次扫描 / 监控再读（审查 D9）
                             Interlocked.Increment(ref readFailed);
                             if (hasOld) { results[idx] = NewRecordFromCache(fi, oldCe, oldCe.qq); }
-                            else results[idx] = NewRecordFromMeta(fi, meta, ResolveSenderQq(fi.FullName, meta.Chunks, qqMap));
+                            else results[idx] = NewRecordFromMeta(fi, meta, ResolveSenderQq(fi.FullName, meta.Chunks, null));
                             Interlocked.Increment(ref _done);
                             return;
                         }
@@ -607,7 +602,7 @@ namespace TiefseeFilterApp
                             if (string.IsNullOrEmpty(meta.Model)) meta.Model = !string.IsNullOrEmpty(oldCe.mdl) ? oldCe.mdl : ExtractOtherAiModel(meta.Prompt);
                         }
 
-                        string qq = ResolveSenderQq(fi.FullName, meta.Chunks, qqMap);
+                        string qq = ResolveSenderQq(fi.FullName, meta.Chunks, null);
                         results[idx] = NewRecordFromMeta(fi, meta, qq);
                         var ce = new CacheEntry
                         {
@@ -647,9 +642,13 @@ namespace TiefseeFilterApp
                     finalList = new List<ImageRecord>(results.Length);
                     for (int i = 0; i < results.Length; i++) if (results[i] != null) finalList.Add(results[i]);
                 }
+                if (aiOnly)
+                    finalList = finalList.Where(r => r != null && !string.Equals(r.source, "none", StringComparison.Ordinal)).ToList();
 
                 mark("去重");
-                ApplySourceArchive(finalList); // 首发者 / 昵称 / 群（档案优先于旧映射）
+                ApplyQqMapSubset(folder, finalList);
+                mark("映射表");
+                ApplySourceArchive(finalList, true); // 首发者 / 昵称 / 群（档案优先于旧映射，仅载入本图库用到的 MD5）
                 mark("来源档案");
                 var byId = new Dictionary<int, ImageRecord>(finalList.Count);
                 foreach (var r in finalList) { r.id = Interlocked.Increment(ref _nextRecordId); byId[r.id] = r; }
@@ -698,14 +697,14 @@ namespace TiefseeFilterApp
 
         private static void ScheduleCompactingGc(int fileCount)
         {
-            if (fileCount < 50000) return;
+            if (fileCount < 50000 && (GC.GetTotalMemory(false) >> 20) < 180) return;
             if ((DateTime.UtcNow - _lastCompactingGc).TotalMinutes < 10 && _lastCompactingGc != DateTime.MinValue) return;
             if (Interlocked.Exchange(ref _gcScheduled, 1) == 1) return;
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try
                 {
-                    Thread.Sleep(20000);
+                    Thread.Sleep(10000);
                     bool busy;
                     lock (_stateLock) { busy = _scanning; }
                     if (busy) return;   // 又开始扫描了：等那次扫描结束再安排

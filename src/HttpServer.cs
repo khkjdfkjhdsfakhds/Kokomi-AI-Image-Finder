@@ -206,7 +206,7 @@ namespace TiefseeFilterApp
                         { "last_folder", _config.last_folder ?? "" }, { "qq_map_path", _config.qq_map_path ?? "" },
                         { "qce_export_dir", _config.qce_export_dir ?? DefaultQceExportsDir }, { "qce_launcher_path", _config.qce_launcher_path ?? "" }, { "qce_dir", _config.qce_dir ?? "" },
                         { "auto_sync_qce", _config.auto_sync_qce }, { "auto_watch_images", _config.auto_watch_images },
-                        { "fast_alpha_only", _config.fast_alpha_only }, { "dedupe_ori_thumb", _config.dedupe_ori_thumb },
+                        { "fast_alpha_only", _config.fast_alpha_only }, { "dedupe_ori_thumb", _config.dedupe_ori_thumb }, { "ai_only", _config.ai_only },
                         { "fav_qqs", favSnap }, { "fav_counts", GetFavCounts() },
                         { "thumb_cache_limit_mb", _config.thumb_cache_limit_mb },
                         { "folder_favs", FolderFavsSnapshot() }, { "first_run", IsFirstRun() }
@@ -277,7 +277,7 @@ namespace TiefseeFilterApp
                             { "deduped", _dedupedCount }, { "stats", _stats }, { "version", _dataVersion }, { "sync_notice", _lastSyncNotice }, { "notice_seq", _syncNoticeSeq },
                             // 前端据此判断后台是否已有该目录的数据（有则打开网页时不重扫），并同步复选框
                             { "folder", _currentFolder ?? "" }, { "recursive", _currentRecursive }, { "stealth", _currentStealth },
-                            { "fast_alpha", _currentFastAlpha }, { "dedupe", _currentDedupe },
+                            { "fast_alpha", _currentFastAlpha }, { "dedupe", _currentDedupe }, { "ai_only", _currentAiOnly },
                             { "scan_error", _scanError ?? "" },
                             { "qq_library", _isQqLibrary },   // 不是 QQ 缓存图库时网页隐藏 QQ 专属功能
                             // 监控造成的变化：前端据此显示「有 N 张新图」提示条，而不是直接重排页面
@@ -482,6 +482,7 @@ namespace TiefseeFilterApp
                     if (body.ContainsKey("auto_watch_images")) { _config.auto_watch_images = GetBodyBool(body, "auto_watch_images", true); UpdateImageWatcher(_currentFolder, _currentRecursive, _config.auto_watch_images); }
                     if (body.ContainsKey("fast_alpha_only")) _config.fast_alpha_only = GetBodyBool(body, "fast_alpha_only", true);
                     if (body.ContainsKey("dedupe_ori_thumb")) _config.dedupe_ori_thumb = GetBodyBool(body, "dedupe_ori_thumb", true);
+                    if (body.ContainsKey("ai_only")) _config.ai_only = GetBodyBool(body, "ai_only", false);
                     if (body.ContainsKey("thumb_cache_limit_mb")) { _config.thumb_cache_limit_mb = Math.Max(0, GetBodyInt(body, "thumb_cache_limit_mb", 2048)); MaybeTrimThumbCache(); }
                     if (body.ContainsKey("sim_index")) { _config.sim_index = GetBodyBool(body, "sim_index", true); if (_config.sim_index) ScheduleSimIndex(2000); else CancelSimIndex(); }
                     SaveConfig();
@@ -529,11 +530,12 @@ namespace TiefseeFilterApp
 #endif
                     if (IsLibraryBeingDeleted(folder)) { SendJson(ns, new Dictionary<string, object> { { "error", "这个图库正在删除，等删除完成再打开。" } }); return; }
                     bool fastAlpha = GetBodyBool(body, "fast_alpha", _config.fast_alpha_only), dedupe = GetBodyBool(body, "dedupe", _config.dedupe_ori_thumb);
+                    bool aiOnly = GetBodyBool(body, "ai_only", _config.ai_only);
                     bool recursive = GetBodyBool(body, "recursive", true), stealth = GetBodyBool(body, "stealth", true);
-                    _config.last_folder = folder; _config.fast_alpha_only = fastAlpha; _config.dedupe_ori_thumb = dedupe;
+                    _config.last_folder = folder; _config.fast_alpha_only = fastAlpha; _config.dedupe_ori_thumb = dedupe; _config.ai_only = aiOnly;
                     _config.last_recursive = recursive; _config.last_stealth = stealth;
                     SaveConfig();
-                    StartScan(folder, recursive, stealth, fastAlpha, dedupe);
+                    StartScan(folder, recursive, stealth, fastAlpha, dedupe, aiOnly);
                     AutoAddLibrary(folder); // 扫描过的图库自动加入「已有图库」（v2.4）
                     SendJson(ns, new Dictionary<string, object> { { "ok", true }, { "folder", folder }, { "folder_favs", FolderFavsSnapshot() } });
                     return;
