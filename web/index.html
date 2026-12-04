@@ -1611,10 +1611,11 @@ async function guideGo(step) {
     if (!guide.qceDir) guide.step = 'qce-intro';
   }
   if (step === 'qq' && !guide.roots) {
-    guideSet(ico('chat') + 'QQ 聊天图片', `<div class='dhint'>${isMac ? "正在检查 macOS QQ 容器和常见 Tencent Files 位置…" : "正在查找这台电脑上 QQ 保存聊天图片的位置…（找不到时会搜一遍各个磁盘，最多十几秒）"}</div>`, `<button onclick='guideGo("start")'>上一步</button>`);
+    guideSet(ico('chat') + 'QQ 聊天图片', `<div class='dhint'>${isMac ? "正在检查 macOS QQ 容器和常见 QQ 数据位置…" : "正在查找这台电脑上 QQ 保存聊天图片的位置…（找不到时会搜一遍各个磁盘，最多十几秒）"}</div>`, `<button onclick='guideGo("start")'>上一步</button>`);
     const r = await api('/api/qq_detect');
     if (guide.step !== 'qq') return;
     guide.roots = r && !r.error ? (r.roots || []) : [];
+    guide.qqPermissionDenied = r?.permission_denied === true;
     if (r && r.error) toast('查找失败：' + r.error, 'err');
     if (!guide.root && guide.roots.length) guide.root = guide.roots[0];
   }
@@ -1722,15 +1723,22 @@ function renderGuide() {
   }
   if (g.step === 'qq') {
     const roots = g.roots || [];
+    const macPath = '<code>~/Library/Containers/com.tencent.qq/Data</code>';
+    const permissionHelp = isMac && g.qqPermissionDenied
+      ? `<div class='guide-tip'>macOS 权限阻止读取 QQ 容器 ${macPath}。请在系统设置的「隐私与安全性 → 完全磁盘访问权限」中添加并开启「扣扣米原图检索器」，然后退出并重新打开应用。</div>
+         <div><button id='qqFullDiskAccess' onclick='guideOpenFullDiskAccess()'>打开完全磁盘访问权限设置</button></div>`
+      : '';
     if (!roots.length) {
+      const manualHelp = isMac
+        ? `Mac 版 QQ 的数据通常在 ${macPath}。也可以手动选择同步到 Mac 的 QQ 数据文件夹。`
+        : '请手动选一下：打开 QQ → 左下角「≡」→ 设置 → 存储管理，能看到聊天记录的保存位置。选那个文件夹（名字通常叫「Tencent Files」；选它里面以 QQ 号命名的文件夹也可以）。';
       guideSet(ico('chat') + 'QQ 聊天图片',
-        `<div>没有自动找到 QQ 保存聊天图片的文件夹。</div>
-         <div class='guide-tip'>请手动选一下：打开 QQ → 左下角「≡」→ 设置 → 存储管理，能看到聊天记录的保存位置。选那个文件夹（名字通常叫「Tencent Files」；选它里面以 QQ 号命名的文件夹也可以）。</div>`,
+        permissionHelp || `<div>没有自动找到 QQ 保存聊天图片的文件夹。</div><div class='guide-tip'>${manualHelp}</div>`,
         `<button onclick='guideGo("start")'>上一步</button><button class='primary' onclick='guidePickQqRoot()'>${ico('folder-open', 'sm')}手动选择…</button>`);
       return;
     }
     guideSet(ico('chat') + 'QQ 聊天图片',
-      `<div>找到了 QQ 保存聊天图片的文件夹${roots.length > 1 ? '（找到好几个，选要用的那个）' : ''}，是这个吗？</div>
+      `${permissionHelp}<div>找到了 QQ 保存聊天图片的文件夹${roots.length > 1 ? '（找到好几个，选要用的那个）' : ''}，是这个吗？</div>
        <div class='guide-list'>${roots.map((r, i) => `<label class='guide-opt ${g.root === r ? 'on' : ''}'><input type='radio' name='gRoot' ${g.root === r ? 'checked' : ''} onchange='guide.root = guide.roots[${i}]; renderGuide()'><div><div class='go-main'>${esc(r.root)}</div><div class='go-sub'>${esc(r.how)} · ${r.accounts.length} 个 QQ 号有聊天图片</div></div></label>`).join('')}</div>`,
       `<button onclick='guideGo("start")'>上一步</button><button onclick='guidePickQqRoot()'>${ico('folder-open', 'sm')}不是，我自己找…</button><button class='primary' onclick='guideGo("qq-account")' ${g.root ? '' : 'disabled'}>是这个，下一步</button>`);
     return;
@@ -1776,6 +1784,10 @@ async function guideUseQce(c) {
   guide.qceFind = null; // 下次打开引导重新检测
   await refreshQceStatus(); // 拿到「自动开关」是否打开，决定显示哪一套用法
   guideGo('qce-howto');
+}
+async function guideOpenFullDiskAccess() {
+  const r = await api('/api/qq_open_full_disk_access', {});
+  if (r.error) toast(r.error, 'err');
 }
 async function guidePickQqRoot() {
   const r = await api('/api/qq_pick_root', { initial_dir: guide.root ? guide.root.root : '' });

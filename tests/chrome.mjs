@@ -14,13 +14,13 @@ export async function until(check, label, timeout = 15000) {
   throw new Error('Timed out waiting for ' + label);
 }
 
-export async function withChrome(profile, visit) {
+export async function withChrome(profile, visit, extraArgs = []) {
   const executable = process.env.KOKOMI_CHROME ||
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
   await access(executable);
   const browser = spawn(executable, ['--headless=new', '--disable-gpu', '--no-first-run',
     '--disable-background-networking', '--no-default-browser-check', '--remote-debugging-port=0',
-    '--user-data-dir=' + profile, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    '--user-data-dir=' + profile, ...extraArgs, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
   const exit = once(browser, 'exit');
   let stderr = '';
   browser.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4000); });

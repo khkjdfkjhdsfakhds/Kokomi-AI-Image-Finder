@@ -1,0 +1,137 @@
+#if KOKOMI_HOST_TESTING
+import AppKit
+import Darwin
+import WebKit
+
+/// Local file protocol for tests of the real signed host. See docs/macos.md.
+@MainActor
+final class HostTestDriver {
+    private let directory: URL
+    private let statusMenu: NSMenu
+    private var timer: Timer?
+    private let pid = ProcessInfo.processInfo.processIdentifier
+    private var busy = false
+
+    init?(arguments: [String], home: URL, data: URL, statusMenu: NSMenu) {
+        let home = home.resolvingSymlinksInPath()
+        let data = data.resolvingSymlinksInPath()
+        let explicitData = arguments.filter { $0.lowercased().hasPrefix("--data-dir=") }
+        let explicitPort = arguments.filter { $0.lowercased().hasPrefix("--port=") }
+        guard arguments.contains("--host-test"), arguments.contains("--dev"),
+              explicitPort == ["--port=0"], explicitData.count == 1,
+              home.deletingLastPathComponent().path == URL(fileURLWithPath: "/tmp").resolvingSymlinksInPath().path,
+              home.lastPathComponent.hasPrefix("kokomi-app-"),
+              data.deletingLastPathComponent().path == home.path,
+              let attributes = try? FileManager.default.attributesOfItem(atPath: home.path),
+              (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
+              (attributes[.posixPermissions] as? NSNumber)?.intValue == 0o700 else { return nil }
+
+        self.statusMenu = statusMenu
+        directory = data.appendingPathComponent("host-test")
+        do {
+            let files = FileManager.default
+            try files.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let attributes = try files.attributesOfItem(atPath: directory.path)
+            guard attributes[.type] as? FileAttributeType == .typeDirectory,
+                  (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
+                  (attributes[.posixPermissions] as? NSNumber)?.intValue == 0o700 else { return nil }
+        } catch { return nil }
+
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.poll() }
+        }
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    deinit { timer?.invalidate() }
+
+    weak var window: NSWindow?
+    weak var webView: WKWebView?
+
+    private func poll() {
+        let inbox = directory.appendingPathComponent("request.json")
+        guard !busy, let input = try? Data(contentsOf: inbox),
+              let request = (try? JSONSerialization.jsonObject(with: input)) as? [String: Any],
+              let id = request["id"] as? String, let op = request["op"] as? String else { return }
+        try? FileManager.default.removeItem(at: inbox)
+        guard (request["pid"] as? Int32) == pid else { return }
+        busy = true
+        switch op {
+        case "state":
+            let frame = window?.frame ?? .zero
+            reply(id, [
+                "pid": pid,
+                "regular": NSApp.activationPolicy() == .regular,
+                "active": NSApp.isActive,
+                "visible": window?.isVisible ?? false,
+                "resizable": window?.styleMask.contains(.resizable) ?? false,
+                "frame": [frame.origin.x, frame.origin.y, frame.width, frame.height],
+                "url": webView?.url?.absoluteString ?? "",
+                "statusMenu": statusMenu.items.filter { !$0.isSeparatorItem }.map(\.title),
+                "mainMenu": NSApp.mainMenu?.items.compactMap { item in
+                    item.submenu.map { menu in
+                        ["title": menu.title, "shortcuts": menu.items.compactMap { item -> [String: String]? in
+                            guard !item.keyEquivalent.isEmpty, let action = item.action,
+                                  item.keyEquivalentModifierMask == .command else { return nil }
+                            return ["key": item.keyEquivalent, "action": NSStringFromSelector(action)]
+                        }]
+                    }
+                } ?? []
+            ])
+        case "javascript":
+            guard let view = webView, let body = request["body"] as? String else {
+                reply(id, error: "No WebKit window"); return
+            }
+            view.callAsyncJavaScript(body, arguments: [:], in: nil, in: .page) { [weak self] result in
+                switch result {
+                case .success(let value): self?.reply(id, value)
+                case .failure(let error): self?.reply(id, error: error.localizedDescription)
+                }
+            }
+        case "frame":
+            guard let window, let frame = request["frame"] as? [Double], frame.count == 4 else {
+                reply(id, error: "No window or invalid frame"); return
+            }
+            window.setFrame(NSRect(x: frame[0], y: frame[1], width: frame[2], height: frame[3]), display: true)
+            reply(id)
+        case "close":
+            window?.performClose(nil)
+            reply(id)
+        case "focus":
+            NSApp.activate()
+            window?.makeKeyAndOrderFront(nil)
+            reply(id)
+        case "status":
+            guard let selector = request["action"] as? String,
+                  let index = statusMenu.items.firstIndex(where: { $0.action.map(NSStringFromSelector) == selector }) else {
+                reply(id, error: "Unknown status menu action"); return
+            }
+            reply(id)
+            statusMenu.performActionForItem(at: index)
+        case "key":
+            let keyCodes: [String: UInt16] = ["a": 0, "z": 6, "q": 12, "w": 13, "r": 15]
+            guard let window, let key = request["key"] as? String, let code = keyCodes[key],
+                  let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                                               timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                               context: nil, characters: key, charactersIgnoringModifiers: key,
+                                               isARepeat: false, keyCode: code) else {
+                reply(id, error: "Unsupported test key"); return
+            }
+            // Set the app-local key window without making this fixture the frontmost application.
+            window.makeKey()
+            reply(id, NSApp.mainMenu?.performKeyEquivalent(with: event) ?? false)
+        default:
+            reply(id, error: "Unknown host test operation")
+        }
+    }
+
+    private func reply(_ id: String, _ value: Any? = nil, error: String? = nil) {
+        defer { busy = false }
+        let response: [String: Any] = ["id": id, "value": value ?? NSNull(), "error": error as Any? ?? NSNull()]
+        if let output = try? JSONSerialization.data(withJSONObject: response, options: []) {
+            try? output.write(to: directory.appendingPathComponent("response.json"), options: .atomic)
+        }
+    }
+}
+#endif
