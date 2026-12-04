@@ -127,10 +127,49 @@ namespace TiefseeFilterApp
                 rec.sender_qq = lib.sender_qq; rec.sender_name = lib.sender_name; rec.group_id = lib.group_id; rec.source_kind = lib.source_kind;
             }
             rec.id = System.Threading.Interlocked.Increment(ref _nextRecordId);
+            RegisterDropRecord(rec, md5, untomato);
+            var res = DropResult(rec);
+            if (lib != null) res["library_id"] = lib.id;
+            LogInfo("拖入图片查看元数据：" + displayName + "（" + length + " 字节，来源 " + rec.source + (untomato ? "，解除了小番茄混淆" : "") + (lib != null ? "，图库里有同一张" : "") + "）");
+            return res;
+        }
 
+        /// <summary>
+        /// 拖入查看的图「手动解混淆」（自动没认出来的）：不判断像不像混淆图，按更平滑的方向直接还原，
+        /// 存成 PNG 后从它身上重新读元数据（NAI 隐写会跟着回来），作为一条新的拖入记录返回（原来那条不动，网页可以切回去）。
+        /// </summary>
+        private static Dictionary<string, object> ForceUntomatoDrop(ImageRecord rec)
+        {
+            if (rec == null || rec.origin_tag != "drop" || !File.Exists(rec.path)) return new Dictionary<string, object> { { "error", "这张拖入的图已经不在了，请重新拖进来" } };
+            int w, h; bool alpha; string why;
+            int[] px = LoadArgbPixels(rec.path, false, out w, out h, out alpha, out why);
+            if (px == null) return new Dictionary<string, object> { { "error", "没法解混淆：" + why } };
+            int dir; double ratio; string detail;
+            int[] outPx = ForceTomatoPixels(px, w, h, out dir, out ratio, out detail);
+            string md5 = string.IsNullOrEmpty(rec.md5) ? Guid.NewGuid().ToString("N") : rec.md5;
+            string outFile = Path.Combine(DropDir, "drop_" + md5 + "_manual" + dir + ".png");
+            try { SaveArgbPng(outPx, w, h, alpha, outFile); }
+            catch (Exception ex) { return new Dictionary<string, object> { { "error", "保存还原图失败：" + ex.Message } }; }
+            MetaResult meta = ClassifyMetadata(outFile, true, false);
+            var nrec = NewRecordFromMeta(new FileInfo(outFile), meta, "");
+            string stem = Path.GetFileNameWithoutExtension(rec.name ?? "");
+            nrec.name = (string.IsNullOrEmpty(stem) ? "拖入的图片" : stem) + "_已还原.png";
+            nrec.md5 = rec.md5; nrec.origin_tag = "drop";
+            nrec.sender_qq = rec.sender_qq; nrec.sender_name = rec.sender_name; nrec.group_id = rec.group_id; nrec.source_kind = rec.source_kind;
+            nrec.id = System.Threading.Interlocked.Increment(ref _nextRecordId);
+            RegisterDropRecord(nrec, rec.md5, true);
+            LogInfo("拖入图片手动解混淆：" + nrec.name + "（" + detail + "，平滑度 " + ratio.ToString("0.00") + "，来源 " + nrec.source + "）");
+            var res = DropResult(nrec);
+            res["ratio"] = Math.Round(ratio, 2);
+            if (ratio > 1.1) res["warn"] = "解出来不太像原图：这张图可能不是小番茄混淆图，或者被 QQ 缩小 / 压缩过，没法还原。可以点「撤销解混淆」切回原图。";
+            return res;
+        }
+
+        private static void RegisterDropRecord(ImageRecord rec, string md5, bool untomato)
+        {
             lock (_dropLock)
             {
-                _dropRecords[rec.id] = rec; _dropOrder.Add(rec.id); _dropByMd5[md5] = rec.id;
+                _dropRecords[rec.id] = rec; _dropOrder.Add(rec.id); if (!string.IsNullOrEmpty(md5)) _dropByMd5[md5] = rec.id;
                 if (untomato) _dropUntomato.Add(rec.id);
                 while (_dropOrder.Count > MaxDropRecords)
                 {
@@ -144,10 +183,6 @@ namespace TiefseeFilterApp
                     }
                 }
             }
-            var res = DropResult(rec);
-            if (lib != null) res["library_id"] = lib.id;
-            LogInfo("拖入图片查看元数据：" + displayName + "（" + length + " 字节，来源 " + rec.source + (untomato ? "，解除了小番茄混淆" : "") + (lib != null ? "，图库里有同一张" : "") + "）");
-            return res;
         }
 
         private static Dictionary<string, object> DropResult(ImageRecord r)

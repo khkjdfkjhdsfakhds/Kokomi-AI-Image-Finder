@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.Drawing;
@@ -182,8 +182,38 @@ namespace TiefseeFilterApp
         }
 
         /// <summary>判断这些像素是不是小番茄混淆过的；是的话返回还原后的像素，不是返回 null。</summary>
-        private static int[] DetectTomatoPixels(int[] px, int w, int h, out string detail)
+        private static int[] DetectTomatoPixels(int[] px, int w, int h, out string detail) { int dir; return DetectTomatoPixels(px, w, h, out detail, out dir); }
+
+        /// <summary>
+        /// 手动解混淆：不判断像不像混淆图，直接按更平滑的方向还原。dir：1 = 还原方向，2 = 反方向；
+        /// ratio = 还原后 / 原图 的相邻像素差（真正的混淆图一般 0.6~0.8，压得很厉害的 JPEG 混淆图约 0.95 也能还原；超过 1.1 = 还原后反而更乱，说明这张图没法这样还原）。
+        /// </summary>
+        private static int[] ForceTomatoPixels(int[] px, int w, int h, out int dir, out double ratio, out string detail)
         {
+            double dIn = Math.Max(0.01, NeighborDiff(px, w, h));
+            int[] curve = GilbertCurve(w, h);
+            int[] outPx = new int[px.Length];
+            TomatoPermute(px, outPx, curve, false);
+            double dEnc = NeighborDiff(outPx, w, h);
+            TomatoPermute(px, outPx, curve, true);
+            double dDec = NeighborDiff(outPx, w, h);
+            if (dEnc < dDec * 0.95) { dir = 2; TomatoPermute(px, outPx, curve, false); ratio = dEnc / dIn; }
+            else { dir = 1; ratio = dDec / dIn; }
+            detail = w + "×" + h + "，相邻像素差 原图 " + dIn.ToString("0.0") + " / 还原方向 " + dDec.ToString("0.0") + " / 反方向 " + dEnc.ToString("0.0") + "（手动）";
+            return outPx;
+        }
+
+        /// <summary>按记下的方向直接还原（dir：1 = 还原方向，2 = 反方向）。</summary>
+        private static int[] ApplyTomatoDir(int[] px, int w, int h, int dir)
+        {
+            int[] outPx = new int[px.Length];
+            TomatoPermute(px, outPx, GilbertCurve(w, h), dir != 2);
+            return outPx;
+        }
+
+        private static int[] DetectTomatoPixels(int[] px, int w, int h, out string detail, out int dir)
+        {
+            dir = 0;
             double dIn = NeighborDiff(px, w, h);
             if (dIn < 1.5) { detail = "纯色图（" + dIn.ToString("0.0") + "）"; return null; }
             // 实测：Gilbert 曲线会把一段段像素保持在一起，所以打乱后的图并不完全是噪点（插画约 ×1.5 粗糙）。
@@ -198,8 +228,8 @@ namespace TiefseeFilterApp
             bool decOk = dDec < dIn * 0.85 && dDec < dEnc * 0.85, encOk = !decOk && dEnc < dIn * 0.85 && dEnc < dDec * 0.85;
             detail = w + "×" + h + "，相邻像素差 原图 " + dIn.ToString("0.0") + " / 还原方向 " + dDec.ToString("0.0") + " / 反方向 " + dEnc.ToString("0.0");
             if (!decOk && !encOk) return null;
-            if (decOk) TomatoPermute(px, outPx, curve, true); // 缓冲区里现在是反方向的结果：重新算一遍还原方向
-            else detail += "（按反方向还原）";
+            if (decOk) { TomatoPermute(px, outPx, curve, true); dir = 1; } // 缓冲区里现在是反方向的结果：重新算一遍还原方向
+            else { detail += "（按反方向还原）"; dir = 2; }
             return outPx;
         }
 

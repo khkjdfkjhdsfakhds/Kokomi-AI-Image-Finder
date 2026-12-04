@@ -431,16 +431,22 @@ namespace TiefseeFilterApp
                     var crec = GetRecordById(GetBodyInt(body, "id", -1));
                     if (crec != null && IsTomatoRecord(crec))
                     {
-                        // 本身就是混淆图：复制图片 = 复制还原后的图；复制混淆图 = 原文件照原样复制（不再混淆一遍）
-                        if (path == "/api/copy_tomato") { SendJson(ns, CopyImageToClipboard(crec)); return; }
+                        // 本身就是混淆图：复制图片 = 复制还原后的图；复制混淆图 = 把还原后的图重新混淆成 PNG
+                        // （不再直接复制原文件：显示的这份可能被 QQ 缩小过，别人拿到也还原不了）
                         string rf = WriteTomatoRestoredFile(crec);
-                        if (rf != null) { SendJson(ns, CopyImageToClipboard(new ImageRecord { id = crec.id, path = rf, name = Path.GetFileName(rf) })); return; }
+                        if (rf != null)
+                        {
+                            var rrec = new ImageRecord { id = crec.id, path = rf, name = path == "/api/copy_tomato" ? crec.name : Path.GetFileName(rf) };
+                            SendJson(ns, path == "/api/copy_tomato" ? CopyTomatoToClipboard(rrec) : CopyImageToClipboard(rrec));
+                            return;
+                        }
                     }
                     SendJson(ns, path == "/api/copy_image" ? CopyImageToClipboard(crec) : CopyTomatoToClipboard(crec));
                     return;
                 }
                 if (path == "/api/tomato_flags") { SendJson(ns, GetTomatoFlags(GetBodyIntList(body, "ids"))); return; }
                 if (path == "/api/tomato_mark") { SendJson(ns, MarkTomato(GetRecordById(GetBodyInt(body, "id", -1)), GetBodyBool(body, "tomato", false))); return; }
+                if (path == "/api/drop_untomato") { SendJson(ns, ForceUntomatoDrop(GetRecordById(GetBodyInt(body, "id", -1)))); return; } // 拖入的图手动解混淆
                 if (path == "/api/scan")
                 {
                     string folder = GetBodyStr(body, "folder", "").Trim();
