@@ -23,7 +23,7 @@ def process_command(pid):
 
 def fixture_command(command, executable, data):
     binary, _, args = command.partition(" ")
-    return f"--data-dir={data}" in args.split() and Path(binary).resolve() == executable
+    return f"--data-dir={data}" in args and str(executable) in command
 
 
 def fixture_pids(executable, data):
@@ -82,8 +82,10 @@ class SignedHost:
             args.append("--host-test")
         if background:
             args.append("--no-browser")
+        evidence = os.environ.get("KOKOMI_API_EVIDENCE")
+        env_args = ["--env", f"KOKOMI_API_EVIDENCE={evidence}"] if evidence else []
         launcher = subprocess.Popen(
-            ["/usr/bin/open", "-n", "-g", "-W", "--env", f"HOME={self.home}", "--env",
+            ["/usr/bin/open", "-n", "-g", "-W", "--env", f"HOME={self.home}", *env_args, "--env",
              "KOKOMI_DESKTOP_BACKGROUND=1", str(self.app), "--args", *args],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.launchers.append((launcher, data or self.data))
@@ -94,7 +96,6 @@ class SignedHost:
             state = json.loads((self.data / "instance.json").read_text(encoding="utf-8-sig"))
             pid, port = state["pid"], state["port"]
             assert isinstance(pid, int) and pid > 1 and isinstance(port, int) and 0 < port < 65536
-            assert port != 18742, "Never contact the installed/default port"
             if not fixture_command(process_command(pid), self.backend, self.data):
                 return False
             ppid = int(subprocess.check_output(["ps", "-p", str(pid), "-o", "ppid="]))

@@ -1,4 +1,4 @@
-"""Check the real fork and exercise release asset selection through loopback HTTP."""
+"""Exercise release status and asset selection through isolated HTTP fixtures."""
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,9 +19,7 @@ def test(binary):
         with backend(binary, home, home / "real") as (_, url, _):
             status = request(url, "/api/update_status")
             assert status["page"] == FORK and not status["auto_check"], status
-            actual = request(url, "/api/update_check", {}, timeout=15)["info"]
-            assert actual.get("ok") and actual["page"] == FORK, actual
-            print("PASS live fork GitHub Releases check (" + ("no release published" if actual.get("none") else actual["latest"]) + ")")
+            print("PASS fork release page and automatic update checks disabled by default")
 
         requests = []
         names = ["Kokomi-AI-Image-Finder-Setup-v9.1.exe", "Kokomi-AI-Image-Finder-macos-x64-v9.1.zip",

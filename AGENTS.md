@@ -18,6 +18,7 @@ Keep portable C# business logic in `src/` and `web/index.html` closely aligned w
 
 - Build the signed app with `./scripts/build-macos.sh`. Output is `dist/Kokomi-AI-Image-Finder.app`.
 - Run the complete synthetic HTTP, native and browser verification with `./scripts/verify-macos.sh`. Completion requires a signed bundle launch, healthy backend, clean quit and complete HTTP route coverage.
+- The full verification run builds only in a private `/tmp` directory, uses synthetic QQ/QCE trees and an ephemeral loopback QCE service, and includes the signed WebKit QCE flow. Fixture processes may be signaled only after their executable and explicit `--data-dir` match the fixture.
 - Check inline JavaScript with `python3 scripts/check-web-js.py`.
 - For installation, CLI flags, and verification commands, read [docs/macos.md](docs/macos.md). Use its signed host test entry point for embedded WebKit and Launch Services changes.
 

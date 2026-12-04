@@ -64,6 +64,7 @@ namespace TiefseeFilterApp
                         string path = rawUrl, query = "";
                         int qIdx = rawUrl.IndexOf('?');
                         if (qIdx >= 0) { path = rawUrl.Substring(0, qIdx); query = rawUrl.Substring(qIdx + 1); }
+                        RecordVerificationRoute(path);
                         // 先做安全检查再读请求体（审查 H4）
                         string reject = CheckRequestAllowed(method, path, headers);
                         if (reject != null) { SendStatus(ns, 403, reject); return; }
@@ -109,6 +110,20 @@ namespace TiefseeFilterApp
                     if (!IsClientDisconnect(ex)) LogError("处理 HTTP 请求出错", ex); // 浏览器中途断开连接属正常现象，不记
                 }
             }
+        }
+
+        private static readonly object VerificationRouteLock = new object();
+
+        private static void RecordVerificationRoute(string path)
+        {
+            string evidence = Environment.GetEnvironmentVariable("KOKOMI_API_EVIDENCE");
+            if (string.IsNullOrEmpty(evidence) || !path.StartsWith("/api/", StringComparison.Ordinal)) return;
+            try
+            {
+                lock (VerificationRouteLock)
+                    File.AppendAllText(evidence, path + Environment.NewLine, Encoding.UTF8);
+            }
+            catch { }
         }
 
         /// <summary>是否只是浏览器断开了连接（写回应时网络出错），而不是文件读写等业务异常。</summary>

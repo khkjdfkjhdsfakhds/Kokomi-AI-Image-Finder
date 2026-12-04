@@ -47,9 +47,7 @@ def start(binary, home, data, port=0, env=None, args=()):
     config = test_data / "tiefsee_filter_config.json"
     if not config.exists():
         config.write_text(json.dumps({"auto_check_update": False}))
-    command = [str(binary), "--no-browser", f"--port={port}", *args]
-    if data is not None:
-        command.append(f"--data-dir={data}")
+    command = [str(binary), "--no-browser", f"--port={port}", f"--data-dir={test_data}", *args]
     return subprocess.Popen(command, cwd=home, env={**os.environ, "HOME": str(home), **(env or {})},
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
@@ -72,9 +70,25 @@ def backend(binary, home, data, port=0, env=None, args=()):
         yield process, url, actual
     finally:
         if process.poll() is None:
+            command = subprocess.check_output(["ps", "-ww", "-p", str(process.pid), "-o", "command="], text=True)
+            if not fixture_command(command, binary.resolve(), actual):
+                raise AssertionError("Refusing to signal a process outside this backend fixture")
             process.terminate()
         stdout, stderr = process.communicate(timeout=12)
         assert process.returncode == 0, (process.returncode, stdout, stderr)
+
+
+def fixture_command(command, executable, data):
+    return str(executable.resolve()) in command and f"--data-dir={data}" in command
+
+
+def signal_backend(process, binary, data, number):
+    if process.poll() is not None:
+        return
+    command = subprocess.check_output(["ps", "-ww", "-p", str(process.pid), "-o", "command="], text=True)
+    if not fixture_command(command, binary, data):
+        raise AssertionError("Refusing to signal a process outside this backend fixture")
+    process.send_signal(number)
 
 
 def test(binary):
@@ -83,10 +97,7 @@ def test(binary):
         home = Path(tmp)
         data = home / "数据 state"
         with socket.socket() as occupied:
-            try:
-                occupied.bind(("127.0.0.1", 18742))
-            except OSError:
-                occupied.bind(("127.0.0.1", 0))
+            occupied.bind(("127.0.0.1", 0))
             occupied.listen()
             blocked = occupied.getsockname()[1]
             with backend(binary, home, data, blocked) as (process, url, _):
@@ -117,7 +128,7 @@ def test(binary):
 
         with backend(binary, home, None) as (process, url, default):
             assert request(url, "/api/config")["data_dir"] == str(default.resolve())
-            process.send_signal(signal.SIGTERM)
+            signal_backend(process, binary, default, signal.SIGTERM)
             assert process.wait(timeout=12) == 0
             assert not (default / "instance.json").exists()
             print("PASS Application Support default and clean SIGTERM")

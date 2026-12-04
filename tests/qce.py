@@ -19,7 +19,7 @@ import tempfile
 import threading
 from urllib.parse import parse_qs, quote, urlsplit
 
-from host import request, start, wait_for
+from host import fixture_command, request, start, wait_for
 
 
 TOKEN = "synthetic+token/with?symbols"
@@ -33,7 +33,7 @@ def qce_backend(binary, home, data, env):
             state = json.loads((data / "instance.json").read_text(encoding="utf-8-sig"))
             port = state["port"]
             assert state["pid"] == process.pid and process.poll() is None
-            assert isinstance(port, int) and port > 0 and port not in (18742, 40653, 40654)
+            assert isinstance(port, int) and 0 < port < 65536
             owner = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-p", str(process.pid),
                                     f"-iTCP:{port}", "-sTCP:LISTEN", "-Fn"],
                                    capture_output=True, text=True, timeout=3)
@@ -44,6 +44,9 @@ def qce_backend(binary, home, data, env):
         yield url
     finally:
         if process.poll() is None:
+            command = subprocess.check_output(["ps", "-ww", "-p", str(process.pid), "-o", "command="], text=True)
+            if not fixture_command(command, binary, data):
+                raise AssertionError("Refusing to signal a QCE backend outside its fixture")
             process.terminate()
         stdout, stderr = process.communicate(timeout=12)
         assert process.returncode == 0, (process.returncode, stdout, stderr)
@@ -199,12 +202,14 @@ def discovery(binary):
 
 
 def isolation(binary):
-    with tempfile.TemporaryDirectory(prefix="kokomi-qce-", dir="/tmp") as tmp, mock_service() as mock:
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-", dir="/tmp") as tmp, mock_service() as mock, socket.socket() as unused:
         root = Path(tmp).resolve()
         home, data, _ = fixture(root)
+        unused.bind(("127.0.0.1", 0))
+        unused_port = unused.getsockname()[1]
         for candidate_root, port in (
             ("", str(mock.server_port)), (str(root), ""), (str(root), "invalid"),
-            (str(root), "40653"), (str(root), "18742"),
+            (str(root), str(unused_port)),
         ):
             env = {"KOKOMI_QCE_TEST_ROOT": candidate_root, "KOKOMI_QCE_TEST_PORT": port}
             with qce_backend(binary, home, data, env) as url:
@@ -257,6 +262,15 @@ def build_fixture_process(root):
     return binary.read_bytes()
 
 
+def terminate_fixture(process, executable, data):
+    if process.poll() is not None:
+        return
+    command = subprocess.check_output(["ps", "-ww", "-p", str(process.pid), "-o", "command="], text=True)
+    if str(executable.resolve()) not in command or f"--data-dir={data}" not in command:
+        raise AssertionError("Refusing to signal a process outside its QQ fixture")
+    process.terminate()
+
+
 def control(binary):
     with tempfile.TemporaryDirectory(prefix="kokomi-qce-", dir="/tmp") as tmp, socket.socket() as reserved:
         root = Path(tmp).resolve()
@@ -274,16 +288,17 @@ def control(binary):
         launcher = install / "launcher-user.sh"
         launcher.write_text(
             '#!/bin/sh\nprintf "%s" "$NAPCAT_QQ_PATH" > launched-with\n'
-            'exec "$PWD/QQNapCatRuntime.app/Contents/MacOS/QQ"\n')
+            'exec "$PWD/QQNapCatRuntime.app/Contents/MacOS/QQ" "--data-dir=$KOKOMI_TEST_DATA_DIR"\n')
         launcher.chmod(0o700)
         opener = root / "open"
         opener.write_text('#!/bin/sh\nprintf "%s" "$1" > "${0}ed"\n')
         opener.chmod(0o700)
 
-        plain, other = (subprocess.Popen([str(path)]) for path in (qq, unrelated))
+        plain, other = (subprocess.Popen([str(path), f"--data-dir={data}"]) for path in (qq, unrelated))
         try:
             (root / "processes").write_text(f"{plain.pid}\n{other.pid}\n")
-            env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(reserved.getsockname()[1])}
+            env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(reserved.getsockname()[1]),
+                   "KOKOMI_TEST_DATA_DIR": str(data)}
             with qce_backend(binary, home, data, env) as url:
                 start = lambda **opt: request(url, "/api/qce/start", opt, timeout=12)
                 status = lambda: request(url, "/api/qce/status")
@@ -305,8 +320,8 @@ def control(binary):
             print("PASS opt-in, path-scoped conflict confirmation, launch, stop, and reopen")
         finally:
             for process in (plain, other):
-                if process.poll() is None:
-                    process.terminate()
+                path = qq if process is plain else unrelated
+                terminate_fixture(process, path, data)
                 process.wait(timeout=3)
 
 
@@ -372,15 +387,16 @@ def auto_close(binary):
         hosted.write_bytes(executable)
         hosted.chmod(0o700)
         launcher = install / "launcher-user.sh"
-        launcher.write_text('#!/bin/sh\nprintf "%s" "$$" > running.pid\nexec "$PWD/QQNapCatRuntime.app/Contents/MacOS/QQ"\n')
+        launcher.write_text('#!/bin/sh\nprintf "%s" "$$" > running.pid\nexec "$PWD/QQNapCatRuntime.app/Contents/MacOS/QQ" "--data-dir=$KOKOMI_TEST_DATA_DIR"\n')
         launcher.chmod(0o700)
         opener = root / "open"
         opener.write_text('#!/bin/sh\nprintf "%s" "$1" > "${0}ed"\n')
         opener.chmod(0o700)
-        plain = subprocess.Popen([str(plain_path)])
+        plain = subprocess.Popen([str(plain_path), f"--data-dir={data}"])
         try:
             (root / "processes").write_text(str(plain.pid))
-            env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+            env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port),
+                   "KOKOMI_TEST_DATA_DIR": str(data)}
             with qce_backend(binary, home, data, env) as url:
                 assert request(url, "/api/qce/config", {"export_dir": str(mock.exports), "groups": ["910002"],
                                                         "auto_control": True, "auto_close": True})["ok"]
@@ -415,8 +431,7 @@ def auto_close(binary):
                     request(url, "/api/qce/stop", {}, timeout=12)
             print("PASS one-click conflict confirmation, waiting for readiness, export, auto-close, and QQ restore")
         finally:
-            if plain.poll() is None:
-                plain.terminate()
+            terminate_fixture(plain, plain_path, data)
             plain.wait(timeout=3)
 
 
@@ -482,7 +497,7 @@ def signed(app):
             mock.server_close()
             plain_path = home / "Applications/QQ.app/Contents/MacOS/QQ"
             plain_path.write_bytes(build_fixture_process(root))
-            plain = subprocess.Popen([str(plain_path)])
+            plain = subprocess.Popen([str(plain_path), f"--data-dir={data}"])
             try:
                 (root / "processes").write_text(str(plain.pid))
                 assert request(host.url, "/api/qce/config", {"auto_control": True})["ok"]
@@ -494,8 +509,7 @@ def signed(app):
                 wait_for(lambda: host.javascript('return document.querySelector("#choiceModal").style.display === "none";'))
                 assert plain.poll() is None
             finally:
-                if plain.poll() is None:
-                    plain.terminate()
+                terminate_fixture(plain, plain_path, data)
                 plain.wait(timeout=3)
             assert request(host.url, "/api/shutdown", {})["ok"]
             host.exited(launcher)

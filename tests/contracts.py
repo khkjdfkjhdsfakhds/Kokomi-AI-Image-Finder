@@ -47,13 +47,19 @@ def test(binary):
             exports = home / "exports"
             exports.mkdir()
             assert request(url, "/api/qce/config", {"export_dir": str(exports)})["ok"]
-            assert request(url, "/api/qce/find")["edition"] == "manual"
-            assert request(url, "/api/qce/detect", {})["configured"]
-            assert not request(url, "/api/qce/groups")["api_up"]
+            found = request(url, "/api/qce/find")
+            assert found["ok"] and found["candidates"] == [] and found["current"] == "", found
+            detected = request(url, "/api/qce/detect", {})
+            assert not detected["exists"] and detected["edition"] == "unknown", detected
+            groups = request(url, "/api/qce/groups")
+            assert not groups["api_up"] and groups["groups"] == [], groups
             assert request(url, "/api/sync_health")["ok"]
             assert request(url, "/api/qce/open_dir", {})["ok"]
-            for route in ("/api/open_qce", "/api/pick_qce_launcher"):
-                assert request(url, route, {})["code"] == "unsupported_platform", route
+            assert request(url, "/api/open_qce", {})["need_setup"]
+            assert "launcher-user.sh" in request(url, "/api/pick_qce_launcher", {})["error"]
+            for action in ("start", "stop"):
+                response = request(url, f"/api/qce/{action}", {"close_qq": True})
+                assert "自动开关 QCE" in response["error"], response
             for route in ("/api/pick_qce_dir", "/api/qce/pick_dir", "/api/qce/pick_export_dir", "/api/qq_pick_root"):
                 assert request(url, route, {"initial_dir": str(a)}, timeout=10)["path"] == "", route
             assert request(url, "/api/import_qq_export", {}, timeout=10)["cancelled"]
