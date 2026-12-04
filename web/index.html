@@ -134,11 +134,19 @@
   .gallery-col { flex: 1; display: flex; flex-direction: column; overflow: hidden; min-width: 0; position: relative; }
   .gallery-wrap { flex: 1; overflow-y: auto; padding: 12px 4px 12px 12px; display: flex; flex-direction: column; scrollbar-gutter: stable; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 10px; user-select: none; }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; cursor: pointer; display: flex; flex-direction: column; min-width: 0; transition: border-color 0.12s, box-shadow 0.12s; }
+  .card { position: relative; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; cursor: pointer; display: flex; flex-direction: column; min-width: 0; transition: border-color 0.12s, box-shadow 0.12s; }
   .card:hover { border-color: var(--divider); }
   .card.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
   .card.checked { border-color: var(--check); box-shadow: 0 0 0 1px var(--check); }
   .card.active.checked { box-shadow: 0 0 0 1px var(--accent), 0 0 0 3px var(--check); }
+  /* 已星标：一圈常亮的星标黄框，画在卡片里面（边框 + 内侧 1px），选中（米黄）/ 勾选（蓝）的外圈照常叠在外面，几种状态能同时看出来。
+     只看星标时满屏都是星标图，框淡下去，只留一点黄色边；那时取消了星标的图没有框（变暗留在原位） */
+  .card.starred:not(.active):not(.checked) { border-color: color-mix(in srgb, var(--star) 80%, transparent); }
+  .card.starred:not(.active):not(.checked):hover { border-color: var(--star); }
+  .card.starred::after { content: ''; position: absolute; inset: 0; border-radius: calc(var(--radius) - 1px); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--star) 80%, transparent); pointer-events: none; transition: box-shadow 0.12s; }
+  .grid.star-only .card.starred:not(.active):not(.checked) { border-color: color-mix(in srgb, var(--star) 30%, var(--border)); }
+  .grid.star-only .card.starred:not(.active):not(.checked):hover { border-color: color-mix(in srgb, var(--star) 55%, var(--border)); }
+  .grid.star-only .card.starred::after { box-shadow: none; }
   .thumb-box { width: 100%; aspect-ratio: 1 / 1; background: var(--panel); display: flex; align-items: center; justify-content: center; overflow: hidden; position: relative; }
   .thumb-box img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .thumb-box img.drag-src { position: absolute; left: 0; top: 0; opacity: 0; } /* 悬停时叠上的透明原图：拖出去带的是原文件（含元数据） */
@@ -2364,7 +2372,7 @@ function renderGrid(opts) {
     const pb = prevBox[it.id];
     const cardStyle = pb && /^span \d+$/.test(pb.span) ? ` style='grid-row-end:${pb.span}'` : '';
     const boxAttr = pb && /^[\d.]+$/.test(pb.ar) ? ` style='--ar:${pb.ar}' data-ar='${pb.ar}'` : '';
-    return sep + `<div class='card ${selectedItem && selectedItem.id === it.id ? 'active' : ''} ${checkedIds.has(it.id) ? 'checked' : ''} ${starOnly && !it.starred ? 'unstarred' : ''} ${it.is_target ? 'sim-target' : ''}' data-id='${it.id}'${cardStyle} draggable='true' onclick='onCardClick(event, ${idx}, this)' ondblclick='onCardDblClick(event, ${idx}, this)'><div class='thumb-box'${boxAttr}><img src='${thumbUrl(it)}' loading='lazy' alt='' draggable='false' /><span class='sel-box' title='勾选 / 取消勾选' onclick='onSelBoxClick(event, ${idx})'></span><span class='star-badge ${it.starred ? 'on' : ''}' title='星标 / 取消星标' onclick='event.stopPropagation();toggleStarIdx(${idx})'>${ico('star')}</span><span class='badge b-${esc(it.source)}'>${SOURCE_LABEL[it.source] || esc(it.source)}${animTag}</span>${oriBadge}${it.sender_qq ? `<span class='qq-badge ${fav ? 'is-fav' : ''}' title='${esc(qqTip)}' onclick='event.stopPropagation();filterByCardQq(${idx})'>${fav ? ico('pin', 'sm') : ''}${esc(senderLabel(it))}</span>` : ''}</div><div class='card-foot' title='${esc(it.path)}'>${esc(it.name)}</div>${it.lib ? `<div class='card-lib' title='这张图在图库「${esc(it.lib)}」里（不是现在打开的图库）'>${ico('folder', 'sm')}<span>${esc(it.lib)}</span></div>` : ''}${it.model ? `<div class='card-model' title='${modelTip}' onclick='event.stopPropagation();filterByCardModel(${idx})'>${ico('cube', 'sm')}<span>${esc(it.model)}</span></div>` : ''}</div>`;
+    return sep + `<div class='card ${selectedItem && selectedItem.id === it.id ? 'active' : ''} ${checkedIds.has(it.id) ? 'checked' : ''} ${it.starred ? 'starred' : ''} ${starOnly && !it.starred ? 'unstarred' : ''} ${it.is_target ? 'sim-target' : ''}' data-id='${it.id}'${cardStyle} draggable='true' onclick='onCardClick(event, ${idx}, this)' ondblclick='onCardDblClick(event, ${idx}, this)'><div class='thumb-box'${boxAttr}><img src='${thumbUrl(it)}' loading='lazy' alt='' draggable='false' /><span class='sel-box' title='勾选 / 取消勾选' onclick='onSelBoxClick(event, ${idx})'></span><span class='star-badge ${it.starred ? 'on' : ''}' title='星标 / 取消星标' onclick='event.stopPropagation();toggleStarIdx(${idx})'>${ico('star')}</span><span class='badge b-${esc(it.source)}'>${SOURCE_LABEL[it.source] || esc(it.source)}${animTag}</span>${oriBadge}${it.sender_qq ? `<span class='qq-badge ${fav ? 'is-fav' : ''}' title='${esc(qqTip)}' onclick='event.stopPropagation();filterByCardQq(${idx})'>${fav ? ico('pin', 'sm') : ''}${esc(senderLabel(it))}</span>` : ''}</div><div class='card-foot' title='${esc(it.path)}'>${esc(it.name)}</div>${it.lib ? `<div class='card-lib' title='这张图在图库「${esc(it.lib)}」里（不是现在打开的图库）'>${ico('folder', 'sm')}<span>${esc(it.lib)}</span></div>` : ''}${it.model ? `<div class='card-model' title='${modelTip}' onclick='event.stopPropagation();filterByCardModel(${idx})'>${ico('cube', 'sm')}<span>${esc(it.model)}</span></div>` : ''}</div>`;
   }).join('');
   const totalPages = Math.max(1, Math.ceil(totalMatched / pageSize));
   pager.style.display = totalPages > 1 ? 'flex' : 'none';
@@ -3013,6 +3021,7 @@ async function onMonthSelect() {
 function updateStarOnlyButton() {
   const btn = $('btnStarOnly');
   btn.classList.toggle('active', starOnly);
+  $('grid').classList.toggle('star-only', starOnly); // 只看星标时星标框淡一些（见样式 .grid.star-only）
   const n = facets && typeof facets.starred === 'number' ? facets.starred : null;
   $('starOnlyText').textContent = `只看星标${n !== null ? ' ' + n : ''}`;
 }
@@ -3040,6 +3049,7 @@ async function setStarred(ids, starred) {
     if (!set.has(Number(c.dataset.id))) return;
     const b = c.querySelector('.star-badge');
     if (b) b.classList.toggle('on', starred);
+    c.classList.toggle('starred', starred);
     c.classList.toggle('unstarred', starOnly && !starred);
   });
   updateStarButtons();
