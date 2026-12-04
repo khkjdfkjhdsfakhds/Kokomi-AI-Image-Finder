@@ -7,10 +7,17 @@ import WebKit
 @MainActor
 final class HostTestDriver {
     private let directory: URL
+    let downloadsFolder: URL
     private let statusMenu: NSMenu
     private var timer: Timer?
     private let pid = ProcessInfo.processInfo.processIdentifier
     private var busy = false
+    private var browserURLs: [String] = []
+    private let home: URL
+
+    func interceptBrowser(_ url: URL) {
+        browserURLs.append(url.absoluteString)
+    }
 
     init?(arguments: [String], home: URL, data: URL, statusMenu: NSMenu) {
         let home = home.resolvingSymlinksInPath()
@@ -26,6 +33,8 @@ final class HostTestDriver {
               (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
               (attributes[.posixPermissions] as? NSNumber)?.intValue == 0o700 else { return nil }
 
+        self.home = home
+        downloadsFolder = home.appendingPathComponent("Downloads", isDirectory: true)
         self.statusMenu = statusMenu
         directory = data.appendingPathComponent("host-test")
         do {
@@ -45,6 +54,15 @@ final class HostTestDriver {
     }
 
     deinit { timer?.invalidate() }
+
+    var observeMouse: ((NSEvent) -> Void)?
+    private var draggedFiles: [String] = []
+    private var activeDrop: FixtureFileDrop?
+
+    func recordDrag(_ session: NSDraggingSession) {
+        let urls = session.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+        draggedFiles = (urls as? [URL] ?? []).map(\.path)
+    }
 
     weak var window: NSWindow?
     weak var webView: WKWebView?
@@ -79,6 +97,46 @@ final class HostTestDriver {
                     }
                 } ?? []
             ])
+        case "draggedFiles":
+            reply(id, draggedFiles)
+        case "dragGesture":
+            guard let window, let view = webView, let point = request["point"] as? [Double], point.count == 2,
+                  NSEvent.pressedMouseButtons == 0 else {
+                reply(id, error: "Fixture drag requires an idle pointer and local WebKit window"); return
+            }
+            draggedFiles = []
+            let start = view.convert(NSPoint(x: point[0], y: view.isFlipped ? point[1] : view.bounds.height - point[1]), to: nil)
+            for (type, delta) in [(NSEvent.EventType.leftMouseDown, 0.0), (.leftMouseDragged, 12.0)] {
+                let location = NSPoint(x: start.x + delta, y: start.y)
+                guard let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+                                                     timestamp: ProcessInfo.processInfo.systemUptime,
+                                                     windowNumber: window.windowNumber, context: nil,
+                                                     eventNumber: 0, clickCount: 1, pressure: 1) else {
+                    reply(id, error: "Could not create an app-local mouse event"); return
+                }
+                observeMouse?(event)
+            }
+            reply(id, true)
+        case "dropFiles":
+            guard let view = webView, let window, let names = request["names"] as? [String],
+                  !names.isEmpty, names.allSatisfy({ URL(fileURLWithPath: $0).lastPathComponent == $0 }) else {
+                reply(id, error: "Invalid fixture drop"); return
+            }
+            let urls = names.map { home.appendingPathComponent($0).resolvingSymlinksInPath() }
+            guard urls.allSatisfy({ $0.deletingLastPathComponent().path == home.path &&
+                                     (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }),
+                  let drop = FixtureFileDrop(urls: urls, view: view, window: window) else {
+                reply(id, error: "Fixture files must be regular files in isolated HOME"); return
+            }
+            activeDrop = drop
+            let receiver: NSDraggingDestination = view
+            _ = receiver.draggingEntered?(drop)
+            _ = receiver.draggingUpdated?(drop)
+            let accepted = receiver.performDragOperation?(drop) ?? false
+            receiver.concludeDragOperation?(drop)
+            reply(id, accepted)
+        case "browser":
+            reply(id, browserURLs)
         case "javascript":
             guard let view = webView, let body = request["body"] as? String else {
                 reply(id, error: "No WebKit window"); return
@@ -131,6 +189,48 @@ final class HostTestDriver {
         let response: [String: Any] = ["id": id, "value": value ?? NSNull(), "error": error as Any? ?? NSNull()]
         if let output = try? JSONSerialization.data(withJSONObject: response, options: []) {
             try? output.write(to: directory.appendingPathComponent("response.json"), options: .atomic)
+        }
+    }
+}
+
+/// Calls the WebKit view's AppKit drop callbacks with a private pasteboard.
+@MainActor
+private final class FixtureFileDrop: NSObject, NSDraggingInfo {
+    let draggingDestinationWindow: NSWindow?
+    let draggingSourceOperationMask: NSDragOperation = .copy
+    let draggingLocation: NSPoint
+    let draggingPasteboard = NSPasteboard.withUniqueName()
+    let draggingSequenceNumber = 1
+    let draggingSource: Any? = nil
+    let draggedImage: NSImage? = nil
+    var draggedImageLocation: NSPoint { draggingLocation }
+    var draggingFormation: NSDraggingFormation = .none
+    var animatesToDestination = false
+    var numberOfValidItemsForDrop = 0
+    let springLoadingHighlight: NSSpringLoadingHighlight = .none
+
+    init?(urls: [URL], view: WKWebView, window: NSWindow) {
+        draggingDestinationWindow = window
+        draggingLocation = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+        super.init()
+        guard draggingPasteboard.writeObjects(urls as [NSURL]) else { return nil }
+    }
+
+    deinit { draggingPasteboard.releaseGlobally() }
+
+    func slideDraggedImage(to screenPoint: NSPoint) {}
+    nonisolated override func namesOfPromisedFilesDropped(atDestination dropDestination: URL) -> [String]? { nil }
+    func resetSpringLoading() {}
+
+    func enumerateDraggingItems(options: NSDraggingItemEnumerationOptions, for view: NSView?,
+                                classes: [AnyClass], searchOptions: [NSPasteboard.ReadingOptionKey: Any],
+                                using block: @escaping (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {
+        let writers = draggingPasteboard.readObjects(forClasses: classes, options: searchOptions) ?? []
+        var stop = ObjCBool(false)
+        for (index, writer) in writers.enumerated() {
+            guard let writer = writer as? NSPasteboardWriting else { continue }
+            block(NSDraggingItem(pasteboardWriter: writer), index, &stop)
+            if stop.boolValue { break }
         }
     }
 }
