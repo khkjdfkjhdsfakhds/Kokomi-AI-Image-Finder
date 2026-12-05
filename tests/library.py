@@ -1,7 +1,9 @@
 """Verify metadata, query, persistence, watcher and batch operations over HTTP."""
 import json
+import os
 from pathlib import Path
 import shutil
+import sqlite3
 import sys
 import tempfile
 import time
@@ -203,5 +205,165 @@ def test(binary):
             print("PASS case-distinct cache records, stars and watch delete on mounted case-sensitive APFS")
 
 
+def _ticks_from_ns(ns):
+    return 621355968000000000 + ns // 100
+
+
+def test_sqlite_cache_and_instant_startup(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-sqlite-") as tmp:
+        home = Path(tmp).resolve()
+        lib = home / "迁移库"
+        other_lib = home / "备用库"
+        lib.mkdir()
+        other_lib.mkdir()
+        data = home / "state"
+        data.mkdir()
+
+        plain_path = lib / "plain_keep.png"
+        ai_path = lib / "edited_ai.png"
+        kept_ai_path = lib / "kept_ai.png"
+        comfy_path = lib / "deleted_comfy.png"
+        other_path = other_lib / "other.png"
+
+        ai_payload = {"Software": "NovelAI", "Source": "NovelAI Diffusion V5 0ADF9AB7", "Description": "updated prompt after offline edit"}
+        png(ai_path, ai_payload)
+        ai_bytes = ai_path.read_bytes()
+        # Craft plain_keep.png with exact same byte length as an AI-bearing PNG, then swap bytes keeping mtime+size.
+        png(plain_path, {"Unused": "x" * 16})
+        ai_swap_tmp = home / "swap.png"
+        png(ai_swap_tmp, {"Software": "NovelAI", "Description": "must_not_reparse"})
+        swap_bytes = ai_swap_tmp.read_bytes()
+        pad_len = len(swap_bytes) - len(plain_path.read_bytes())
+        if pad_len > 0:
+            png(plain_path, {"Unused": "x" * (16 + pad_len)})
+        else:
+            plain_bytes_cur = plain_path.read_bytes()
+            png(ai_swap_tmp, {"Software": "NovelAI", "Description": "must_not_reparse", "Unused": "x" * max(0, len(plain_bytes_cur) - len(swap_bytes))})
+            swap_bytes = ai_swap_tmp.read_bytes()
+        # Ensure exact byte-for-byte length equality by adjusting Unused length.
+        diff = len(swap_bytes) - len(plain_path.read_bytes())
+        if diff != 0:
+            # PNG compresses IDAT identically; adjust text chunk length iteratively.
+            for extra in range(1, 200):
+                png(plain_path, {"Unused": "x" * extra})
+                cand = len(plain_path.read_bytes())
+                if cand >= len(swap_bytes):
+                    break
+            diff2 = cand - len(swap_bytes)
+            if diff2 > 0:
+                png(ai_swap_tmp, {"Software": "NovelAI", "Description": "must_not_reparse", "Unused": "y" * diff2})
+                # Re-sync if zlib/CRC caused slight delta
+                for extra2 in range(diff2, diff2 + 64):
+                    png(ai_swap_tmp, {"Software": "NovelAI", "Description": "must_not_reparse", "Unused": "y" * extra2})
+                    if len(ai_swap_tmp.read_bytes()) == cand:
+                        swap_bytes = ai_swap_tmp.read_bytes()
+                        break
+        assert len(plain_path.read_bytes()) == len(swap_bytes), (len(plain_path.read_bytes()), len(swap_bytes))
+
+        png(kept_ai_path, {"Software": "NovelAI", "Source": "NovelAI Diffusion V5 0ADF9AB7", "Description": "kept starlight"})
+        png(comfy_path, {"Software": "NovelAI", "Description": "will delete offline"})
+        png(other_path, {"Software": "NovelAI", "Description": "other library card"})
+
+        fixed_ns = 1770000000_000_000_000
+        for p in (plain_path, ai_path, kept_ai_path, comfy_path, other_path):
+            os.utime(p, ns=(fixed_ns, fixed_ns))
+        fixed_ticks = _ticks_from_ns(fixed_ns)
+
+        # Swap plain_keep.png content to AI bytes while keeping identical mtime + size.
+        plain_path.write_bytes(swap_bytes)
+        os.utime(plain_path, ns=(fixed_ns, fixed_ns))
+
+        # Write JSONL cache with UTF-8 BOM, inline BOM line, duplicate path, omitted-src "none", and full mv/v fields.
+        jsonl = data / "tiefsee_filter_cache.jsonl"
+        rows = [
+            json.dumps({"p": str(plain_path), "t": fixed_ticks, "s": len(swap_bytes), "v": 12}, ensure_ascii=False),
+            json.dumps({"p": str(ai_path), "t": fixed_ticks, "s": len(ai_bytes), "v": 10, "mv": 2, "src": "novelai", "mdl": "old-model", "pr": "old stale prompt", "qq": ""}, ensure_ascii=False),
+            "\ufeff" + json.dumps({"p": str(ai_path), "t": fixed_ticks, "s": len(ai_bytes), "v": 12, "mv": 3, "src": "novelai", "mdl": "NovelAI Diffusion V5 0ADF9AB7", "pr": "new migrated prompt", "qq": "912345001"}, ensure_ascii=False),
+            json.dumps({"p": str(kept_ai_path), "t": fixed_ticks, "s": kept_ai_path.stat().st_size, "v": 12, "mv": 3, "src": "novelai", "mdl": "NovelAI Diffusion V5 0ADF9AB7", "pr": "kept starlight", "qq": ""}, ensure_ascii=False),
+            json.dumps({"p": str(comfy_path), "t": fixed_ticks, "s": comfy_path.stat().st_size, "v": 12, "mv": 3, "src": "comfyui", "mdl": "dream", "pr": "blue sky\n[UC] fog", "qq": ""}, ensure_ascii=False),
+        ]
+        jsonl_bytes = ("\ufeff" + "\n".join(rows) + "\n").encode("utf-8")
+        jsonl.write_bytes(jsonl_bytes)
+
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "ai_only": True,
+            "last_folder": str(lib), "last_recursive": True, "last_stealth": True,
+            "fast_alpha_only": True, "dedupe_ori_thumb": True,
+        }))
+
+        # 1) Cold start triggers non-destructive JSONL -> SQLite migration.
+        with backend(binary, home, data) as (_, url, _):
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and st.get("folder") and not st["scanning"] and not st.get("reconciling"))
+            items = query(url)
+            assert set(items) == {"edited_ai.png", "kept_ai.png", "deleted_comfy.png"}, items
+            assert items["edited_ai.png"]["family"] == "NAI V5 Full", items["edited_ai.png"]
+            assert items["edited_ai.png"]["sender_qq"] == "912345001", items["edited_ai.png"]
+            assert items["edited_ai.png"]["prompt"] == "new migrated prompt", items["edited_ai.png"]
+            assert request(url, f"/api/prompt_detail?id={items['edited_ai.png']['id']}")["raw"] == "new migrated prompt"
+            assert "plain_keep.png" not in items, "migrated 'none' file must not be re-parsed when mtime/size match"
+
+        sqlite_path = data / "tiefsee_filter_cache.sqlite"
+        assert sqlite_path.is_file(), "tiefsee_filter_cache.sqlite must be created"
+        assert jsonl.read_bytes() == jsonl_bytes, "tiefsee_filter_cache.jsonl must remain intact"
+        with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+            db_rows = {row[0]: row[1:] for row in conn.execute(
+                "SELECT path, mtime, size, cache_ver, model_ver, source, model, prompt, sender_qq FROM cache_entries"
+            )}
+        assert len(db_rows) == 4, db_rows
+        assert db_rows[str(plain_path)][4] == "none"
+        assert db_rows[str(ai_path)] == (fixed_ticks, len(ai_bytes), 12, 3, "novelai", "NovelAI Diffusion V5 0ADF9AB7", "new migrated prompt", "912345001")
+        assert db_rows[str(comfy_path)][4:7] == ("comfyui", "dream", "blue sky\n[UC] fog")
+        print("PASS non-destructive BOM-tolerant JSONL -> SQLite migration preserving all cache fields and 'none' rows")
+
+        # 2) Offline edits + delayed background reconciliation: instant SQLite snapshot serves /api/query BEFORE reconcile finishes!
+        comfy_path.unlink()
+        png(ai_path, {"Software": "NovelAI", "Source": "NovelAI Diffusion V5 0ADF9AB7", "Description": "freshly edited prompt"})
+        os.utime(ai_path, ns=(fixed_ns + 5_000_000_000, fixed_ns + 5_000_000_000))
+        added_ai = lib / "added_offline.png"
+        added_none = lib / "added_none.png"
+        png(added_ai, {"Software": "NovelAI", "Description": "offline added ai"})
+        png(added_none, {})
+
+        with backend(binary, home, data, env={"KOKOMI_TEST_RECONCILE_DELAY_MS": "1200"}) as (_, url, _):
+            st0 = wait_for(lambda: (st if (st := request(url, "/api/scan_status")).get("folder") and not st["scanning"] else None))
+            assert st0.get("reconciling") is True, st0
+            ver0 = st0["version"]
+            snap = query(url)
+            assert set(snap) == {"edited_ai.png", "kept_ai.png", "deleted_comfy.png"}, snap
+            assert snap["edited_ai.png"]["prompt"] == "new migrated prompt", snap["edited_ai.png"]
+            assert request(url, f"/api/prompt_detail?id={snap['edited_ai.png']['id']}")["raw"] == "new migrated prompt"
+            print("PASS instant SQLite snapshot served interactive AI grid before slow directory reconciliation completed")
+
+            st1 = wait_for(lambda: (st if not (st := request(url, "/api/scan_status")).get("reconciling") else None))
+            assert st1["version"] > ver0, (ver0, st1)
+            reconciled = query(url)
+            assert set(reconciled) == {"kept_ai.png", "edited_ai.png", "added_offline.png"}, reconciled
+            assert reconciled["edited_ai.png"]["prompt"] == "freshly edited prompt", reconciled["edited_ai.png"]
+            assert request(url, f"/api/prompt_detail?id={reconciled['edited_ai.png']['id']}")["positive"] == "freshly edited prompt"
+
+            # Library switch to new library, modify first library while away, switch back -> instant snapshot + reconcile.
+            scan(url, other_lib)
+            added_ai.unlink()
+            assert request(url, "/api/scan", {"folder": str(lib)})["ok"]
+            sw0 = wait_for(lambda: (st if not (st := request(url, "/api/scan_status"))["scanning"] else None))
+            assert sw0.get("reconciling") is True, sw0
+            assert "added_offline.png" in query(url)
+            wait_for(lambda: not request(url, "/api/scan_status").get("reconciling"))
+            assert "added_offline.png" not in query(url)
+            print("PASS background reconciliation updated added/modified/deleted files on startup and library switch")
+
+        with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+            after_rows = {row[0]: row[1] for row in conn.execute("SELECT path, source FROM cache_entries")}
+        assert str(comfy_path) not in after_rows
+        assert str(added_ai) not in after_rows
+        assert after_rows.get(str(added_none)) == "none"
+        assert after_rows.get(str(plain_path)) == "none"
+        log_text = (data / "运行日志.log").read_text(encoding="utf-8-sig")
+        assert "[ERROR]" not in log_text, log_text
+        print("PASS SQLite pruned deleted entries, retained 'none' entries on disk, and produced 0 ERROR log lines")
+
+
 if __name__ == "__main__":
-    test(Path(sys.argv[1]).resolve())
+    binary = Path(sys.argv[1]).resolve()
+    test(binary)
+    test_sqlite_cache_and_instant_startup(binary)

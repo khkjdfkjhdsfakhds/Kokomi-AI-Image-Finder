@@ -26,9 +26,14 @@ namespace TiefseeFilterApp
     internal static partial class Program
     {
         private static string SimIndexPath { get { return Path.Combine(DataDir, "image_hashes.tsv"); } }
+        private struct SimHashVal
+        {
+            public ulong P, D;
+            public bool Ok;
+        }
         private static readonly object _simLock = new object();        // _simIndex / 写文件
         private static readonly object _simRunLock = new object();     // 同一时间只跑一个索引任务
-        private static Dictionary<string, ulong[]> _simIndex;          // 键 → {pHash, dHash}；null 值 = 读不出来
+        private static Dictionary<string, SimHashVal> _simIndex;       // 键 → {pHash, dHash}；Ok = false 表示读不出来
         private static readonly List<string> _simPendingLines = new List<string>();
         private static int _simToken;
         private static volatile bool _simRunning;
@@ -242,7 +247,7 @@ namespace TiefseeFilterApp
                     lock (_simLock)
                     {
                         EnsureSimIndexLoadedLocked();
-                        foreach (var kv in _simIndex) { sb.Append(kv.Key).Append('\t'); if (kv.Value == null) sb.Append('x'); else sb.Append(kv.Value[0].ToString("x16")).Append('\t').Append(kv.Value[1].ToString("x16")); sb.Append("\r\n"); n++; }
+                        foreach (var kv in _simIndex) { sb.Append(kv.Key).Append('\t'); if (!kv.Value.Ok) sb.Append('x'); else sb.Append(kv.Value.P.ToString("x16")).Append('\t').Append(kv.Value.D.ToString("x16")); sb.Append("\r\n"); n++; }
                         _simPendingLines.Clear();
                         WriteTextAtomic(SimIndexPath, sb.ToString(), false);
                     }
@@ -271,7 +276,7 @@ namespace TiefseeFilterApp
         private static void EnsureSimIndexLoadedLocked()
         {
             if (_simIndex != null) return;
-            var d = new Dictionary<string, ulong[]>(StringComparer.Ordinal);
+            var d = new Dictionary<string, SimHashVal>(StringComparer.Ordinal);
             try
             {
                 if (File.Exists(SimIndexPath))
@@ -279,11 +284,11 @@ namespace TiefseeFilterApp
                     {
                         string[] parts = line.Split('\t');
                         if (parts.Length < 2 || parts[0].Length < 3) continue;
-                        if (parts[1] == "x") { d[parts[0]] = null; continue; }
+                        if (parts[1] == "x") { d[parts[0]] = new SimHashVal(); continue; }
                         if (parts[1] == "-") { d.Remove(parts[0]); continue; } // 文件已删除的索引
                         ulong p, dh;
                         if (parts.Length < 3 || !ulong.TryParse(parts[1], System.Globalization.NumberStyles.HexNumber, null, out p) || !ulong.TryParse(parts[2], System.Globalization.NumberStyles.HexNumber, null, out dh)) continue;
-                        d[parts[0]] = new[] { p, dh };
+                        d[parts[0]] = new SimHashVal { P = p, D = dh, Ok = true };
                     }
             }
             catch (Exception ex) { LogWarn("读取相似图索引失败（会重新计算）：" + ex.Message); }
@@ -295,7 +300,7 @@ namespace TiefseeFilterApp
             lock (_simLock)
             {
                 EnsureSimIndexLoadedLocked();
-                _simIndex[key] = ok ? new[] { p, d } : null;
+                _simIndex[key] = ok ? new SimHashVal { P = p, D = d, Ok = true } : new SimHashVal();
                 _simPendingLines.Add(key + "\t" + (ok ? p.ToString("x16") + "\t" + d.ToString("x16") : "x"));
                 SimGlobalUpdateLocked(key, ok, p, d);
                 if (_simPendingLines.Count >= 400) FlushSimLinesLocked();
@@ -332,7 +337,27 @@ namespace TiefseeFilterApp
             lock (_simRunLock)
             {
                 if (my != _simToken || (_config != null && _config.sim_index == false)) return;
-                List<ImageRecord> recs; List<string> known;
+                List<ImageRecord> recs;
+#if MACOS
+                string curFolder;
+                bool curRecursive;
+                lock (_stateLock)
+                {
+                    if (_scanning || _reconciling || string.IsNullOrEmpty(_currentFolder)) return;
+                    recs = new List<ImageRecord>(_records);
+                    curFolder = _currentFolder;
+                    curRecursive = _currentRecursive;
+                }
+                var sw = Stopwatch.StartNew();
+                var wantMd5s = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var r in recs)
+                {
+                    string m = !string.IsNullOrEmpty(r.md5) ? r.md5 : ExtractNtqqMd5Key(r.path);
+                    if (!string.IsNullOrEmpty(m)) wantMd5s.Add(m.ToLowerInvariant());
+                }
+                var smallest = SqliteSmallestPathByMd5(curFolder, curRecursive, wantMd5s);
+#else
+                List<string> known;
                 lock (_stateLock)
                 {
                     if (_scanning || string.IsNullOrEmpty(_currentFolder)) return;
@@ -355,14 +380,15 @@ namespace TiefseeFilterApp
                         if (!smallest.TryGetValue(m, out cur) || sz < cur.Value) smallest[m] = new KeyValuePair<string, long>(p, sz);
                     }
                 }
+#endif
                 var todo = new List<ImageRecord>();
                 lock (_simLock)
                 {
                     EnsureSimIndexLoadedLocked();
                     foreach (var r in recs)
                     {
-                        ulong[] h;
-                        if (_simIndex.TryGetValue(SimKey(r), out h)) { if (h != null) { r.simP = h[0]; r.simD = h[1]; r.simHashed = true; } else r.simFailed = true; }
+                        SimHashVal h;
+                        if (_simIndex.TryGetValue(SimKey(r), out h)) { if (h.Ok) { r.simP = h.P; r.simD = h.D; r.simHashed = true; } else r.simFailed = true; }
                         else todo.Add(r);
                     }
                 }
@@ -391,7 +417,29 @@ namespace TiefseeFilterApp
                     // 第二段：其它图库（找相似图默认在全部图库里找）
                     if (my == _simToken && _running) RunSimIndexOtherLibraries(my);
                 }
-                finally { FlushSimIndex(); _simRunning = false; }
+                finally
+                {
+#if MACOS
+                    bool released = false;
+                    lock (_simLock)
+                    {
+                        FlushSimLinesLocked();
+                        if (_simIndex != null && _simIndex.Count > 5000 && _simPendingLines.Count == 0)
+                        {
+                            _simIndex = null;
+                            released = true;
+                        }
+                    }
+                    _simRunning = false;
+                    if (released && my == _simToken)
+                    {
+                        System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+                        GC.Collect(2, GCCollectionMode.Aggressive, true, true);
+                    }
+#else
+                    FlushSimIndex(); _simRunning = false;
+#endif
+                }
             }
         }
 
@@ -447,8 +495,8 @@ namespace TiefseeFilterApp
                 lock (_simLock)
                 {
                     EnsureSimIndexLoadedLocked();
-                    ulong[] h;
-                    if (_simIndex.TryGetValue(SimKey(r), out h) && h != null) { r.simP = h[0]; r.simD = h[1]; r.simHashed = true; return true; }
+                    SimHashVal h;
+                    if (_simIndex.TryGetValue(SimKey(r), out h) && h.Ok) { r.simP = h.P; r.simD = h.D; r.simHashed = true; return true; }
                 }
             }
             byte[] bytes;
@@ -477,8 +525,8 @@ namespace TiefseeFilterApp
                 foreach (var r in recs)
                 {
                     if (r.simHashed || r.simFailed) continue;
-                    ulong[] h;
-                    if (_simIndex.TryGetValue(SimKey(r), out h)) { if (h != null) { r.simP = h[0]; r.simD = h[1]; r.simHashed = true; } else r.simFailed = true; }
+                    SimHashVal h;
+                    if (_simIndex.TryGetValue(SimKey(r), out h)) { if (h.Ok) { r.simP = h.P; r.simD = h.D; r.simHashed = true; } else r.simFailed = true; }
                 }
             }
             foreach (var r in recs)

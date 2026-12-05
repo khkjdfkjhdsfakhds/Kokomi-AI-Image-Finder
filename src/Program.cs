@@ -96,6 +96,7 @@ namespace TiefseeFilterApp
         private static bool _currentDedupe = true;
         private static bool _currentAiOnly = false;
         private static bool _scanning = false;
+        private static bool _reconciling = false;
         private static int _total = 0;
         private static int _done = 0;
         private static int _dedupedCount = 0;
@@ -166,14 +167,17 @@ namespace TiefseeFilterApp
 #endif
         private static void StartupBackgroundWork()
         {
-            try { RunAutoBackup(); } catch (Exception ex) { LogError("自动备份", ex); }
 #if !MACOS
+            try { RunAutoBackup(); } catch (Exception ex) { LogError("自动备份", ex); }
             try { CleanupLeftoverViewDirsOnStartup(); } catch (Exception ex) { LogError("清理翻看队列", ex); }
             CleanupDropDir(); // 上次拖进网页查看的临时图片
 #endif
             try
             {
                 string folder = (_config.last_folder ?? "").Trim();
+#if MACOS
+                if (folder.Length > 0 && Directory.Exists(folder)) folder = NormDir(folder);
+#endif
                 bool exists = folder.Length > 0 && Directory.Exists(folder);
                 // 先开始载入图库，再做别的（v2.9：以前先同步载入约 46MB 的来源档案再扫描，启动慢 4~5 秒；
                 // 而且判断「要不要扫」和真正开始扫之间隔了这几秒，网页这时也会发起扫描，结果扫两遍，审查 B2）
@@ -185,16 +189,37 @@ namespace TiefseeFilterApp
                 if (started)
                 {
                     LogInfo("启动时自动载入上次的图库：" + folder);
+#if MACOS
+                    StartScan(folder, _config.last_recursive, _config.last_stealth, _config.fast_alpha_only, _config.dedupe_ori_thumb, _config.ai_only, true);
+                    StartupScanInitiated.Set();
+#else
                     StartScan(folder, _config.last_recursive, _config.last_stealth, _config.fast_alpha_only, _config.dedupe_ori_thumb, _config.ai_only);
+#endif
                 }
+#if MACOS
+                else StartupScanInitiated.Set();
+#endif
                 if (exists) AutoAddLibrary(folder); // 升级前就在用的图库也进「已有图库」（v2.4）；放在开始扫描之后
                 if (!started)
                 {
+#if MACOS
+                    lock (_cacheFileLock) { EnsureCacheDbOpenedLocked(); }
+#else
                     lock (_cacheFileLock) { EnsureCacheLoadedLocked(); }
+#endif
                     lock (_srcLock) { EnsureDirectoriesLoadedLocked(); }
                 }
             }
-            catch (Exception ex) { LogError("启动预载", ex); }
+            catch (Exception ex)
+            {
+#if MACOS
+                StartupScanInitiated.Set();
+#endif
+                LogError("启动预载", ex);
+            }
+#if MACOS
+            try { RunAutoBackup(); } catch (Exception ex) { LogError("自动备份", ex); }
+#endif
         }
 
         /// <summary>对外版本号（项目根目录 version.txt，如 "v1.0"）；内部编号 = BuildInfo.BuiltAt（编译时间）。</summary>
@@ -414,6 +439,9 @@ namespace TiefseeFilterApp
             // 等正在写数据文件的线程写完再退出（审查 D2）；写入本身已是原子替换，这里只是尽量不在写到一半时退出。
             // 每把锁最多等 2 秒（部署脚本 / 安装包会在 6~8 秒后强制结束）。QCE 同步锁可能被长时间解析占用，不等它。
             WaitForLock(_cacheFileLock, 2500, "缓存");
+#if MACOS
+            CloseCacheDb();
+#endif
             WaitForLock(_starLock, 1000, "星标");
             WaitForLock(_configLock, 1000, "配置");
             FlushSourceArchiveOnExit(1500);

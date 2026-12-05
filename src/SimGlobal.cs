@@ -15,7 +15,14 @@ namespace TiefseeFilterApp
     {
         private sealed class SimEntry
         {
-            public string Key, Path, HashPath; public CacheEntry Ce; public long HashSize;
+            public string Key, Path, HashPath;
+#if MACOS
+            public long Mtime, Size;
+            public bool HasMeta;
+#else
+            public CacheEntry Ce;
+#endif
+            public long HashSize;
             public ulong P, D; public bool Has, Failed, Removed; public int Lib;
         }
         private static readonly object _simGlobalLock = new object();
@@ -51,6 +58,27 @@ namespace TiefseeFilterApp
                 if (_simGlobal != null && !force && !_simGlobalDirty && sig == _simGlobalRootsSig) return _simGlobal;
 
                 var byKey = new Dictionary<string, SimEntry>(StringComparer.Ordinal);
+#if MACOS
+                SqliteForEachGlobalCandidate((p, t, s, src, md5) =>
+                {
+                    int li = -1;
+                    for (int i = 0; i < roots.Count; i++) if (p.StartsWith(roots[i], PathComparison)) { li = i; break; }
+                    if (li < 0) return;
+                    string key = !string.IsNullOrEmpty(md5) ? "m:" + md5.ToLowerInvariant() : "p:" + PathKey(p) + "|" + t + "|" + s;
+                    bool newMeta = !string.IsNullOrEmpty(src) && src != "none";
+                    SimEntry e;
+                    if (!byKey.TryGetValue(key, out e))
+                    {
+                        byKey[key] = new SimEntry { Key = key, Path = p, Mtime = t, Size = s, HasMeta = newMeta, HashPath = p, HashSize = s, Lib = li };
+                        return;
+                    }
+                    if (s < e.HashSize) { e.HashPath = p; e.HashSize = s; }
+                    if ((newMeta && !e.HasMeta) || (newMeta == e.HasMeta && s > e.Size))
+                    {
+                        e.Path = p; e.Mtime = t; e.Size = s; e.HasMeta = newMeta; e.Lib = li;
+                    }
+                });
+#else
                 lock (_cacheFileLock)
                 {
                     var mem = EnsureCacheLoadedLocked();
@@ -69,14 +97,15 @@ namespace TiefseeFilterApp
                         if ((newMeta && !curMeta) || (newMeta == curMeta && ce.s > e.Ce.s)) { e.Path = p; e.Ce = ce; e.Lib = li; }
                     }
                 }
+#endif
                 int done = 0;
                 lock (_simLock)
                 {
                     EnsureSimIndexLoadedLocked();
                     foreach (var e in byKey.Values)
                     {
-                        ulong[] h;
-                        if (_simIndex.TryGetValue(e.Key, out h)) { if (h != null) { e.P = h[0]; e.D = h[1]; e.Has = true; } else e.Failed = true; done++; }
+                        SimHashVal h;
+                        if (_simIndex.TryGetValue(e.Key, out h)) { if (h.Ok) { e.P = h.P; e.D = h.D; e.Has = true; } else e.Failed = true; done++; }
                     }
                     _simGlobal = new List<SimEntry>(byKey.Values);
                     _simGlobalByKey = byKey;
@@ -107,7 +136,13 @@ namespace TiefseeFilterApp
             }
             var fi = new FileInfo(e.Path);
             if (!fi.Exists) return null;
+#if MACOS
+            CacheEntry ce;
+            if (!SqliteTryGetEntry(e.Path, out ce)) ce = new CacheEntry { p = e.Path, t = e.Mtime, s = e.Size };
+            var rec = NewRecordFromCache(fi, ce, ce.qq ?? "");
+#else
             var rec = NewRecordFromCache(fi, e.Ce, e.Ce.qq ?? "");
+#endif
             rec.id = Interlocked.Increment(ref _nextRecordId);
             rec.simP = e.P; rec.simD = e.D; rec.simHashed = e.Has;
             string lib = e.Lib >= 0 && e.Lib < _simGlobalLibNames.Count ? _simGlobalLibNames[e.Lib] : "";
@@ -167,7 +202,11 @@ namespace TiefseeFilterApp
                 int c = a.Value.CompareTo(b.Value);
                 if (c != 0) return c;
                 c = dds[a.Key].CompareTo(dds[b.Key]);
+#if MACOS
+                return c != 0 ? c : b.Key.Mtime.CompareTo(a.Key.Mtime);
+#else
                 return c != 0 ? c : b.Key.Ce.t.CompareTo(a.Key.Ce.t);
+#endif
             });
             // 当前图库里有的用当前图库的记录（同一 MD5 用去重后留下的那份），其余做成临时记录；文件已经不在的去掉索引
             Dictionary<string, ImageRecord> byPath, byMd5;
@@ -206,12 +245,32 @@ namespace TiefseeFilterApp
         private static void RunSimIndexOtherLibraries(int my)
         {
             var g = GetSimGlobal(true);
+            int totalCount = g.Count;
             var todo = new List<SimEntry>();
             foreach (var e in g) if (!e.Has && !e.Failed && !e.Removed) todo.Add(e);
-            if (todo.Count == 0) return;
-            todo.Sort((a, b) => b.Ce.t.CompareTo(a.Ce.t));
-            LogInfo("相似图索引：当前图库算完了，接着在后台算其它图库里的 " + todo.Count + " 张");
-            RunHashWorkers(my, todo.Count, i => todo[i].HashPath, i => todo[i].Key, null);
+            if (todo.Count > 0)
+            {
+#if MACOS
+                todo.Sort((a, b) => b.Mtime.CompareTo(a.Mtime));
+#else
+                todo.Sort((a, b) => b.Ce.t.CompareTo(a.Ce.t));
+#endif
+                LogInfo("相似图索引：当前图库算完了，接着在后台算其它图库里的 " + todo.Count + " 张");
+                RunHashWorkers(my, todo.Count, i => todo[i].HashPath, i => todo[i].Key, null);
+            }
+#if MACOS
+            lock (_simGlobalLock)
+            {
+                lock (_simLock) { _simGlobalByKey = null; }
+                _simGlobal = null;
+                _simGlobalDirty = true;
+            }
+            if (todo.Count > 0 || totalCount > 1000)
+            {
+                System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+                GC.Collect(2, GCCollectionMode.Aggressive, true, true);
+            }
+#endif
         }
     }
 }

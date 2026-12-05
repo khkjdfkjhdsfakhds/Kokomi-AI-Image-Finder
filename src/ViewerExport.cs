@@ -196,6 +196,9 @@ namespace TiefseeFilterApp
         {
             var starMoves = new List<KeyValuePair<string, string>>();
             var cacheAdds = new List<CacheEntry>();
+#if MACOS
+            var movedSrcs = new List<string>();
+#endif
             int ver = GetTargetCacheVer(_currentStealth, _currentFastAlpha);
             lock (_stateLock)
             {
@@ -205,6 +208,9 @@ namespace TiefseeFilterApp
                     var rec = mv.Key; string src = rec.path, dst = mv.Value;
                     starMoves.Add(new KeyValuePair<string, string>(src, dst));
                     _knownPaths.Remove(src);
+#if MACOS
+                    movedSrcs.Add(src);
+#endif
                     ImageRecord cur;
                     bool listed = _recByPath.TryGetValue(src, out cur) && ReferenceEquals(cur, rec);
                     bool inFolder = folder.Length > 1 && dst.StartsWith(folder, PathComparison) && (_currentRecursive || string.Equals(DirectoryPrefix(Path.GetDirectoryName(dst)), folder, PathComparison));
@@ -222,6 +228,9 @@ namespace TiefseeFilterApp
                 SyncRecordsListLocked();
                 _dataVersion++;
             }
+#if MACOS
+            if (movedSrcs.Count > 0) SqliteDeletePaths(movedSrcs);
+#endif
             AppendCacheEntries(cacheAdds);
             MoveStarsForPaths(starMoves);
         }

@@ -232,10 +232,11 @@ namespace TiefseeFilterApp
         {
             var months = new List<object>();
             if (string.IsNullOrEmpty(pic) || !Directory.Exists(pic)) return new Dictionary<string, object> { { "error", "找不到这个 QQ 号的图片文件夹：" + pic } };
-            var indexed = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 #if MACOS
             pic = NormDir(pic);
-#endif
+            var indexed = SqliteCountByImmediateSubdir(pic);
+#else
+            var indexed = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             string prefix = DirectoryPrefix(pic);
             lock (_cacheFileLock)
             {
@@ -248,6 +249,7 @@ namespace TiefseeFilterApp
                     int c; indexed.TryGetValue(seg, out c); indexed[seg] = c + 1;
                 }
             }
+#endif
             long total = 0;
             try
             {

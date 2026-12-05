@@ -140,6 +140,12 @@ namespace TiefseeFilterApp
                 finally
                 {
                     FlushAnimIndex();
+#if MACOS
+                    lock (_animLock)
+                    {
+                        if (_animIndex != null && _animIndex.Count > 10000) _animIndex = null;
+                    }
+#endif
                     _animRunning = false;
                     Interlocked.Increment(ref _animVersion);
                 }

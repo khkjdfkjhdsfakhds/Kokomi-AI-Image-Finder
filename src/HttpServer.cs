@@ -273,7 +273,7 @@ namespace TiefseeFilterApp
                     {
                         payload = new Dictionary<string, object>
                         {
-                            { "scanning", _scanning }, { "total", _total }, { "done", _done },
+                            { "scanning", _scanning }, { "reconciling", _reconciling }, { "total", _total }, { "done", _done },
                             { "deduped", _dedupedCount }, { "stats", _stats }, { "version", _dataVersion }, { "sync_notice", _lastSyncNotice }, { "notice_seq", _syncNoticeSeq },
                             // 前端据此判断后台是否已有该目录的数据（有则打开网页时不重扫），并同步复选框
                             { "folder", _currentFolder ?? "" }, { "recursive", _currentRecursive }, { "stealth", _currentStealth },
@@ -544,7 +544,12 @@ namespace TiefseeFilterApp
                     _config.last_folder = folder; _config.fast_alpha_only = fastAlpha; _config.dedupe_ori_thumb = dedupe; _config.ai_only = aiOnly;
                     _config.last_recursive = recursive; _config.last_stealth = stealth;
                     SaveConfig();
+#if MACOS
+                    bool waitScan = GetBodyBool(body, "wait", false);
+                    StartScan(folder, recursive, stealth, fastAlpha, dedupe, aiOnly, !waitScan);
+#else
                     StartScan(folder, recursive, stealth, fastAlpha, dedupe, aiOnly);
+#endif
                     AutoAddLibrary(folder); // 扫描过的图库自动加入「已有图库」（v2.4）
                     SendJson(ns, new Dictionary<string, object> { { "ok", true }, { "folder", folder }, { "folder_favs", FolderFavsSnapshot() } });
                     return;

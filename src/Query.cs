@@ -569,6 +569,9 @@ namespace TiefseeFilterApp
             var months = new List<object>();
             if (string.IsNullOrEmpty(baseDir)) return new Dictionary<string, object> { { "base", "" }, { "months", months } };
 
+#if MACOS
+            var indexed = SqliteCountByImmediateSubdir(baseDir);
+#else
             var indexed = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             string prefix = DirectoryPrefix(baseDir);
             lock (_cacheFileLock)
@@ -582,6 +585,7 @@ namespace TiefseeFilterApp
                     int c; indexed.TryGetValue(seg, out c); indexed[seg] = c + 1;
                 }
             }
+#endif
             try
             {
                 foreach (string d in Directory.GetDirectories(baseDir).OrderByDescending(x => x, StringComparer.OrdinalIgnoreCase))

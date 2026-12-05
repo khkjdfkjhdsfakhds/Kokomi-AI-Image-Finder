@@ -19,6 +19,7 @@ internal static partial class Program
     private static string UserHome => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     private static string InstancePath => Path.Combine(DataDir, "instance.json");
     private static readonly ManualResetEventSlim ShutdownFinished = new();
+    private static readonly ManualResetEventSlim StartupScanInitiated = new();
     private static bool _listenerNoInherit;
 
     private static int Main(string[] args)
@@ -43,11 +44,12 @@ internal static partial class Program
                 LoadConfig();
                 CleanupDropDir();
                 CleanupLeftoverViewDirsOnStartup();
+                new Thread(StartupBackgroundWork) { IsBackground = true, Name = "Startup" }.Start();
+                StartupScanInitiated.Wait(300);
                 BindMacListener();
                 string url = "http://127.0.0.1:" + Port;
                 LogInfo($"启动 {AppVersionText} 进程={Environment.ProcessId} 端口={Port} 数据目录={DataDir}");
                 ThreadPool.QueueUserWorkItem(_ => AcceptLoop());
-                new Thread(StartupBackgroundWork) { IsBackground = true, Name = "Startup", Priority = ThreadPriority.BelowNormal }.Start();
                 _bgTimer = new Timer(BackgroundTick, null, 3000, 4000);
                 StartThumbCacheStatsScan();
                 StartUpdateChecker();

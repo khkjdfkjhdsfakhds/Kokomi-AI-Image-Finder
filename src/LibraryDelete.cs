@@ -117,6 +117,9 @@ namespace TiefseeFilterApp
             var sharedNames = new HashSet<string>();
             var purgeMd5 = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var purgePaths = new HashSet<string>(PathComparer);
+#if MACOS
+            SqlitePlanPurge(plan.Target, others, plan.Entries, purgePaths, purgeMd5, sharedNames, ref plan.TotalUnder, ref plan.Shared);
+#else
             lock (_cacheFileLock)
             {
                 var mem = EnsureCacheLoadedLocked();
@@ -142,6 +145,7 @@ namespace TiefseeFilterApp
                         if (purgeMd5.Count == 0) break;
                     }
             }
+#endif
             plan.SharedWith = sharedNames.ToList();
             lock (_starLock)
             {
@@ -231,6 +235,9 @@ namespace TiefseeFilterApp
                 int indexRemoved = 0;
                 if (plan.Entries.Count > 0)
                 {
+#if MACOS
+                    indexRemoved = SqliteDeletePaths(plan.Entries.Select(ce => ce.p));
+#else
                     lock (_cacheFileLock)
                     {
                         var mem = EnsureCacheLoadedLocked();
@@ -246,6 +253,7 @@ namespace TiefseeFilterApp
                             return new Dictionary<string, object> { { "error", "缓存文件正被占用，这次没有删除（图库还在列表里，稍后再删一次即可）。" } };
                         }
                     }
+#endif
                 }
                 // ② 从列表去掉
                 lock (_stateLock)

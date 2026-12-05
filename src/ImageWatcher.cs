@@ -132,7 +132,11 @@ namespace TiefseeFilterApp
             var sw = Stopwatch.StartNew();
             var files = EnumerateImagesSafe(folder, recursive);
             HashSet<string> known;
+#if MACOS
+            known = SqliteGetPathSetForFolder(folder, recursive);
+#else
             lock (_stateLock) { known = new HashSet<string>(_knownPaths, PathComparer); }
+#endif
             var onDisk = new HashSet<string>(PathComparer);
             DateTime ready = DateTime.UtcNow.AddSeconds(-10);
             int added = 0, removed = 0;
@@ -146,16 +150,16 @@ namespace TiefseeFilterApp
         }
 
         private static readonly object _flushLock = new object();
-        private static void FlushPendingImages() { lock (_flushLock) { FlushPendingImagesCore(); } }
+        private static void FlushPendingImages() { lock (_flushLock) { FlushPendingImagesCore(false); } }
         /// <summary>立即处理待收录 / 待移除的文件（撤销移动等操作后调用，不受「自动监控新图」开关影响）。</summary>
-        private static void FlushPendingImagesNow() { FlushPendingImages(); }
+        private static void FlushPendingImagesNow() { lock (_flushLock) { FlushPendingImagesCore(true); } }
 
-        private static void FlushPendingImagesCore()
+        private static void FlushPendingImagesCore(bool immediate)
         {
-            bool isScanningNow, enableStealth, fastAlpha, dedupe, recursive, aiOnly;
+            bool isScanningNow, isReconcilingNow, enableStealth, fastAlpha, dedupe, recursive, aiOnly;
             string folder;
-            lock (_stateLock) { isScanningNow = _scanning; folder = _currentFolder; enableStealth = _currentStealth; fastAlpha = _currentFastAlpha; dedupe = _currentDedupe; recursive = _currentRecursive; aiOnly = _currentAiOnly; }
-            if (isScanningNow || string.IsNullOrEmpty(folder)) return;
+            lock (_stateLock) { isScanningNow = _scanning; isReconcilingNow = _reconciling; folder = _currentFolder; enableStealth = _currentStealth; fastAlpha = _currentFastAlpha; dedupe = _currentDedupe; recursive = _currentRecursive; aiOnly = _currentAiOnly; }
+            if (isScanningNow || (!immediate && isReconcilingNow) || string.IsNullOrEmpty(folder)) return;
 
             if (Interlocked.Exchange(ref _watcherOverflow, 0) == 1)
             {
@@ -196,13 +200,20 @@ namespace TiefseeFilterApp
             int cacheVer = GetTargetCacheVer(enableStealth, fastAlpha);
             var newRecs = new List<ImageRecord>();
             var newCache = new List<CacheEntry>();
+#if MACOS
+            var knownInCache = new HashSet<string>(PathComparer);
+#endif
             foreach (var fi in readyInfos)
             {
                 try
                 {
                     long ticks = fi.LastWriteTimeUtc.Ticks, size = fi.Length;
                     CacheEntry old;
+#if MACOS
+                    if (SqliteTryGetEntry(fi.FullName, out old)) knownInCache.Add(fi.FullName);
+#else
                     lock (_cacheFileLock) { EnsureCacheLoadedLocked().TryGetValue(fi.FullName, out old); }
+#endif
                     if (IsCacheHit(old, ticks, size, cacheVer))
                     {
                         string q = old.qq ?? "";
@@ -238,6 +249,14 @@ namespace TiefseeFilterApp
             if (archiveTargets.Count > 0) ApplySourceArchive(archiveTargets);
             // Keep all paths here so the watcher can promote a hidden duplicate after deletion.
 
+#if MACOS
+            var confirmedDeletes = new List<string>();
+            foreach (string p in deletes)
+            {
+                if (!File.Exists(p)) confirmedDeletes.Add(p);
+            }
+            if (confirmedDeletes.Count > 0) SqliteDeletePaths(confirmedDeletes);
+#endif
             var reevaluate = new List<string>();
             lock (_stateLock)
             {
@@ -259,7 +278,11 @@ namespace TiefseeFilterApp
                 // 2) 新增 / 更新
                 foreach (var nr in newRecs)
                 {
+#if MACOS
+                    bool wasKnown = knownInCache.Contains(nr.path) || _recByPath.ContainsKey(nr.path);
+#else
                     bool wasKnown = !_knownPaths.Add(nr.path);
+#endif
                     ImageRecord old;
                     if (aiOnly && string.Equals(nr.source, "none", StringComparison.Ordinal))
                     {
@@ -272,6 +295,14 @@ namespace TiefseeFilterApp
                     }
                     if (_recByPath.TryGetValue(nr.path, out old))
                     {
+                        if (old.mtime == nr.mtime && old.size == nr.size &&
+                            string.Equals(old.source, nr.source, StringComparison.Ordinal) &&
+                            string.Equals(old.model, nr.model, StringComparison.Ordinal) &&
+                            string.Equals(old.prompt, nr.prompt, StringComparison.Ordinal) &&
+                            string.Equals(old.sender_qq, nr.sender_qq, StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
                         ReplaceRecordLocked(old, nr);
                         upgradedCount++;
                         continue;
@@ -318,10 +349,15 @@ namespace TiefseeFilterApp
             // 被删除的代表图：同一张图的其它副本（Ori / Thumb）重新参与收录
             if (reevaluate.Count > 0)
             {
+#if MACOS
+                foreach (string p in SqliteFindPathsByMd5UnderFolder(folder, recursive, reevaluate))
+                    _pendingImages[p] = DateTime.UtcNow.AddSeconds(-10);
+#else
                 var want = new HashSet<string>(reevaluate, PathComparer);
                 List<string> known;
                 lock (_stateLock) { known = _knownPaths.ToList(); }
                 foreach (string p in known) { string m = ExtractNtqqMd5Key(p); if (m.Length > 0 && want.Contains(m)) _pendingImages[p] = DateTime.UtcNow.AddSeconds(-10); }
+#endif
             }
         }
 
