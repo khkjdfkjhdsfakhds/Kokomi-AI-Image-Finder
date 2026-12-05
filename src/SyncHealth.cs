@@ -53,7 +53,7 @@ namespace TiefseeFilterApp
                     string lastExport = "";
                     Dictionary<string, object> st = null;
                     if (g > 0) state.TryGetValue(g.ToString(CultureInfo.InvariantCulture), out st);
-                    else if (g <= -2) stateAll.Friends.TryGetValue((-g).ToString(CultureInfo.InvariantCulture), out st);
+                    else if (g <= -2) st = LookupFriendCheckpointForDisplay(stateAll, (-g).ToString(CultureInfo.InvariantCulture));
                     if (st != null)
                     {
                         long le;

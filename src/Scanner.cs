@@ -317,16 +317,29 @@ namespace TiefseeFilterApp
 
         private static List<FileInfo> EnumerateImagesSafe(string folder, bool recursive, out bool permissionDenied)
         {
+            return EnumerateImagesSafe(folder, recursive, out permissionDenied, out _);
+        }
+
+        private static List<FileInfo> EnumerateImagesSafe(string folder, bool recursive, out bool permissionDenied, out bool incomplete)
+        {
             // 先找出所有子文件夹（数量少），再多个文件夹同时列文件（v3.4：固态硬盘上快很多，QQ 图库按月份 / Ori / Thumb 正好分成几十个文件夹）
-            int denied = 0;
+            int denied = 0, errors = 0;
             var dirs = new List<DirectoryInfo>();
             var stack = new Stack<DirectoryInfo>();
             stack.Push(new DirectoryInfo(folder));
             while (stack.Count > 0)
             {
                 var dir = stack.Pop();
+#if MACOS
+                if (NativeMethods.IsPathPermissionDenied(dir.FullName))
+                {
+                    Interlocked.Increment(ref denied);
+                    LogWarn("枚举目录无权限 " + dir.FullName);
+                    continue;
+                }
+#endif
                 if (!recursive) { dirs.Add(dir); continue; }
-                bool dirDenied = false;
+                bool dirFailed = false;
                 try
                 {
                     foreach (var sub in dir.EnumerateDirectories())
@@ -337,9 +350,9 @@ namespace TiefseeFilterApp
                         if (!sub.Name.Equals(ViewDirName, StringComparison.OrdinalIgnoreCase)) stack.Push(sub);
                     }
                 }
-                catch (UnauthorizedAccessException ex) { dirDenied = true; Interlocked.Increment(ref denied); LogWarn("枚举目录无权限 " + dir.FullName + "：" + ex.Message); }
-                catch (Exception ex) { LogWarn("枚举目录失败 " + dir.FullName + "：" + ex.Message); }
-                if (!dirDenied) dirs.Add(dir);
+                catch (UnauthorizedAccessException ex) { dirFailed = true; Interlocked.Increment(ref denied); LogWarn("枚举目录无权限 " + dir.FullName + "：" + ex.Message); }
+                catch (Exception ex) { dirFailed = true; Interlocked.Increment(ref errors); LogWarn("枚举目录失败 " + dir.FullName + "：" + ex.Message); }
+                if (!dirFailed) dirs.Add(dir);
             }
             var parts = new List<FileInfo>[dirs.Count];
             var po = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(8, Math.Max(2, Environment.ProcessorCount)) };
@@ -348,6 +361,15 @@ namespace TiefseeFilterApp
                 var local = new List<FileInfo>();
                 try
                 {
+#if MACOS
+                    if (NativeMethods.IsPathPermissionDenied(dirs[i].FullName))
+                    {
+                        Interlocked.Increment(ref denied);
+                        LogWarn("枚举目录无权限 " + dirs[i].FullName);
+                        parts[i] = local;
+                        return;
+                    }
+#endif
                     foreach (var fi in dirs[i].EnumerateFiles())
                     {
 #if MACOS
@@ -358,10 +380,11 @@ namespace TiefseeFilterApp
                     }
                 }
                 catch (UnauthorizedAccessException ex) { Interlocked.Increment(ref denied); LogWarn("枚举目录无权限 " + dirs[i].FullName + "：" + ex.Message); }
-                catch (Exception ex) { LogWarn("枚举目录失败 " + dirs[i].FullName + "：" + ex.Message); }
+                catch (Exception ex) { Interlocked.Increment(ref errors); LogWarn("枚举目录失败 " + dirs[i].FullName + "：" + ex.Message); }
                 parts[i] = local;
             });
             permissionDenied = denied > 0;
+            incomplete = denied > 0 || errors > 0;
             int total = 0;
             foreach (var p in parts) total += p.Count;
             var list = new List<FileInfo>(total);
@@ -404,17 +427,24 @@ namespace TiefseeFilterApp
             return t.Length == 0 ? "/" : t;
         }
 
-        private static List<(string FullPath, bool IsLeaf)> EnumerateDirsMac(string folder, bool recursive, out bool permissionDenied)
+        private static List<(string FullPath, bool IsLeaf)> EnumerateDirsMac(string folder, bool recursive, out bool permissionDenied, out bool hadErrors, List<string> failedDirPrefixes)
         {
-            int denied = 0;
+            int denied = 0, errors = 0;
             var dirs = new List<(string FullPath, bool IsLeaf)>();
             var stack = new Stack<DirectoryInfo>();
             stack.Push(new DirectoryInfo(folder));
             while (stack.Count > 0)
             {
                 var dir = stack.Pop();
+                if (NativeMethods.IsPathPermissionDenied(dir.FullName))
+                {
+                    Interlocked.Increment(ref denied);
+                    failedDirPrefixes?.Add(DirectoryPrefix(dir.FullName));
+                    LogWarn("枚举目录无权限 " + dir.FullName);
+                    continue;
+                }
                 bool hasSub = false;
-                bool dirDenied = false;
+                bool dirFailed = false;
                 if (recursive)
                 {
                     try
@@ -429,18 +459,39 @@ namespace TiefseeFilterApp
                             }
                         }
                     }
-                    catch (UnauthorizedAccessException ex) { dirDenied = true; Interlocked.Increment(ref denied); LogWarn("枚举目录无权限 " + dir.FullName + "：" + ex.Message); }
-                    catch (Exception ex) { LogWarn("枚举目录失败 " + dir.FullName + "：" + ex.Message); }
+                    catch (UnauthorizedAccessException ex)
+                    {
+                        dirFailed = true;
+                        Interlocked.Increment(ref denied);
+                        failedDirPrefixes?.Add(DirectoryPrefix(dir.FullName));
+                        LogWarn("枚举目录无权限 " + dir.FullName + "：" + ex.Message);
+                    }
+                    catch (Exception ex)
+                    {
+                        dirFailed = true;
+                        Interlocked.Increment(ref errors);
+                        failedDirPrefixes?.Add(DirectoryPrefix(dir.FullName));
+                        LogWarn("枚举目录失败 " + dir.FullName + "：" + ex.Message);
+                    }
                 }
-                if (!dirDenied) dirs.Add((dir.FullName, !recursive || !hasSub));
+                if (!dirFailed) dirs.Add((dir.FullName, !recursive || !hasSub));
             }
             permissionDenied = denied > 0;
+            hadErrors = errors > 0;
             return dirs;
         }
 
-        private static List<DiskFileEntry> EnumerateSingleDirMac(string dirFull, EnumerationOptions opts, ref int denied)
+        private static List<DiskFileEntry> EnumerateSingleDirMac(string dirFull, EnumerationOptions opts, out bool completed, out bool permissionDenied)
         {
+            completed = false;
+            permissionDenied = false;
             var local = new List<DiskFileEntry>();
+            if (NativeMethods.IsPathPermissionDenied(dirFull))
+            {
+                permissionDenied = true;
+                LogWarn("枚举目录无权限 " + dirFull);
+                return local;
+            }
             try
             {
                 var enumerable = new FileSystemEnumerable<DiskFileEntry>(
@@ -456,8 +507,9 @@ namespace TiefseeFilterApp
                         && entry.Length > 0
                 };
                 foreach (var item in enumerable) local.Add(item);
+                completed = true;
             }
-            catch (UnauthorizedAccessException ex) { Interlocked.Increment(ref denied); LogWarn("枚举目录无权限 " + dirFull + "：" + ex.Message); }
+            catch (UnauthorizedAccessException ex) { permissionDenied = true; LogWarn("枚举目录无权限 " + dirFull + "：" + ex.Message); }
             catch (Exception ex) { LogWarn("枚举目录失败 " + dirFull + "：" + ex.Message); }
             return local;
         }
@@ -807,15 +859,18 @@ namespace TiefseeFilterApp
             return finalList;
         }
 
-        private static void AssignOrReuseRecordIdsLocked(List<ImageRecord> finalList, Dictionary<int, ImageRecord> byId, bool reuseExisting)
+        private static void AssignOrReuseRecordIdsLocked(List<ImageRecord> finalList, Dictionary<int, ImageRecord> byId, bool reuseExisting, bool dedupeOriThumb)
         {
+            var usedIds = new HashSet<int>(finalList.Count);
             foreach (var r in finalList)
             {
                 ImageRecord existing = null;
                 if (reuseExisting)
                 {
-                    _recByPath.TryGetValue(r.path, out existing);
-                    if (existing == null && !string.IsNullOrEmpty(r.md5)) _recByMd5.TryGetValue(r.md5, out existing);
+                    if (_recByPath.TryGetValue(r.path, out var byPath) && usedIds.Add(byPath.id))
+                        existing = byPath;
+                    else if (dedupeOriThumb && !string.IsNullOrEmpty(r.md5) && _recByMd5.TryGetValue(r.md5, out var byMd5) && usedIds.Add(byMd5.id))
+                        existing = byMd5;
                 }
                 if (existing != null)
                 {
@@ -831,7 +886,9 @@ namespace TiefseeFilterApp
                 }
                 else
                 {
-                    r.id = Interlocked.Increment(ref _nextRecordId);
+                    int newId;
+                    do { newId = Interlocked.Increment(ref _nextRecordId); } while (!usedIds.Add(newId));
+                    r.id = newId;
                 }
                 byId[r.id] = r;
             }
@@ -854,7 +911,7 @@ namespace TiefseeFilterApp
                 lock (_stateLock)
                 {
                     if (token != _scanToken) return;
-                    AssignOrReuseRecordIdsLocked(finalList, byId, false);
+                    AssignOrReuseRecordIdsLocked(finalList, byId, false, dedupeOriThumb);
                     _records = finalList; _recordsById = byId; _dedupedCount = deduped;
                     RebuildRecordIndexLocked();
                     RecountStatsLocked();
@@ -928,15 +985,16 @@ namespace TiefseeFilterApp
                 };
                 const int dirBatchSize = 4;
                 var enumPo = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(4, Math.Max(2, Environment.ProcessorCount)) };
-                var batchResults = new List<(string DirPath, bool IsLeaf, List<DiskFileEntry> Files)>(dirBatchSize);
+                var batchResults = new List<(string DirPath, bool IsLeaf, bool Completed, List<DiskFileEntry> Files)>(dirBatchSize);
 
                 foreach (string root in roots)
                 {
                     if (token != _scanToken) return;
                     if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) continue;
 
-                    bool enumPermissionDenied;
-                    var dirs = EnumerateDirsMac(root, recursive, out enumPermissionDenied);
+                    var failedDirPrefixes = new List<string>();
+                    bool enumPermissionDenied, enumHadErrors;
+                    var dirs = EnumerateDirsMac(root, recursive, out enumPermissionDenied, out enumHadErrors, failedDirPrefixes);
                     if (token != _scanToken) return;
 
                     var existingDirs = new HashSet<string>(dirs.Count, PathComparer);
@@ -949,43 +1007,53 @@ namespace TiefseeFilterApp
                     }
 
                     var nonLeafSeen = new HashSet<string>(PathComparer);
+                    var incompleteDirs = new HashSet<string>(PathComparer);
                     int rootFiles = 0;
                     int fileDenied = 0;
+                    int fileIncomplete = 0;
 
                     for (int start = 0; start < dirs.Count; start += dirBatchSize)
                     {
                         if (token != _scanToken) return;
                         int count = Math.Min(dirBatchSize, dirs.Count - start);
-                        var enumerated = new List<DiskFileEntry>[count];
+                        var enumerated = new (List<DiskFileEntry> Files, bool Completed, bool Denied)[count];
                         Parallel.For(0, count, enumPo, j =>
                         {
-                            enumerated[j] = EnumerateSingleDirMac(dirs[start + j].FullPath, opts, ref fileDenied);
+                            var files = EnumerateSingleDirMac(dirs[start + j].FullPath, opts, out bool dirCompleted, out bool dirDenied);
+                            enumerated[j] = (files, dirCompleted, dirDenied);
                         });
                         batchResults.Clear();
                         for (int j = 0; j < count; j++)
                         {
-                            var list = enumerated[j];
-                            rootFiles += list.Count;
-                            totalFiles += list.Count;
-                            batchResults.Add((dirs[start + j].FullPath, dirs[start + j].IsLeaf, list));
+                            var res = enumerated[j];
+                            if (!res.Completed)
+                            {
+                                fileIncomplete++;
+                                failedDirPrefixes.Add(DirectoryPrefix(dirs[start + j].FullPath));
+                            }
+                            if (res.Denied) fileDenied++;
+                            rootFiles += res.Files.Count;
+                            totalFiles += res.Files.Count;
+                            batchResults.Add((dirs[start + j].FullPath, dirs[start + j].IsLeaf, res.Completed, res.Files));
                         }
-                        SqliteDiffDirectoryBatch(recursive, batchResults, targetCacheVer, CurrentModelVer, aiOnly,
-                            toParse, oldAiHits, deletedPaths, nonLeafSeen, ref anyVisibleDelta, ref cacheHits);
+                        SqliteDiffDirectoryBatch(batchResults, targetCacheVer, CurrentModelVer, aiOnly,
+                            toParse, oldAiHits, deletedPaths, nonLeafSeen, incompleteDirs, ref anyVisibleDelta, ref cacheHits);
                     }
                     batchResults.Clear();
-                    if (fileDenied > 0) enumPermissionDenied = true;
+                    bool rootPermissionDenied = enumPermissionDenied || fileDenied > 0;
+                    bool rootAnyIncomplete = rootPermissionDenied || enumHadErrors || fileIncomplete > 0;
                     if (token != _scanToken) return;
 
-                    if (rootFiles == 0 && enumPermissionDenied)
+                    if (rootPermissionDenied)
                     {
                         HandleWatchPermissionDenied(root, "目录枚举无权限");
-                        deniedRoots++;
+                        if (rootFiles == 0) deniedRoots++;
                     }
-                    else
+                    if (!(rootFiles == 0 && rootPermissionDenied))
                     {
-                        if (recursive && !enumPermissionDenied)
-                            SqliteCollectDeletedRecursivePaths(root, existingDirs, nonLeafDirs, nonLeafSeen, aiOnly, deletedPaths, ref anyVisibleDelta);
-                        if (!enumPermissionDenied)
+                        if (recursive)
+                            SqliteCollectDeletedRecursivePaths(root, existingDirs, nonLeafDirs, nonLeafSeen, incompleteDirs, failedDirPrefixes, aiOnly, deletedPaths, ref anyVisibleDelta);
+                        if (!rootAnyIncomplete)
                             scannedRoots.Add(root);
                     }
                 }
@@ -1097,7 +1165,7 @@ namespace TiefseeFilterApp
                     lock (_stateLock)
                     {
                         if (token != _scanToken) return;
-                        AssignOrReuseRecordIdsLocked(finalList, byId, !isInitialScan);
+                        AssignOrReuseRecordIdsLocked(finalList, byId, !isInitialScan, dedupeOriThumb);
                         _records = finalList; _recordsById = byId; _dedupedCount = deduped;
                         RebuildRecordIndexLocked();
                         RecountStatsLocked();
@@ -1387,7 +1455,7 @@ namespace TiefseeFilterApp
         {
             var stats = NewEmptyStats();
             var qqCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            int ntqq = 0, unmatched = 0;
+            int ntqq = 0;
             foreach (var r in _records)
             {
                 stats["all"] = stats["all"] + 1;
@@ -1395,13 +1463,18 @@ namespace TiefseeFilterApp
                 stats.TryGetValue(r.source, out c); stats[r.source] = c + 1;
                 if (!string.IsNullOrEmpty(r.sender_qq)) { qqCounts.TryGetValue(r.sender_qq, out c); qqCounts[r.sender_qq] = c + 1; }
                 if (!string.IsNullOrEmpty(r.origin_tag) || !string.IsNullOrEmpty(r.md5)) ntqq++;
-                if (IsUnmatchedAiRecord(r)) unmatched++;
             }
-            _stats = stats; _qqCounts = qqCounts; _unmatchedAiCount = unmatched;
             _isQqLibrary = string.Equals(_currentLibraryKind, "qq_all", StringComparison.OrdinalIgnoreCase)
                 || _currentRoots.Any(IsQqLibraryFolder)
                 || IsQqLibraryFolder(_currentFolder)
                 || (_records.Count > 0 && ntqq * 10 >= _records.Count * 3);
+            int unmatched = 0;
+            if (_isQqLibrary)
+            {
+                foreach (var r in _records)
+                    if (IsUnmatchedAiRecord(r)) unmatched++;
+            }
+            _stats = stats; _qqCounts = qqCounts; _unmatchedAiCount = unmatched;
         }
 
         // 当前图库是不是 QQ 缓存图（2026-12-03）：路径在 QQ 的 nt_qq 目录下，或三成以上的图在 Ori / Thumb 目录里、文件名是 QQ 的 32 位编码。

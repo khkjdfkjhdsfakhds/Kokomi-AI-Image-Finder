@@ -321,10 +321,8 @@ namespace TiefseeFilterApp
                 // ① 索引：从内存去掉后重写缓存文件；失败就放回内存、什么都不改（图库留在列表里，可以稍后再删）
                 int indexRemoved = 0;
 #if MACOS
-                if (plan.Entries.Count > 0)
-                    indexRemoved = SqliteDeletePaths(plan.Entries.Select(ce => ce.p));
-                if (plan.ClearScannedRoots.Count > 0)
-                    SqliteClearRootScanned(plan.ClearScannedRoots);
+                if (!SqliteTryDeletePaths(plan.Entries.Select(ce => ce.p), out indexRemoved, plan.ClearScannedRoots))
+                    return new Dictionary<string, object> { { "error", "缓存数据库正被占用或写入失败，这次没有删除（图库还在列表里，稍后再删一次即可）。" } };
 #else
                 if (plan.Entries.Count > 0)
                 {

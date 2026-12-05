@@ -166,6 +166,7 @@ namespace TiefseeFilterApp
 
         private sealed class QceExportStateData
         {
+            public string LastSelfUin = "";
             public readonly Dictionary<string, Dictionary<string, object>> Groups = new Dictionary<string, Dictionary<string, object>>();
             public readonly Dictionary<string, Dictionary<string, object>> Friends = new Dictionary<string, Dictionary<string, object>>();
         }
@@ -178,6 +179,7 @@ namespace TiefseeFilterApp
                 string clean = (text ?? "").TrimStart('\uFEFF');
                 var root = NewJson().DeserializeObject(clean) as IDictionary<string, object>;
                 if (root == null) return false;
+                res.LastSelfUin = JStr(root, "last_self_uin");
                 res.Groups.Clear();
                 res.Friends.Clear();
                 var groups = JGet(root, "groups") as IDictionary<string, object>;

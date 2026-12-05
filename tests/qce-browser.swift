@@ -34,7 +34,7 @@ struct QceBrowserTest {
             _ = try await view.evaluateJavaScript(##"document.querySelector('#qcePop button[onclick*="openQceSettings"]').click()"##)
             try await waitFor(view, ##"document.querySelector("#qceModal").offsetWidth > 0 && document.querySelector("#qceDirInput").offsetWidth > 0 && document.querySelector("#qceDetect").textContent.includes("launcher-user.sh") && document.querySelector("#grpList").textContent.includes("Synthetic online group") && document.querySelector("#qceIncludeFriends").checked === false"##, "QCE settings and online group")
             _ = try await view.evaluateJavaScript(##"document.querySelector("#qceIncludeFriends").click()"##)
-            try await waitFor(view, ##"document.querySelector("#qceFriendsWrap").offsetWidth > 0 && document.querySelector("#friendList").textContent.includes("Synthetic friend")"##, "opt-in friend list loaded")
+            try await waitFor(view, ##"document.querySelector("#qceFriendsWrap").offsetWidth > 0 && document.querySelector("#friendList").textContent.includes("Synthetic friend") && document.querySelector("#friendList").textContent.includes("覆盖") && document.querySelector("#friendList").textContent.includes("未完整")"##, "opt-in friend list loaded")
             _ = try await view.evaluateJavaScript(##"document.querySelector("#qceModal .modal-foot button").click(); document.querySelector("#btnQceSemiSync").click()"##)
             try await waitFor(view, ##"document.querySelector("#qceTriggerText").textContent.includes("更新中")"##, "QCE export started from semi-auto pill")
             _ = try await view.evaluateJavaScript(##"document.querySelector("#qceTrigger").click()"##)

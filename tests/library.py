@@ -68,6 +68,8 @@ def test(binary):
         with backend(binary, home, home / "state") as (_, url, data):
             records = scan(url, a)
             assert len(records) == 5 and "图库外.png" not in records
+            assert request(url, "/api/scan_status")["unmatched_ai_count"] == 0
+            assert request(url, "/api/qce/status")["unmatched_ai_count"] == 0
             record = records["角色.png"]
             assert set(query(url, subdir="创作")) == {"角色.png"}, request(url, "/api/facets")
             assert {x["path"] for x in request(url, "/api/facets")["subdirs"]["items"]} >= {"创作", "创作/角色"}
@@ -398,7 +400,67 @@ def test_sqlite_cache_and_instant_startup(binary):
         print("PASS SQLite pruned deleted entries, retained 'none' entries on disk, and produced 0 ERROR log lines")
 
 
+def test_library_delete_rollback(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-lib-del-rollback-") as tmp:
+        home = Path(tmp).resolve()
+        a, b, _ = make_libraries(home)
+        data = home / "state"
+        sqlite_path = data / "tiefsee_filter_cache.sqlite"
+        with backend(binary, home, data) as (_, url, _):
+            records = scan(url, a)
+            from images import thumbnail
+            thumbnail(url, records["角色.png"])
+            scan(url, b)
+            thumbs_before = list((data / "thumb_cache").rglob("*.jpg"))
+            assert len(thumbs_before) >= 1
+
+            with sqlite3.connect(str(sqlite_path), timeout=5) as conn:
+                conn.execute(
+                    "CREATE TRIGGER fail_delete_cache BEFORE DELETE ON cache_entries "
+                    "BEGIN SELECT RAISE(ABORT, 'simulated delete failure'); END;"
+                )
+                conn.commit()
+            try:
+                failed = request(url, "/api/library_delete", {"path": str(a)})
+                assert "error" in failed, failed
+                favs = {f["path"] for f in request(url, "/api/config")["folder_favs"]}
+                assert str(a.resolve()) in favs, favs
+                assert all(p.is_file() for p in thumbs_before)
+                with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+                    rows_a = conn.execute(
+                        "SELECT count(*) FROM cache_entries WHERE path LIKE ?",
+                        (str(a.resolve()) + "/%",),
+                    ).fetchone()[0]
+                    root_marker = conn.execute(
+                        "SELECT count(*) FROM cache_meta WHERE key = ?",
+                        ("root_scanned:" + str(a.resolve()),),
+                    ).fetchone()[0]
+                assert rows_a > 0 and root_marker == 1, (rows_a, root_marker)
+            finally:
+                with sqlite3.connect(str(sqlite_path), timeout=5) as conn:
+                    conn.execute("DROP TRIGGER IF EXISTS fail_delete_cache;")
+                    conn.commit()
+
+            removed = request(url, "/api/library_delete", {"path": str(a)})
+            assert removed.get("ok"), removed
+            favs_after = {f["path"] for f in request(url, "/api/config")["folder_favs"]}
+            assert str(a.resolve()) not in favs_after, favs_after
+            with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+                rows_after = conn.execute(
+                    "SELECT count(*) FROM cache_entries WHERE path LIKE ?",
+                    (str(a.resolve()) + "/%",),
+                ).fetchone()[0]
+                root_marker_after = conn.execute(
+                    "SELECT count(*) FROM cache_meta WHERE key = ?",
+                    ("root_scanned:" + str(a.resolve()),),
+                ).fetchone()[0]
+            assert rows_after == 0 and root_marker_after == 0, (rows_after, root_marker_after)
+            assert not any(p.is_file() for p in thumbs_before)
+        print("PASS SQLite delete failure rollback preserves folder_favs, rows, root_scanned, and thumbnails")
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     test(binary)
     test_sqlite_cache_and_instant_startup(binary)
+    test_library_delete_rollback(binary)

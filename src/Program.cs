@@ -119,7 +119,7 @@ namespace TiefseeFilterApp
 
         private static bool IsUnmatchedAiRecord(ImageRecord r)
         {
-            return r != null && !string.Equals(r.source, "none", StringComparison.Ordinal) && r.group_id == -1 && string.IsNullOrEmpty(r.sender_qq);
+            return _isQqLibrary && r != null && !string.Equals(r.source, "none", StringComparison.Ordinal) && r.group_id == -1 && string.IsNullOrEmpty(r.sender_qq);
         }
 #if !MACOS
         private static readonly HashSet<string> _createdViewRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

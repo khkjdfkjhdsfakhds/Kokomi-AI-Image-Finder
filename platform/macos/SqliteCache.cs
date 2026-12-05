@@ -448,11 +448,6 @@ internal static partial class Program
         finally { SqliteNative.Finalize(checkStmt); }
     }
 
-    private static List<CacheEntry> SqliteQueryEntriesForFolder(string folder, bool recursive, bool aiOnly)
-    {
-        return string.IsNullOrEmpty(folder) ? new List<CacheEntry>() : SqliteQueryEntriesForRoots(new[] { folder }, recursive, aiOnly);
-    }
-
     private static List<CacheEntry> SqliteQueryEntriesForRoots(IReadOnlyList<string> roots, bool recursive, bool aiOnly)
     {
         var list = new List<CacheEntry>();
@@ -488,13 +483,6 @@ internal static partial class Program
             finally { SqliteNative.Finalize(stmt); }
         }
         return list;
-    }
-
-    private static bool SqliteTryLoadSnapshotForFolder(string folder, bool recursive, bool aiOnly, out List<CacheEntry> entries)
-    {
-        entries = new List<CacheEntry>();
-        if (string.IsNullOrEmpty(folder)) return false;
-        return SqliteTryLoadSnapshotForRoots(new[] { folder }, recursive, aiOnly, out entries);
     }
 
     private static bool SqliteTryLoadSnapshotForRoots(IReadOnlyList<string> roots, bool recursive, bool aiOnly, out List<CacheEntry> entries)
@@ -575,38 +563,6 @@ internal static partial class Program
         }
     }
 
-    private static void SqliteClearRootScanned(IEnumerable<string> roots)
-    {
-        var list = NormalizeDistinctRoots(roots);
-        if (list.Count == 0) return;
-        lock (_cacheFileLock)
-        {
-            IntPtr db = EnsureCacheDbOpenedLocked();
-            SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
-            bool committed = false;
-            IntPtr stmt = IntPtr.Zero;
-            try
-            {
-                stmt = SqliteNative.PrepareOrThrow(db, "DELETE FROM cache_meta WHERE key = ?1;");
-                foreach (string nr in list)
-                {
-                    SqliteNative.Reset(stmt);
-                    SqliteNative.ClearBindings(stmt);
-                    SqliteNative.BindText(stmt, 1, "root_scanned:" + nr);
-                    SqliteNative.StepDoneOrThrow(db, stmt);
-                }
-                SqliteNative.ExecOrThrow(db, "COMMIT;");
-                committed = true;
-            }
-            catch (Exception ex) { LogError("清理 SQLite 根目录标记失败", ex); }
-            finally
-            {
-                if (stmt != IntPtr.Zero) SqliteNative.Finalize(stmt);
-                if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
-            }
-        }
-    }
-
     private static bool SqliteTryGetEntry(string path, out CacheEntry ce)
     {
         ce = null;
@@ -666,13 +622,13 @@ internal static partial class Program
     /// Zero "none" CacheEntry objects are allocated or retained.
     /// </summary>
     private static void SqliteDiffDirectoryBatch(
-        bool recursive,
-        List<(string DirPath, bool IsLeaf, List<DiskFileEntry> Files)> batch,
+        List<(string DirPath, bool IsLeaf, bool Completed, List<DiskFileEntry> Files)> batch,
         int targetCacheVer, int targetModelVer, bool aiOnly,
         List<DiskFileEntry> toParseEntries,
         Dictionary<int, CacheEntry> oldAiHits,
         List<string> deletedPaths,
         HashSet<string> nonLeafSeen,
+        HashSet<string> incompleteDirs,
         ref bool anyVisibleDelta,
         ref int cacheHits)
     {
@@ -683,8 +639,13 @@ internal static partial class Program
             IntPtr pkStmt = IntPtr.Zero;
             try
             {
-                foreach (var (dirPath, isLeaf, files) in batch)
+                foreach (var (dirPath, isLeaf, completed, files) in batch)
                 {
+                    if (!completed)
+                    {
+                        incompleteDirs?.Add(NormalizeTrimmedDirMac(dirPath));
+                        continue;
+                    }
                     if (isLeaf)
                     {
                         var dirIndex = new Dictionary<string, int>(files.Count, PathComparer);
@@ -800,6 +761,8 @@ internal static partial class Program
         HashSet<string> existingDirs,
         HashSet<string> nonLeafDirs,
         HashSet<string> nonLeafSeen,
+        HashSet<string> incompleteDirs,
+        List<string> failedDirPrefixes,
         bool aiOnly,
         List<string> deletedPaths,
         ref bool anyVisibleDelta)
@@ -808,6 +771,7 @@ internal static partial class Program
         PrefixBounds(rootFolder, out string prefix, out string upper);
         var existingLookup = existingDirs.GetAlternateLookup<ReadOnlySpan<char>>();
         var nonLeafLookup = nonLeafDirs.GetAlternateLookup<ReadOnlySpan<char>>();
+        var incompleteLookup = incompleteDirs != null ? incompleteDirs.GetAlternateLookup<ReadOnlySpan<char>>() : default;
 
         lock (_cacheFileLock)
         {
@@ -821,9 +785,20 @@ internal static partial class Program
                 while (SqliteNative.Step(stmt) == SqliteNative.Row)
                 {
                     string p = SqliteNative.ColText(stmt, 0);
+                    if (failedDirPrefixes != null && failedDirPrefixes.Count > 0)
+                    {
+                        bool underFailed = false;
+                        for (int i = 0; i < failedDirPrefixes.Count; i++)
+                        {
+                            if (p.StartsWith(failedDirPrefixes[i], PathComparison)) { underFailed = true; break; }
+                        }
+                        if (underFailed) continue;
+                    }
                     ReadOnlySpan<char> parent = Path.GetDirectoryName(p.AsSpan());
                     if (parent.Length > 1 && parent[parent.Length - 1] == Path.DirectorySeparatorChar)
                         parent = parent.Slice(0, parent.Length - 1);
+                    if (incompleteDirs != null && incompleteDirs.Count > 0 && incompleteLookup.Contains(parent))
+                        continue;
 
                     bool deleted = !existingLookup.Contains(parent)
                         || (nonLeafLookup.Contains(parent) && !nonLeafSeen.Contains(p));
@@ -874,44 +849,68 @@ internal static partial class Program
         }
     }
 
-    private static int SqliteDeletePaths(IEnumerable<string> paths)
+    private static bool SqliteTryDeletePaths(IEnumerable<string> paths, out int totalDeleted, IEnumerable<string> clearScannedRoots = null)
     {
+        totalDeleted = 0;
         var list = new List<string>();
-        foreach (string p in paths)
-            if (!string.IsNullOrEmpty(p)) list.Add(p);
-        if (list.Count == 0) return 0;
+        if (paths != null)
+        {
+            foreach (string p in paths)
+                if (!string.IsNullOrEmpty(p)) list.Add(p);
+        }
+        var clearRoots = clearScannedRoots != null ? NormalizeDistinctRoots(clearScannedRoots) : new List<string>();
+        if (list.Count == 0 && clearRoots.Count == 0) return true;
 
         lock (_cacheFileLock)
         {
-            IntPtr db = EnsureCacheDbOpenedLocked();
-            SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+            IntPtr db = IntPtr.Zero;
+            bool began = false;
             bool committed = false;
             IntPtr stmt = IntPtr.Zero;
-            int totalDeleted = 0;
+            IntPtr rootStmt = IntPtr.Zero;
             try
             {
-                stmt = SqliteNative.PrepareOrThrow(db, "DELETE FROM cache_entries WHERE path = ?1;");
-                foreach (string p in list)
+                db = EnsureCacheDbOpenedLocked();
+                SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+                began = true;
+                if (list.Count > 0)
                 {
-                    SqliteNative.Reset(stmt);
-                    SqliteNative.ClearBindings(stmt);
-                    SqliteNative.BindText(stmt, 1, p);
-                    SqliteNative.StepDoneOrThrow(db, stmt);
-                    totalDeleted += SqliteNative.Changes(db);
+                    stmt = SqliteNative.PrepareOrThrow(db, "DELETE FROM cache_entries WHERE path = ?1;");
+                    foreach (string p in list)
+                    {
+                        SqliteNative.Reset(stmt);
+                        SqliteNative.ClearBindings(stmt);
+                        SqliteNative.BindText(stmt, 1, p);
+                        SqliteNative.StepDoneOrThrow(db, stmt);
+                        totalDeleted += SqliteNative.Changes(db);
+                    }
+                }
+                if (clearRoots.Count > 0)
+                {
+                    rootStmt = SqliteNative.PrepareOrThrow(db, "DELETE FROM cache_meta WHERE key = ?1;");
+                    foreach (string nr in clearRoots)
+                    {
+                        SqliteNative.Reset(rootStmt);
+                        SqliteNative.ClearBindings(rootStmt);
+                        SqliteNative.BindText(rootStmt, 1, "root_scanned:" + nr);
+                        SqliteNative.StepDoneOrThrow(db, rootStmt);
+                    }
                 }
                 SqliteNative.ExecOrThrow(db, "COMMIT;");
                 committed = true;
-                return totalDeleted;
+                return true;
             }
             catch (Exception ex)
             {
+                totalDeleted = 0;
                 LogError("删除 SQLite 缓存条目失败", ex);
-                return 0;
+                return false;
             }
             finally
             {
                 if (stmt != IntPtr.Zero) SqliteNative.Finalize(stmt);
-                if (!committed)
+                if (rootStmt != IntPtr.Zero) SqliteNative.Finalize(rootStmt);
+                if (began && !committed && db != IntPtr.Zero)
                 {
                     try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { }
                 }
@@ -919,9 +918,10 @@ internal static partial class Program
         }
     }
 
-    private static List<string> SqliteFindPathsByMd5UnderFolder(string folder, bool recursive, IEnumerable<string> md5s)
+    private static int SqliteDeletePaths(IEnumerable<string> paths)
     {
-        return string.IsNullOrEmpty(folder) ? new List<string>() : SqliteFindPathsByMd5UnderRoots(new[] { folder }, recursive, md5s);
+        SqliteTryDeletePaths(paths, out int deleted);
+        return deleted;
     }
 
     private static List<string> SqliteFindPathsByMd5UnderRoots(IReadOnlyList<string> roots, bool recursive, IEnumerable<string> md5s)
@@ -1040,11 +1040,6 @@ internal static partial class Program
             finally { SqliteNative.Finalize(stmt); }
         }
         return indexed;
-    }
-
-    private static Dictionary<string, KeyValuePair<string, long>> SqliteSmallestPathByMd5(string folder, bool recursive, HashSet<string> wantMd5s)
-    {
-        return string.IsNullOrEmpty(folder) ? new Dictionary<string, KeyValuePair<string, long>>(StringComparer.Ordinal) : SqliteSmallestPathByMd5(new[] { folder }, recursive, wantMd5s);
     }
 
     private static Dictionary<string, KeyValuePair<string, long>> SqliteSmallestPathByMd5(IReadOnlyList<string> roots, bool recursive, HashSet<string> wantMd5s)

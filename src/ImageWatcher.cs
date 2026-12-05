@@ -41,6 +41,13 @@ namespace TiefseeFilterApp
         {
             denialReason = "";
             if (string.IsNullOrEmpty(dir)) return false;
+#if MACOS
+            if (NativeMethods.IsPathPermissionDenied(dir))
+            {
+                denialReason = "目录无访问权限：" + dir;
+                return false;
+            }
+#endif
             try
             {
                 foreach (var _ in Directory.EnumerateFileSystemEntries(dir)) break;
@@ -48,6 +55,36 @@ namespace TiefseeFilterApp
             }
             catch (UnauthorizedAccessException ex) { denialReason = ex.Message; return false; }
             catch { return true; }
+        }
+
+        private static bool HasInaccessibleDirectoryOrAncestor(string filePath, string ownerRoot, out string denialReason)
+        {
+            denialReason = "";
+            string parent = Path.GetDirectoryName(filePath);
+            if (string.IsNullOrEmpty(parent)) return false;
+            string rootNorm = TrimDirectoryEnd(ownerRoot ?? "");
+            string cur = TrimDirectoryEnd(parent);
+            while (!string.IsNullOrEmpty(cur))
+            {
+#if MACOS
+                if (NativeMethods.IsPathPermissionDenied(cur))
+                {
+                    denialReason = "目录无访问权限：" + cur;
+                    return true;
+                }
+#endif
+                if (Directory.Exists(cur) && !CanReadDirectory(cur, out denialReason))
+                    return true;
+                if (rootNorm.Length > 0 && string.Equals(cur, rootNorm, PathComparison))
+                    break;
+                string next = TrimDirectoryEnd(Path.GetDirectoryName(cur) ?? "");
+                if (string.IsNullOrEmpty(next) || string.Equals(next, cur, PathComparison))
+                    break;
+                if (rootNorm.Length > 0 && next.Length < rootNorm.Length)
+                    break;
+                cur = next;
+            }
+            return false;
         }
 
         private static void ClearPendingWatchForFolder(string folder)
@@ -287,11 +324,16 @@ namespace TiefseeFilterApp
         private static bool ReconcileWatchedFolder(string folder, bool recursive)
         {
             var sw = Stopwatch.StartNew();
-            bool permissionDenied;
-            var files = EnumerateImagesSafe(folder, recursive, out permissionDenied);
+            bool permissionDenied, incomplete;
+            var files = EnumerateImagesSafe(folder, recursive, out permissionDenied, out incomplete);
             if (permissionDenied)
             {
                 HandleWatchPermissionDenied(folder, "目录枚举无权限");
+                return false;
+            }
+            if (incomplete)
+            {
+                LogWarn("新图监控核对目录枚举未完整，跳过删除推断：" + folder);
                 return false;
             }
             HashSet<string> known;
@@ -450,9 +492,8 @@ namespace TiefseeFilterApp
                     var fi = new FileInfo(fp);
                     if (!fi.Exists)
                     {
-                        string parent = Path.GetDirectoryName(fp);
                         string parentDenial;
-                        if (!string.IsNullOrEmpty(parent) && Directory.Exists(parent) && !CanReadDirectory(parent, out parentDenial))
+                        if (HasInaccessibleDirectoryOrAncestor(fp, ownerRoot, out parentDenial))
                         {
                             HandleWatchPermissionDenied(ownerRoot, parentDenial);
                             deniedDuringReady.Add(ownerRoot);
@@ -475,20 +516,27 @@ namespace TiefseeFilterApp
                 readyInfos.RemoveAll(fi => { var o = FindOwningRoot(fi.FullName, deniedDuringReady.ToList()); return o != null; });
             }
 
+            var deniedDuringDelete = new HashSet<string>(PathComparer);
             for (int i = deletes.Count - 1; i >= 0; i--)
             {
                 string dp = deletes[i];
                 string ownerRoot = FindOwningRoot(dp, readableRoots);
                 if (ownerRoot == null) { deletes.RemoveAt(i); continue; }
                 if (File.Exists(dp)) continue;
-                string parent = Path.GetDirectoryName(dp);
                 string parentDenial;
-                if (!string.IsNullOrEmpty(parent) && Directory.Exists(parent) && !CanReadDirectory(parent, out parentDenial))
+                if (HasInaccessibleDirectoryOrAncestor(dp, ownerRoot, out parentDenial))
                 {
                     HandleWatchPermissionDenied(ownerRoot, parentDenial);
+                    deniedDuringDelete.Add(ownerRoot);
                     readableRoots.Remove(ownerRoot);
                     deletes.RemoveAt(i);
                 }
+            }
+            if (deniedDuringDelete.Count > 0)
+            {
+                var deniedList = deniedDuringDelete.ToList();
+                deletes.RemoveAll(dp => FindOwningRoot(dp, deniedList) != null);
+                readyInfos.RemoveAll(fi => FindOwningRoot(fi.FullName, deniedList) != null);
             }
 
             int cacheVer = GetTargetCacheVer(enableStealth, fastAlpha);
@@ -705,7 +753,7 @@ namespace TiefseeFilterApp
                         continue;
                     }
                     int reuse;
-                    if (!string.IsNullOrEmpty(nr.md5) && _reuseIdByMd5.TryGetValue(nr.md5, out reuse) && !_recordsById.ContainsKey(reuse)) { nr.id = reuse; _reuseIdByMd5.Remove(nr.md5); }
+                    if (dedupe && !string.IsNullOrEmpty(nr.md5) && _reuseIdByMd5.TryGetValue(nr.md5, out reuse) && !_recordsById.ContainsKey(reuse)) { nr.id = reuse; _reuseIdByMd5.Remove(nr.md5); }
                     else nr.id = Interlocked.Increment(ref _nextRecordId);
                     _recordsById[nr.id] = nr;
                     _recByPath[nr.path] = nr;

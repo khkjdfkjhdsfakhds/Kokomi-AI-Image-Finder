@@ -102,9 +102,11 @@ def mock_service(deferred=False):
                     self.send_header("Location", self.server.redirect)
                     self.end_headers()
                 elif self.authorized():
+                    napcat = {"online": self.server.online}
+                    if self.server.self_uin:
+                        napcat["selfInfo"] = {"uin": self.server.self_uin, "nick": "Synthetic account"}
                     self.reply({"success": True, "data": {"name": "QQChatExporter V6", "version": "6.2.8",
-                                "napcat": {"online": self.server.online, "selfInfo": {
-                                    "uin": "910001", "nick": "Synthetic account"}}}})
+                                "napcat": napcat}})
                 else:
                     self.reply({"success": False}, 401)
             elif self.authorized() and self.path.startswith("/api/groups?"):
@@ -132,7 +134,7 @@ def mock_service(deferred=False):
                 group = export["peer"]["peerUid"]
                 chat_type = "friend" if export["peer"]["chatType"] == 1 else "group"
                 end = export["filter"]["endTime"]
-                file = Path(export["options"]["outputDir"]) / f"{chat_type}_synthetic_{group}_{end}.json"
+                file = Path(export["options"]["outputDir"]) / f"{chat_type}_synthetic_{group}_{end}_{task['id']}.json"
                 chat_export(file, export["peer"]["peerUin"], export["sessionName"], end, chat_type)
                 self.reply({"success": True, "data": {"status": "completed", "messageCount": 1,
                                                        "filePath": str(file)}})
@@ -150,7 +152,7 @@ def mock_service(deferred=False):
                 assert opts.get("includeResourceLinks") is True, opts
                 assert opts.get("skipDownloadResourceTypes") == ["image", "video", "audio", "file"], opts
                 task_id = str(len(self.server.tasks) + 1)
-                self.server.tasks[task_id] = {"export": body, "polls": 0, "cancelled": False}
+                self.server.tasks[task_id] = {"id": task_id, "export": body, "polls": 0, "cancelled": False}
                 self.reply({"success": True, "data": {"taskId": task_id}})
             elif self.path.startswith("/api/tasks/") and self.path.endswith("/cancel"):
                 self.server.tasks[self.path.split("/")[-2]]["cancelled"] = True
@@ -177,6 +179,7 @@ def mock_service(deferred=False):
         server.name = "QQ聊天记录导出工具API"
         server.redirect = ""
         server.online = True
+        server.self_uin = "910001"
         server.hold = False
         server.on_task_poll = None
         server.tasks = {}
@@ -567,6 +570,25 @@ def browser(binary):
         mock.exports = home / "exports"
         mock.exports.mkdir()
         mock.hold = True
+        now = int(time.time())
+        (data / "qce_export_state.json").write_text(json.dumps({
+            "version": 1,
+            "groups": {},
+            "friends": {
+                "910001:910020": {
+                    "name": "Synthetic friend",
+                    "self_uin": "910001",
+                    "earliest_done": now - 7 * DAY,
+                    "latest_done": now - 2 * DAY,
+                    "last_end": now - 2 * DAY,
+                    "history_complete": False,
+                    "last_error": "",
+                    "last_export": now - 2 * DAY,
+                    "messages": 3,
+                    "file": "",
+                }
+            },
+        }), encoding="utf-8-sig")
         runner = root / "qce-browser"
         subprocess.run(["/usr/bin/xcrun", "swiftc", "-parse-as-library",
                         str(Path(__file__).with_name("qce-browser.swift")), "-o", str(runner)], check=True)
@@ -793,11 +815,251 @@ def real_error_surfacing(binary):
         print("PASS real non-backoff error surfacing and checkpoint persistence")
 
 
+def gap_no_skip_and_cancel(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, _ = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        state_path = data / "qce_export_state.json"
+        env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+
+        # 1) Gap 60d -> newest 30d chunk succeeds, middle [prevLatest, chunk1.start] fails with 2004007.
+        #    Incremental and backfill MUST both resume the middle gap instead of skipping it.
+        now = int(time.time())
+        prev_earliest = now - 90 * DAY
+        prev_latest = now - 60 * DAY
+        state_path.write_text(json.dumps({
+            "version": 1,
+            "groups": {
+                "910002": {
+                    "name": "Synthetic online group",
+                    "earliest_done": prev_earliest,
+                    "latest_done": prev_latest,
+                    "last_end": prev_latest,
+                    "history_complete": True,
+                    "last_error": "",
+                    "last_export": prev_latest,
+                    "messages": 5,
+                    "file": "",
+                }
+            },
+            "friends": {},
+        }), encoding="utf-8-sig")
+
+        fail_middle = True
+        hold_middle = False
+        observed = []
+
+        def poll(task):
+            flt = task["export"]["filter"]
+            window = (flt.get("startTime", 0), flt["endTime"])
+            if task["polls"] == 1:
+                observed.append(window)
+            if window[1] <= now - 29 * DAY:
+                if hold_middle:
+                    return {"success": True, "data": {"status": "running", "progress": 25}}
+                if fail_middle:
+                    return {"success": True, "data": {"status": "failed", "error": "result=2004007"}}
+            return None
+
+        mock.on_task_poll = poll
+        with qce_backend(binary, home, data, env) as url:
+            assert request(url, "/api/qce/config", {
+                "export_dir": str(mock.exports), "groups": ["910002"], "new_group_days": 30,
+                "auto_sync_qce": False})["ok"]
+            job = lambda: request(url, "/api/qce/status")["job"]
+            checkpoint = lambda: json.loads(state_path.read_text(encoding="utf-8-sig"))["groups"]["910002"]
+
+            assert request(url, "/api/qce/update", {"mode": "incremental"})["ok"]
+            wait_for(lambda: not job()["running"], seconds=35)
+            after_fail = checkpoint()
+            assert after_fail["history_complete"] is False, after_fail
+            assert "2004007" in after_fail["last_error"], after_fail
+            has_gap = (after_fail["latest_done"] <= prev_latest or
+                       after_fail.get("pending_gap_end", 0) > after_fail.get("pending_gap_start", 0))
+            assert has_gap, after_fail
+            assert request(url, "/api/qce/status")["backfill_count"] == 1
+
+            # Next incremental run (even BEFORE backfill) must close the unresolved middle gap!
+            fail_middle = False
+            before_resume = len(observed)
+            assert request(url, "/api/qce/update", {"mode": "incremental"})["ok"]
+            wait_for(lambda: not job()["running"], seconds=35)
+            resumed_windows = observed[before_resume:]
+            assert any(s <= prev_latest <= e for s, e in resumed_windows), resumed_windows
+            assert any(prev_latest + 20 * DAY <= e <= now - 29 * DAY for _, e in resumed_windows), resumed_windows
+            after_resume = checkpoint()
+            assert after_resume["latest_done"] >= now - 5, after_resume
+            assert after_resume["history_complete"] is True and not after_resume["last_error"], after_resume
+            assert request(url, "/api/qce/status")["backfill_count"] == 0
+
+            # 2) Cancel during middle chunk must NEVER restore history_complete=true or skip the gap.
+            now2 = int(time.time())
+            prev_latest2 = now2 - 60 * DAY
+            state_path.write_text(json.dumps({
+                "version": 1,
+                "groups": {
+                    "910002": {
+                        "name": "Synthetic online group",
+                        "earliest_done": now2 - 90 * DAY,
+                        "latest_done": prev_latest2,
+                        "last_end": prev_latest2,
+                        "history_complete": True,
+                        "last_error": "",
+                        "last_export": prev_latest2,
+                        "messages": 10,
+                        "file": "",
+                    }
+                },
+                "friends": {},
+            }), encoding="utf-8-sig")
+            now = now2
+            hold_middle = True
+            before_cancel = len(observed)
+            assert request(url, "/api/qce/update", {"mode": "incremental"})["ok"]
+            wait_for(lambda: len(observed) > before_cancel + 1 and observed[-1][1] <= now2 - 29 * DAY, seconds=20)
+            assert request(url, "/api/qce/cancel", {})["ok"]
+            wait_for(lambda: not job()["running"], seconds=15)
+            after_cancel = checkpoint()
+            assert after_cancel["history_complete"] is False, after_cancel
+            assert request(url, "/api/qce/status")["backfill_count"] == 1
+
+            hold_middle = False
+            before_backfill = len(observed)
+            assert request(url, "/api/qce/update", {"mode": "backfill"})["ok"]
+            wait_for(lambda: not job()["running"], seconds=35)
+            bf_windows = observed[before_backfill:]
+            assert any(s <= prev_latest2 <= e for s, e in bf_windows), bf_windows
+            assert any(prev_latest2 + 20 * DAY <= e <= now2 - 29 * DAY for _, e in bf_windows), bf_windows
+            after_bf = checkpoint()
+            assert after_bf["history_complete"] is True and not after_bf["last_error"], after_bf
+            assert after_bf["latest_done"] >= now2 - 5, after_bf
+
+            # 3) Incremental must not clear last_error while history_complete is still false.
+            now3 = int(time.time())
+            state_path.write_text(json.dumps({
+                "version": 1,
+                "groups": {
+                    "910002": {
+                        "name": "Synthetic online group",
+                        "earliest_done": now3 - 30 * DAY,
+                        "latest_done": now3 - 5 * DAY,
+                        "last_end": now3 - 5 * DAY,
+                        "history_complete": False,
+                        "last_error": "result=2004007",
+                        "last_export": now3 - 5 * DAY,
+                        "messages": 2,
+                        "file": "",
+                    }
+                },
+                "friends": {},
+            }), encoding="utf-8-sig")
+            assert request(url, "/api/qce/update", {"mode": "incremental"})["ok"]
+            wait_for(lambda: not job()["running"], seconds=20)
+            after_inc = checkpoint()
+            assert after_inc["history_complete"] is False and "2004007" in after_inc["last_error"], after_inc
+
+            # 4) 2004007 outer chunk whose sub-splits hit 2004000 must fail (NOT exit early as HitNoMoreFloor).
+            state_path.write_text(json.dumps({"version": 1, "groups": {}, "friends": {}}))
+            def poll_split_2004000(task):
+                flt = task["export"]["filter"]
+                span = flt["endTime"] - flt.get("startTime", 0)
+                if span >= 29 * DAY:
+                    return {"success": True, "data": {"status": "failed", "error": "result=2004007"}}
+                return {"success": True, "data": {"status": "failed", "error": "result=2004000"}}
+
+            mock.on_task_poll = poll_split_2004000
+            assert request(url, "/api/qce/update", {"mode": "backfill"})["ok"]
+            wait_for(lambda: not job()["running"], seconds=25)
+            split_job = job()
+            assert split_job["failed"] == 1 and split_job["done"] == 0, split_job
+            split_saved = checkpoint()
+            assert split_saved["history_complete"] is False and "2004007" in split_saved["last_error"], split_saved
+        print("PASS QCE gap resume (backfill & incremental), cancel safety, error preservation, and 2004007/2004000 split")
+
+
+def empty_group_no_backfill_loop(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, _ = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        mock.on_task_poll = lambda _task: {"success": True, "data": {"status": "failed", "error": "result=2004000"}}
+        env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+        with qce_backend(binary, home, data, env) as url:
+            assert request(url, "/api/qce/config", {
+                "export_dir": str(mock.exports), "groups": ["910002"], "new_group_days": 30,
+                "auto_sync_qce": False})["ok"]
+            assert request(url, "/api/qce/status")["backfill_count"] == 1
+            assert request(url, "/api/qce/update", {"mode": "backfill"})["ok"]
+            wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+            job = request(url, "/api/qce/status")["job"]
+            assert job["failed"] == 0, job
+            saved = json.loads((data / "qce_export_state.json").read_text(encoding="utf-8-sig"))["groups"]["910002"]
+            assert saved["history_complete"] is True and saved["last_error"] == "" and saved["messages"] == 0, saved
+            assert saved["latest_done"] > 0, saved
+            assert request(url, "/api/qce/status")["backfill_count"] == 0
+            second = request(url, "/api/qce/update", {"mode": "backfill"})
+            assert "error" in second, second
+        print("PASS empty 2004000 group marks history_complete=true and stops backfill loop")
+
+
+def account_scoped_dm_checkpoints(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, _ = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+        with qce_backend(binary, home, data, env) as url:
+            assert request(url, "/api/qce/config", {
+                "export_dir": str(mock.exports), "groups": [], "qce_include_friends": True,
+                "friends": ["910020"], "new_group_days": 7, "auto_sync_qce": False})["ok"]
+            mock.self_uin = "910001"
+            assert request(url, "/api/qce/update", {})["ok"]
+            wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=20)
+            assert request(url, "/api/qce/status")["backfill_count"] == 0
+            friends_a = {f["code"]: f for f in request(url, "/api/qce/groups?include_friends=1")["friends"]}
+            assert friends_a["910020"]["history_complete"] is True and friends_a["910020"]["last_export"], friends_a
+
+            # Switch logged-in account to Account B (910002) with the same friend 910020.
+            # Account B must NOT inherit Account A's checkpoint OR Account A's -910020 SourceArchive timestamp!
+            mock.self_uin = "910002"
+            st_b = request(url, "/api/qce/status")
+            assert st_b["uin"] == "910002" and st_b["backfill_count"] == 1, st_b
+            friends_b = {f["code"]: f for f in request(url, "/api/qce/groups?include_friends=1")["friends"]}
+            assert friends_b["910020"]["history_complete"] is False and not friends_b["910020"]["last_export"], friends_b
+
+            # Incremental for Account B must cover the full new_group_days (7d) rather than jumping to Account A's archive timestamp.
+            tasks_before = len(mock.tasks)
+            assert request(url, "/api/qce/update", {"mode": "incremental"})["ok"]
+            wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=20)
+            assert len(mock.tasks) == tasks_before + 1, mock.tasks
+            flt_b = list(mock.tasks.values())[-1]["export"]["filter"]
+            assert flt_b["endTime"] - flt_b["startTime"] == 7 * DAY, flt_b
+            assert request(url, "/api/qce/status")["backfill_count"] == 0
+
+            # Also verify backfill for Account B when Account B hasn't synced yet, and fallback when selfUin is unknown.
+            mock.self_uin = "910003"
+            assert request(url, "/api/qce/update", {"mode": "backfill"})["ok"]
+            wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=20)
+            assert request(url, "/api/qce/status")["backfill_count"] == 0
+
+            mock.self_uin = ""
+            assert request(url, "/api/qce/status")["backfill_count"] == 1
+            assert request(url, "/api/qce/update", {})["ok"]
+            wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=20)
+            assert request(url, "/api/qce/status")["backfill_count"] == 0
+        print("PASS account-scoped friend/DM checkpoints and selfUin fallback isolation")
+
+
 if __name__ == "__main__":
     import sys
     os.environ["no_proxy"] = "127.0.0.1,localhost"
     binary = Path(sys.argv[1]).resolve()
-    for case in (no_older_messages, rate_limit_backfill, friend_export, real_error_surfacing,
+    for case in (gap_no_skip_and_cancel, empty_group_no_backfill_loop, account_scoped_dm_checkpoints,
+                 no_older_messages, rate_limit_backfill, friend_export, real_error_surfacing,
                  discovery, isolation, passwordless, control, incremental, auto_close,
                  cancel_before_ready, readiness_failure):
         if len(sys.argv) == 2 or case.__name__ == sys.argv[2]:

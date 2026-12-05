@@ -616,6 +616,162 @@ def test_multi_account_unified_library(binary):
             print("PASS per-root permission-denied ImageWatcher isolation and log redaction")
 
 
+def test_dedupe_off_distinct_ids_and_cross_account_move(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-qq-dedupe-off-") as temp:
+        home = Path(temp).resolve()
+        qq_base = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ"
+        acct_a = "nt_qq_aaaa111122223333"
+        acct_b = "nt_qq_bbbb444455556666"
+        pic_a = qq_base / acct_a / "nt_data/Pic"
+        pic_b = qq_base / acct_b / "nt_data/Pic"
+        (pic_a / "2026-08/Ori").mkdir(parents=True)
+        (pic_b / "2026-09/Ori").mkdir(parents=True)
+        (pic_b / "2026-09/Thumb").mkdir(parents=True)
+
+        shared_md5 = "c3333333333333333333333333333333"
+        move_md5 = "d4444444444444444444444444444444"
+        file_a = pic_a / "2026-08/Ori" / f"{shared_md5}.png"
+        file_b = pic_b / "2026-09/Ori" / f"{shared_md5}.png"
+        move_src = pic_a / "2026-08/Ori" / f"{move_md5}.png"
+
+        png(file_a, {"Software": "NovelAI", "Description": "account-a-copy", "Unused": "A" * 10})
+        png(move_src, {"Software": "NovelAI", "Description": "cross-account-move"})
+
+        data = home / "state"
+        data.mkdir()
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False,
+            "folder_favs": [
+                {"path": str(pic_a), "name": f"QQ {ACCOUNT} · 全部月份", "kind": "qq", "qq": acct_a},
+                {"path": str(pic_b), "name": f"QQ {FIRST} · 全部月份", "kind": "qq", "qq": acct_b},
+            ],
+        }, ensure_ascii=False))
+
+        # 1) Cache file_a with dedupe=False, then add same-MD5 file_b offline, restart to run snapshot + reconcile.
+        with backend(binary, home, data) as (_, url, _):
+            assert request(url, "/api/scan", {
+                "folder": "全部 QQ 账号", "kind": "qq_all",
+                "roots": [str(pic_a), str(pic_b)], "recursive": True, "ai_only": False, "dedupe": False,
+            })["ok"]
+            wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
+            assert len(request(url, "/api/query", {})["items"]) == 2
+
+        png(file_b, {"Software": "NovelAI", "Description": "account-b-copy", "Unused": "B" * 40})
+        bytes_a = file_a.read_bytes()
+        bytes_b = file_b.read_bytes()
+        assert bytes_a != bytes_b
+
+        with backend(binary, home, data, env={"KOKOMI_TEST_RECONCILE_DELAY_MS": "300"}) as (_, url, _):
+            wait_for(lambda: (st := request(url, "/api/scan_status")).get("folder") and not st["scanning"] and not st.get("reconciling"))
+            items = request(url, "/api/query", {})["items"]
+            shared_items = [it for it in items if it["name"] == f"{shared_md5}.png"]
+            assert len(shared_items) == 2, items
+            id_a, id_b = shared_items[0]["id"], shared_items[1]["id"]
+            assert id_a != id_b, f"dedupe=false must assign distinct IDs to same-MD5 copies: {shared_items}"
+            rec_a = next(it for it in shared_items if it["account"] == acct_a)
+            rec_b = next(it for it in shared_items if it["account"] == acct_b)
+            assert request(url, f"/api/img?id={rec_a['id']}") == bytes_a
+            assert request(url, f"/api/img?id={rec_b['id']}") == bytes_b
+            print("PASS dedupe=false overlapping-MD5 distinct record IDs and /api/img bytes")
+
+            # 2) Cross-account move updates account & account_labels in 全部 QQ 账号 immediately.
+            move_rec = next(it for it in items if it["name"] == f"{move_md5}.png")
+            assert move_rec["account"] == acct_a, move_rec
+            assert request(url, "/api/batch_export", {
+                "mode": "move", "target_dir": str(pic_b / "2026-09/Ori"),
+                "ids": [move_rec["id"]], "expected_count": 1,
+            })["ok"]
+            assert f"{move_md5}.png" in query(url, account=acct_b)
+            assert f"{move_md5}.png" not in query(url, account=acct_a)
+            moved_item = query(url, account=acct_b)[f"{move_md5}.png"]
+            assert moved_item["account"] == acct_b and moved_item["accounts"] == [acct_b], moved_item
+            assert request(url, "/api/undo_move", {})["restored"] == 1
+            wait_for(lambda: f"{move_md5}.png" in query(url, account=acct_a))
+            assert f"{move_md5}.png" not in query(url, account=acct_b)
+            print("PASS cross-account move updates account filter, account_labels, and undo")
+
+
+def test_nested_chmod_000_no_purge(binary):
+    import sqlite3
+    with tempfile.TemporaryDirectory(prefix="kokomi-qq-nested-perm-") as temp:
+        home = Path(temp).resolve()
+        pic = qq_pic(home)
+        feb_ori = pic / "2025-02/Ori"
+        sep_ori = pic / "2026-09/Ori"
+        feb_ori.mkdir(parents=True)
+        sep_ori.mkdir(parents=True)
+
+        md5_feb = "33333333333333333333333333333333"
+        md5_sep = "66666666666666666666666666666666"
+        feb_img = feb_ori / f"{md5_feb}.png"
+        sep_img = sep_ori / f"{md5_sep}.png"
+        png(feb_img, {"Software": "NovelAI", "Description": "feb preserved"})
+        png(sep_img, {"Software": "NovelAI", "Description": "sep readable"})
+
+        data = home / "state"
+        data.mkdir()
+        sqlite_path = data / "tiefsee_filter_cache.sqlite"
+
+        with backend(binary, home, data) as (_, url, _):
+            assert len(scan(url, pic)) == 2
+
+            # A) Nested parent chmod 0400 (missing +x, Directory.Exists(parent) == False!) while a file event
+            #    in 2025-02/Ori is pending, then wait across multiple 4s BackgroundTick cycles -> must NEVER delete feb_img!
+            mode_2025 = stat.S_IMODE((pic / "2025-02").stat().st_mode)
+            png(feb_img, {"Software": "NovelAI", "Description": "feb updated before lock"})
+            time.sleep(0.4)
+            (pic / "2025-02").chmod(0o400)
+            try:
+                time.sleep(7)
+                assert feb_img.name in query(url), "nested chmod 0400 must not delete cached record during watcher flush"
+            finally:
+                (pic / "2025-02").chmod(mode_2025)
+
+            with unreadable_qq_directory(home, pic / "2025-02"):
+                trigger = pic / "trigger_reconcile"
+                trigger.mkdir()
+                trigger.rmdir()
+                time.sleep(7)
+                assert feb_img.name in query(url), "nested chmod 000 must not delete cached record during watcher reconcile"
+
+        with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+            paths = {row[0] for row in conn.execute("SELECT path FROM cache_entries")}
+        assert str(feb_img) in paths, paths
+
+        # B) Partial enumeration failure during ReconcileRootsMac:
+        #    1) multi-root non-recursive where one root is chmod 000 and another has files (rootFiles/totalFiles > 0),
+        #    2) recursive where nested 2025-02/Ori is chmod 000 and 2026-09/Ori has files.
+        #    Neither may purge unread rows from SQLite!
+        with backend(binary, home, data) as (_, url, _):
+            assert request(url, "/api/scan", {
+                "folder": "全部 QQ 账号", "kind": "qq_all",
+                "roots": [str(feb_ori), str(sep_ori)], "recursive": False, "ai_only": False, "dedupe": False,
+            })["ok"]
+            wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
+            assert {feb_img.name, sep_img.name} <= set(query(url))
+
+        with unreadable_qq_directory(home, feb_ori):
+            with backend(binary, home, data) as (_, url, _):
+                wait_for(lambda: (st := request(url, "/api/scan_status")).get("folder") and not st["scanning"] and not st.get("reconciling"))
+                assert feb_img.name in query(url), "non-recursive partial chmod 000 root must not purge cached rows"
+
+        with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+            paths = {row[0] for row in conn.execute("SELECT path FROM cache_entries")}
+        assert str(feb_img) in paths, paths
+
+        with backend(binary, home, data) as (_, url, _):
+            assert len(scan(url, pic)) == 2
+        with unreadable_qq_directory(home, feb_ori):
+            with backend(binary, home, data) as (_, url, _):
+                wait_for(lambda: (st := request(url, "/api/scan_status")).get("folder") and not st["scanning"] and not st.get("reconciling"))
+                assert feb_img.name in query(url), "recursive reconcile must preserve rows of unreadable leaf directory"
+
+        with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+            paths = {row[0] for row in conn.execute("SELECT path FROM cache_entries")}
+        assert str(feb_img) in paths, paths
+        print("PASS nested chmod 000 watcher and partial-reconcile SQLite preservation")
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     test_discovery(binary)
@@ -623,3 +779,5 @@ if __name__ == "__main__":
         test(binary)
         test_timeline_and_watcher_guard(binary)
         test_multi_account_unified_library(binary)
+        test_dedupe_off_distinct_ids_and_cross_account_move(binary)
+        test_nested_chmod_000_no_purge(binary)

@@ -4283,8 +4283,10 @@ function renderQceFriends() {
   const q = (document.getElementById('friendSearch')?.value || '').trim().toLowerCase();
   const list = qceFriends.filter(f => !q || (f.name || '').toLowerCase().includes(q) || (f.code || '').includes(q) || (f.uin || '').includes(q));
   document.getElementById('friendList').innerHTML = list.length ? list.map(f => {
-    const meta = [f.uin || f.code, f.last_export ? '上次导出 ' + f.last_export : '未导出过'].filter(Boolean).join(' · ');
-    const stTag = f.last_error ? `<span class='tag gone' title='${esc(f.last_error)}'>断层/失败</span>` : '';
+    const cov = f.earliest_done && f.latest_done ? '覆盖 ' + fmtUnixDay(f.earliest_done) + ' 至 ' + fmtUnixDay(f.latest_done) : (f.last_export ? '上次导出 ' + f.last_export : '未导出过');
+    const meta = [f.uin || f.code, cov].filter(Boolean).join(' · ');
+    const stTag = f.last_error ? `<span class='tag gone' title='${esc(f.last_error)}'>断层/失败</span>`
+      : (f.earliest_done && !f.history_complete ? "<span class='tag'>未完整</span>" : '');
     return `<label class='grp-item'><input type='checkbox' data-code='${esc(f.code)}' ${qceFriendChecked.has(f.code) ? 'checked' : ''} onchange='onQceFriendCheck(this)' />`
       + `<span class='nm' title='${esc(f.name)}'>${esc(f.name)}</span>`
       + stTag

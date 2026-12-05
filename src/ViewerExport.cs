@@ -224,6 +224,7 @@ namespace TiefseeFilterApp
                         _recByPath.Remove(src);
                         rec.path = dst; rec.name = Path.GetFileName(dst); rec.origin_tag = string.Intern(GetOriginTag(dst));
                         rec.display_time = ResolveDisplayTime(rec);
+                        InitRecordAccount(rec, _currentAccounts);
                         _recByPath[dst] = rec;
                         _knownPaths.Add(dst);
                     }
@@ -250,6 +251,7 @@ namespace TiefseeFilterApp
                 if (log == null || log.items == null || log.items.Count == 0) return new Dictionary<string, object> { { "error", "没有可以撤销的移动。" } };
                 int ok = 0, missing = 0, conflict = 0, fail = 0;
                 var restored = new List<string>();
+                var removedDsts = new List<string>();
                 var retry = new List<MoveUndoEntry>();
                 foreach (var it in log.items)
                 {
@@ -269,7 +271,7 @@ namespace TiefseeFilterApp
                         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                         File.Move(it.dst, it.src);
                         ok++; restored.Add(it.src);
-                        EnqueueDeletePath(it.dst);
+                        removedDsts.Add(it.dst);
                     }
                     catch { fail++; retry.Add(it); }
                 }
@@ -280,8 +282,9 @@ namespace TiefseeFilterApp
                         { target_dir = log.target_dir, time = log.time, items = retry }), false);
                 }
                 catch (Exception ex) { LogError("保存未撤销的移动记录失败", ex); }
-                // 移回来的文件交给新图收录流程（缓存里已有结果，秒过）；目标文件夹里的旧记录随删除事件移除
+                // 移回来的文件交给新图收录流程（缓存里已有结果，秒过）；目标文件夹里的旧记录随删除事件立即移除
                 DateTime ready = DateTime.UtcNow.AddSeconds(-10);
+                foreach (string d in removedDsts) if (IsWatchableImagePath(d)) _pendingDeletes[d] = ready;
                 foreach (string p in restored) _pendingImages[p] = ready;
                 var starMoves = new List<KeyValuePair<string, string>>();
                 foreach (var it in log.items) if (restored.Contains(it.src)) starMoves.Add(new KeyValuePair<string, string>(it.dst, it.src));

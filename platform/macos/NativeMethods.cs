@@ -33,6 +33,18 @@ internal static class NativeMethods
     [DllImport(LibSystem, EntryPoint = "free")]
     private static extern void Free(IntPtr pointer);
 
+    [DllImport(LibSystem, EntryPoint = "access", SetLastError = true)]
+    private static extern int Access(string path, int mode);
+
+    internal static bool IsPathPermissionDenied(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return false;
+        const int rOk = 4, xOk = 1, eperm = 1, eacces = 13;
+        if (Access(path, rOk | xOk) == 0) return false;
+        int err = Marshal.GetLastPInvokeError();
+        return err == eacces || err == eperm;
+    }
+
     internal static string ResolveExistingPath(string path)
     {
         var pointer = RealPath(path, IntPtr.Zero);
