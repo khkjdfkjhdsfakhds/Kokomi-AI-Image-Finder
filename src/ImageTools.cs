@@ -83,6 +83,7 @@ namespace TiefseeFilterApp
             catch { if (bmp != null) bmp.Dispose(); bmp = null; png = null; } // WebP 等无法解码：只放原文件
 
             string err = null;
+            string dropFile = ClipboardFileFor(rec); // 粘贴出去的文件名按真实格式（GIF 动图不再是 .jpg）
             try
             {
                 _uiForm.Invoke((MethodInvoker)delegate
@@ -91,7 +92,7 @@ namespace TiefseeFilterApp
                     {
                         var data = new DataObject();
                         var files = new StringCollection();
-                        files.Add(rec.path);
+                        files.Add(dropFile);
                         data.SetFileDropList(files);
                         if (bmp != null) { data.SetImage(bmp); data.SetData("PNG", false, new MemoryStream(png)); }
                         Clipboard.SetDataObject(data, true, 5, 100);
@@ -234,13 +235,40 @@ namespace TiefseeFilterApp
         {
             string name = rec == null ? "" : (string.IsNullOrEmpty(rec.name) ? Path.GetFileName(rec.path ?? "") : rec.name);
             if (string.IsNullOrEmpty(name)) name = "image";
-            string want = mime == "image/png" ? ".png" : (mime == "image/webp" ? ".webp" : ".jpg");
-            if (mime == "image/gif") want = ".gif";
-            if (mime == "image/bmp") want = ".bmp";
+            string want = mime == "image/png" ? ".png" : mime == "image/webp" ? ".webp" : mime == "image/gif" ? ".gif" : mime == "image/bmp" ? ".bmp" : ".jpg";
             string ext = (Path.GetExtension(name) ?? "").ToLowerInvariant();
-            bool ok = want == ".jpg" ? (ext == ".jpg" || ext == ".jpeg") : ext == want;
+            bool ok = want == ".jpg" ? (ext == ".jpg" || ext == ".jpeg" || ext == ".jfif") : ext == want;
             if (!ok) name = Path.GetFileNameWithoutExtension(name) + want;
             return name;
+        }
+
+        /// <summary>按文件内容改正扩展名后的文件名（QQ 把 GIF 动图存成 abc.jpg → abc.gif）；复制到剪贴板、复制到文件夹时用。</summary>
+        private static string RealFileName(ImageRecord rec) { return DragFileName(rec, ReadImageMimeQuick(rec.path)); }
+
+        private static string CopyTempDir { get { return Path.Combine(DropDir, "copy"); } }
+
+        /// <summary>
+        /// 复制到剪贴板时放进去的文件：扩展名和内容相符就用原文件；不符（QQ 的 .jpg 里其实是 GIF）就复制一份改对扩展名的临时文件
+        /// （%TEMP%\KokomiDrop\copy，启动时清空），原文件不动。
+        /// </summary>
+        private static string ClipboardFileFor(ImageRecord rec)
+        {
+            string real = RealFileName(rec);
+            if (string.Equals(real, Path.GetFileName(rec.path), StringComparison.OrdinalIgnoreCase)) return rec.path;
+            try
+            {
+#if MACOS
+                string dir = Path.Combine(CopyTempDir, rec.id.ToString());
+                Directory.CreateDirectory(dir);
+                string tmp = Path.Combine(dir, real);
+#else
+                Directory.CreateDirectory(CopyTempDir);
+                string tmp = Path.Combine(CopyTempDir, real);
+#endif
+                File.Copy(rec.path, tmp, true);
+                return tmp;
+            }
+            catch (Exception ex) { LogWarn("准备改正扩展名的副本失败，复制原文件：" + ex.Message); return rec.path; }
         }
 
         private static Dictionary<string, object> GetDragInfo(ImageRecord rec)

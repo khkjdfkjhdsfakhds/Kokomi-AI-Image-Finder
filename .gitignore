@@ -10,6 +10,7 @@ tiefsee_filter_*
 image_sources.tsv
 image_stars.json
 image_hashes.tsv
+image_anim.tsv
 tomato_checked.tsv
 qq_map.json
 qq_people.json

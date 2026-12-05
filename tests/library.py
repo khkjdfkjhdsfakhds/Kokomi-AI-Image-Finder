@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 
+from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
 from host import backend, request, wait_for
@@ -158,6 +159,34 @@ def test(binary):
             scan(url, a)
             assert query(url)["角色.png"]["starred"]
             print("PASS library switch, delete preview, index removal and preserved original/star")
+
+            c = home / "格式与尺寸"
+            c.mkdir()
+            orientation = Image.Exif()
+            orientation[274] = 6
+            picture().resize((700, 500)).save(c / "exif_rot.jpg", exif=orientation)
+            g1 = Image.new("RGB", (48, 48), (10, 120, 200))
+            g2 = Image.new("RGB", (48, 48), (200, 120, 10))
+            g1.save(c / "动图假装.jpg", format="GIF", save_all=True, append_images=[g2], duration=100, loop=0)
+            c_records = scan(url, c)
+            assert request(url, f"/api/img_dims?id={c_records['exif_rot.jpg']['id']}") == {"w": 500, "h": 700}
+            assert request(url, f"/api/img_dims?id={c_records['动图假装.jpg']['id']}") == {"w": 48, "h": 48}
+            assert "error" in request(url, "/api/img_dims?id=-1")
+            c_target = home / "导出格式"
+            c_target.mkdir()
+            gif_rec = c_records["动图假装.jpg"]
+            assert request(url, "/api/batch_export", {
+                "mode": "copy", "target_dir": str(c_target), "ids": [gif_rec["id"]], "expected_count": 1
+            })["ok_count"] == 1
+            assert (c_target / "动图假装.gif").read_bytes() == (c / "动图假装.jpg").read_bytes()
+            assert not (c_target / "动图假装.jpg").exists()
+            assert request(url, "/api/batch_export", {
+                "mode": "move", "target_dir": str(c_target), "ids": [gif_rec["id"]], "expected_count": 1
+            })["can_undo"]
+            assert (c_target / "动图假装.jpg").is_file()
+            assert request(url, "/api/undo_move", {})["restored"] == 1
+            assert (c / "动图假装.jpg").is_file()
+            print("PASS /api/img_dims EXIF orientation swap and copy-export true extension restoration")
 
             with volume(home, "Case-sensitive APFS") as mount:
                 library = mount / "Case"

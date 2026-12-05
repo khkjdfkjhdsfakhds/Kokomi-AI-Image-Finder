@@ -1,9 +1,11 @@
 """Generate private, deterministic fixtures and test the browser-facing image routes."""
 from io import BytesIO
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import sys
 import tempfile
@@ -121,6 +123,26 @@ def test(binary):
         orientation[274] = 6
         sprite.resize((700, 500)).save(a / "oriented.jpg", exif=orientation)
         sprite.save(a / "image.webp", lossless=True)
+        frame1 = Image.new("RGB", (64, 64), (220, 40, 60))
+        frame2 = Image.new("RGB", (64, 64), (40, 180, 220))
+        frame1.save(a / "anim.gif", format="GIF", save_all=True, append_images=[frame2], duration=100, loop=0)
+        frame1.save(a / "disguised_anim.jpg", format="GIF", save_all=True, append_images=[frame2], duration=100, loop=0)
+        frame1.save(a / "static.gif", format="GIF")
+        frame1.save(a / "anim_webp.webp", format="WEBP", save_all=True, append_images=[frame2], duration=100, loop=0)
+        q15_buf = BytesIO()
+        scramble_square(sprite).save(q15_buf, format="JPEG", quality=15)
+        q15_scrambled = home / "q15_scrambled.jpg"
+        q15_scrambled.write_bytes(q15_buf.getvalue())
+
+        qq_multi = home / "QQ多份混淆"
+        md5_multi = hashlib.md5(b"tomato-multi-copy-fixture").hexdigest()
+        (qq_multi / "2026-11" / "Ori").mkdir(parents=True)
+        (qq_multi / "2026-11" / "Thumb").mkdir(parents=True)
+        (a / "scrambled.png").link_to(qq_multi / "2026-11" / "Thumb" / f"{md5_multi}_720.png")
+        Image.open(a / "scrambled.png").resize((256, 256), Image.Resampling.BILINEAR).save(
+            qq_multi / "2026-11" / "Ori" / f"{md5_multi}.png", compress_level=0
+        )
+
         workload, next_library = home / "索引暂停", home / "切换扫描"
         workload.mkdir()
         next_library.mkdir()
@@ -134,6 +156,18 @@ def test(binary):
         with backend(binary, home, home / "state") as (_, url, data):
             scan(url, b)
             records = scan(url, a, fast_alpha=False)
+            assert {"anim.gif", "static.gif", "disguised_anim.jpg", "anim_webp.webp"} <= set(records), records.keys()
+            anim_status = wait_for(lambda: (lambda s: s if s.get("anim_total") and s.get("anim_done") == s.get("anim_total") and not s.get("anim_running") else None)(request(url, "/api/scan_status")), seconds=15)
+            assert anim_status["anim_count"] == 3, anim_status
+            anim_items = {item["name"]: item for item in request(url, "/api/query", {"source": "anim"})["items"]}
+            assert set(anim_items) == {"anim.gif", "disguised_anim.jpg", "anim_webp.webp"}, anim_items
+            assert anim_items["anim.gif"]["anim"] == "gif"
+            assert anim_items["disguised_anim.jpg"]["anim"] == "gif"
+            assert anim_items["anim_webp.webp"]["anim"] == "webp"
+            assert "anim" not in records["static.gif"] and "anim" not in records["image.webp"]
+            assert (data / "image_anim.tsv").is_file()
+            print("PASS .gif scan inclusion, content-based GIF/WebP animation index, and source=anim filter")
+
             for name in ("original.png", "oriented.jpg", "image.webp", "tall.png"):
                 thumb = thumbnail(url, records[name])
                 if name == "tall.png":
@@ -183,6 +217,37 @@ def test(binary):
             assert Image.open(generated).tobytes() == Image.open(a / "scrambled.png").tobytes()
             assert drop(url, generated)["untomato"]
             print("PASS generated Tomato PNG matches independent Hilbert reference")
+
+            # Manual drop unscramble: low-quality JPEG skips auto-detect, manual /api/drop_untomato recovers it;
+            # applying /api/drop_untomato to an unscrambled image warns with ratio > 1.1.
+            manual_drop = drop(url, q15_scrambled)
+            assert not manual_drop.get("untomato"), manual_drop
+            forced = request(url, "/api/drop_untomato", {"id": manual_drop["id"]})
+            assert forced.get("ok") and forced["item"].get("untomato") and forced["ratio"] <= 1.1 and "warn" not in forced, forced
+            normal_drop = drop(url, a / "original.png")
+            warned = request(url, "/api/drop_untomato", {"id": normal_drop["id"]})
+            assert warned.get("ok") and warned["ratio"] > 1.1 and "warn" in warned, warned
+            print("PASS manual /api/drop_untomato recovery and non-scrambled warning threshold")
+
+            # Multi-copy QQ Tomato: shrunk Ori copy fails standalone unscramble, sibling Thumb _720 restores 512x512 exact pixels.
+            multi_records = scan(url, qq_multi)
+            ori_rec = multi_records[f"{md5_multi}.png"]
+            wait_for(lambda: any(
+                item["id"] == ori_rec["id"] and item.get("tomato")
+                for item in request(url, "/api/query", {})["items"]
+            ))
+            multi_restored = Image.open(BytesIO(request(url, f"/api/img?id={ori_rec['id']}")))
+            assert multi_restored.size == (512, 512) and multi_restored.convert("RGBA").tobytes() == alpha.tobytes()
+            multi_dims = request(url, f"/api/img_dims?id={ori_rec['id']}")
+            assert multi_dims == {"w": 512, "h": 512}, multi_dims
+            # Re-scrambling an already-scrambled multi-copy Tomato record uses the full restored 512x512 pixels.
+            for stale in (data / "drop_cache/scrambled").rglob("*.png"):
+                stale.unlink()
+            rescrambled = request(url, "/api/copy_tomato", {"id": ori_rec["id"]})
+            assert rescrambled.get("ok") and rescrambled["width"] == 512 and rescrambled["height"] == 512, rescrambled
+            re_generated, = (data / "drop_cache/scrambled").rglob("*_混淆.png")
+            assert Image.open(re_generated).tobytes() == Image.open(a / "scrambled.png").tobytes()
+            print("PASS multi-copy QQ Tomato sibling recovery, dimensions, and copy-scrambled re-scramble")
 
             scan(url, workload)
             assert request(url, "/api/set_options", {"sim_index": True})["ok"]

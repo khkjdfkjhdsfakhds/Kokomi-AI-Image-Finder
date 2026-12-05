@@ -118,7 +118,7 @@ internal static partial class Program
         try
         {
             byte[] png = ConvertImageToPng(ReadAllBytesShared(record.path));
-            return CopyPngToClipboard(record.path, png);
+            return CopyPngToClipboard(ClipboardFileFor(record), png);
         }
         catch (Exception ex) { return ClipboardError(ex); }
     }

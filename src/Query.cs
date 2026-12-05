@@ -137,7 +137,8 @@ namespace TiefseeFilterApp
             foreach (var r in snapshot)
             {
                 if (onlyIds != null && !onlyIds.Contains(r.id)) continue;
-                if (normSrc == "meta") { if (r.source == "none") continue; }      // 有元数据 = 除「无数据」以外的全部（v2.1）
+                if (normSrc == "anim") { if (!IsAnimRecord(r)) continue; }       // 动图（GIF / WebP，按文件内容识别）
+                else if (normSrc == "meta") { if (r.source == "none") continue; }      // 有元数据 = 除「无数据」以外的全部（v2.1）
                 else if (normSrc != "all" && r.source != normSrc) continue;
                 if (origin == "ori" && r.origin_tag != "ori") continue;
                 if (origin == "thumb" && r.origin_tag != "thumb") continue;
@@ -365,6 +366,7 @@ namespace TiefseeFilterApp
         {
             var d = ItemJsonCoreLocked(r, starSnap);
             if (r.source == "none" && IsTomatoRecord(r)) d["tomato"] = true; // 小番茄混淆图（显示还原后的样子）
+            if (IsAnimRecord(r)) d["anim"] = r.anim == 'w' ? "webp" : "gif"; // 动图：卡片上标「动图」
             return d;
         }
 

@@ -55,7 +55,8 @@ namespace TiefseeFilterApp
         private static readonly string DefaultQceBaseDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".qq-chat-exporter");
         private static readonly string DefaultQceExportsDir = Path.Combine(DefaultQceBaseDir, "exports");
 
-        private static readonly HashSet<string> ImageExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".png", ".jpg", ".jpeg", ".webp", ".jfif" };
+        // v1.3 起加上 .gif：普通文件夹里扩展名就是 .gif 的动图也能收进图库（「动图」筛选才完整）；QQ 改成 .jpg 的动图本来就在
+        private static readonly HashSet<string> ImageExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".png", ".jpg", ".jpeg", ".webp", ".jfif", ".gif" };
         private static readonly HashSet<string> ExportExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".json", ".jsonl", ".html", ".htm", ".txt", ".csv" };
 
         private static readonly Regex QqExplicitRe = new Regex(@"(?:qq[_\-]?|[\[\(])([1-9]\d{4,10})(?:[\]\)_\-\.])", RegexOptions.Compiled | RegexOptions.IgnoreCase);
@@ -213,6 +214,7 @@ namespace TiefseeFilterApp
 #endif
                 else if (a.Equals("--no-browser", StringComparison.OrdinalIgnoreCase)) _openBrowserOnStart = false;
                 else if (a.Equals("--dev", StringComparison.OrdinalIgnoreCase)) _devMode = true;
+                else if (a.Equals("--update-no-github", StringComparison.OrdinalIgnoreCase)) _updNoGithubForTest = true;   // 测试检查更新的 Gitee 备用
                 else if (a.StartsWith("--warm-seconds=", StringComparison.OrdinalIgnoreCase) && int.TryParse(a.Substring(15), out p) && p > 0) _warmKeepSecondsOverride = p;
             }
         }
@@ -415,7 +417,7 @@ namespace TiefseeFilterApp
             WaitForLock(_starLock, 1000, "星标");
             WaitForLock(_configLock, 1000, "配置");
             FlushSourceArchiveOnExit(1500);
-            CancelSimIndex(); FlushSimIndex();
+            CancelSimIndex(); FlushSimIndex(); CancelAnimIndex(); FlushAnimIndex();
             // 清理「Tiefsee 翻看」的硬链接队列：最多花 1.5 秒，剩下的下次启动时清理
             CleanupViewDirs(1500);
 #if !MACOS

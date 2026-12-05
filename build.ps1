@@ -54,6 +54,72 @@ trap {
     Finish 1
 }
 
+# 让正在运行的资源管理器代为启动程序（等同于在资源管理器里双击）。从编辑器终端、自动化工具里运行本脚本时，
+# 直接 Start-Process 出来的程序会被放进那个终端 / 工具的进程组（作业对象），终端或工具一关就被一起结束，日志里什么也不留。
+# 资源管理器那条路走不通（例如没有在运行的桌面）或 15 秒内没看到新进程时，退回 Start-Process。
+$script:ShellLaunchCode = @'
+using System; using System.Reflection; using System.Runtime.InteropServices;
+[ComImport, Guid("6D5140C1-7436-11CE-8034-00AA006009FA"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IKokomiServiceProvider { [PreserveSig] int QueryService(ref Guid sid, ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object o); }
+[ComImport, Guid("000214E2-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IKokomiShellBrowser {
+    void GetWindow(out IntPtr h); void ContextSensitiveHelp(bool f);
+    void InsertMenusSB(IntPtr a, IntPtr b); void SetMenuSB(IntPtr a, IntPtr b, IntPtr c); void RemoveMenusSB(IntPtr a);
+    void SetStatusTextSB(IntPtr a); void EnableModelessSB(bool f); void TranslateAcceleratorSB(IntPtr a, ushort b);
+    void BrowseObject(IntPtr a, uint b); void GetViewStateStream(uint a, out IntPtr b); void GetControlWindow(uint a, out IntPtr b);
+    void SendControlMsg(uint a, uint b, IntPtr c, IntPtr d, out IntPtr e);
+    void QueryActiveShellView([MarshalAs(UnmanagedType.IUnknown)] out object v);
+}
+[ComImport, Guid("000214E3-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IKokomiShellView {
+    void GetWindow(out IntPtr h); void ContextSensitiveHelp(bool f);
+    void TranslateAccelerator(IntPtr a); void EnableModeless(bool f); void UIActivate(uint a); void Refresh();
+    void CreateViewWindow(IntPtr a, IntPtr b, IntPtr c, IntPtr d, out IntPtr e); void DestroyViewWindow();
+    void GetCurrentInfo(IntPtr a); void AddPropertySheetPages(uint a, IntPtr b, IntPtr c); void SaveViewState();
+    void SelectItem(IntPtr a, uint b);
+    void GetItemObject(uint item, ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object o);
+}
+[ComImport, Guid("85CB6900-4D95-11CF-960C-0080C7F4EE85"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
+interface IKokomiShellWindows {
+    int Count { get; }
+    [return: MarshalAs(UnmanagedType.IDispatch)] object Item([MarshalAs(UnmanagedType.Struct)] object index);
+    [return: MarshalAs(UnmanagedType.IUnknown)] object NewEnum();
+    void Register([MarshalAs(UnmanagedType.IDispatch)] object d, int h, int c, out int k);
+    void RegisterPending(int t, ref object a, ref object b, int c, out int k);
+    void Revoke(int k);
+    void OnNavigate(int k, ref object a);
+    void OnActivated(int k, [MarshalAs(UnmanagedType.VariantBool)] bool f);
+    [return: MarshalAs(UnmanagedType.IDispatch)] object FindWindowSW(ref object loc, ref object root, int swClass, out int hwnd, int options);
+}
+public static class KokomiShellLaunch {
+    // 桌面窗口 → IShellBrowser → IShellView → 背景对象的 Application.ShellExecute：在资源管理器进程里执行
+    public static void Run(string file, string args, string dir) {
+        var sw = (IKokomiShellWindows)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("9BA05972-F6A8-11CF-A442-00A0C90A8F39")));
+        object loc = 0, root = null; int hwnd;
+        object desk = sw.FindWindowSW(ref loc, ref root, 8 /* SWC_DESKTOP */, out hwnd, 1 /* SWFO_NEEDDISPATCH */);
+        Guid sid = new Guid("4C96BE40-915C-11CF-99D3-00AA004AE837"), iidBrowser = typeof(IKokomiShellBrowser).GUID, iidDisp = new Guid("00020400-0000-0000-C000-000000000046");
+        object o; Marshal.ThrowExceptionForHR(((IKokomiServiceProvider)desk).QueryService(ref sid, ref iidBrowser, out o));
+        object v; ((IKokomiShellBrowser)o).QueryActiveShellView(out v);
+        object bg; ((IKokomiShellView)v).GetItemObject(0 /* SVGIO_BACKGROUND */, ref iidDisp, out bg);
+        object app = bg.GetType().InvokeMember("Application", BindingFlags.GetProperty, null, bg, null);
+        app.GetType().InvokeMember("ShellExecute", BindingFlags.InvokeMethod, null, app, new object[] { file, args, dir, "open", 1 });
+    }
+}
+'@
+function Start-AppDetached([string]$exe) {
+    $before = @(Get-FilterProcesses | ForEach-Object { $_.Id })
+    try {
+        if (-not ('KokomiShellLaunch' -as [type])) { Add-Type -TypeDefinition $script:ShellLaunchCode -ErrorAction Stop }
+        [KokomiShellLaunch]::Run($exe, '', $Root)
+        for ($i = 0; $i -lt 60; $i++) {
+            Start-Sleep -Milliseconds 250
+            if (@(Get-FilterProcesses | Where-Object { $before -notcontains $_.Id }).Count -gt 0) { return }
+        }
+        Warn '通过资源管理器启动后 15 秒内没看到新进程，改为直接启动。'
+    } catch { Warn "没能通过资源管理器启动（$($_.Exception.Message)），改为直接启动。" }
+    Start-Process -FilePath $exe -WorkingDirectory $Root -ErrorAction Stop
+}
+
 # 出错收尾：旧版已关闭但新版没换上 → 重新启动原来的旧版；新版已换上但还没启动 → 照常启动新版（-NoLaunch 时不启动）
 function Recover-Instance {
     try {
@@ -65,11 +131,11 @@ function Recover-Instance {
             $prev = @($script:StoppedPaths | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
             if ($prev.Count -eq 0 -and (Test-Path -LiteralPath $OutExe)) { $prev = @($OutExe) }
             if ($prev.Count -eq 0) { Warn '找不到原来的程序文件，无法自动重启旧版本。'; return }
-            Start-Process -FilePath $prev[0] -WorkingDirectory $Root -ErrorAction Stop
+            Start-AppDetached $prev[0]
             Write-Host "  已重新启动原来的旧版本：$($prev[0])" -ForegroundColor Yellow
         } else {
             $script:LaunchTried = $true
-            Start-Process -FilePath $OutExe -WorkingDirectory $Root -ErrorAction Stop
+            Start-AppDetached $OutExe
             Write-Host "  新版程序已经覆盖到位，已照常启动：$OutExe" -ForegroundColor Yellow
         }
     } catch { Warn "自动启动失败：$($_.Exception.Message)（可以自己双击 $OutExe）" }
@@ -102,7 +168,9 @@ function Invoke-LocalGet([string]$url, [int]$timeoutMs) {
 
 # 检索器 /api/config（含 pid、app_dir）；没有响应或解析失败返回 $null
 function Get-LocalConfig([int]$p) {
-    $text = Invoke-LocalGet "http://127.0.0.1:$p/api/config" 1500
+    # 闲置久了的实例，第一次请求可能要先把换出去的内存读回来，1.5 秒等不到（曾因此被当成没响应而强制结束）：给 4 秒、再试一次
+    $text = Invoke-LocalGet "http://127.0.0.1:$p/api/config" 4000
+    if (-not $text) { Start-Sleep -Milliseconds 300; $text = Invoke-LocalGet "http://127.0.0.1:$p/api/config" 4000 }
     if (-not $text) { return $null }
     try { return ($text | ConvertFrom-Json) } catch { return $null }
 }
@@ -186,7 +254,7 @@ function Show-PackageBanner([string]$why) {
     Write-Host ''
 }
 
-# 对外版本号 = version.txt（如 1.0，显示为 v1.0：网页标签、托盘、安装包、文件名）；交付新改动时手动 +0.1。
+# 对外版本号 = version.txt（如 1.0，显示为 v1.0：网页标签、托盘、安装包、文件名）；交付新改动时手动 +0.01（两位小数：1.41、1.42 … 1.49、1.50，不要写成 1.5——按段比较时 5 比 41 小）。
 $appVer = ''
 $verFile = Join-Path $Root 'version.txt'
 if (Test-Path $verFile) { $appVer = ((Get-Content -LiteralPath $verFile -TotalCount 1) -as [string]).Trim() }
@@ -344,7 +412,10 @@ foreach ($p in $procs) {
         elseif ($cfg.app_dir) { $isIt = Test-SameDir $cfg.app_dir $Root }
         else { $isIt = ($procs.Count -eq 1) }   # 很早的版本 /api/config 里没有 pid / app_dir：只有它一个时才认定是它
     }
-    if ($isIt -and (Invoke-LocalPost "http://127.0.0.1:$pp/api/shutdown" 2000)) { Write-Host "  已请求 PID $($p.Id) 优雅退出 (/api/shutdown，端口 $pp)" }
+    if ($isIt -and (Invoke-LocalPost "http://127.0.0.1:$pp/api/shutdown" 4000)) { Write-Host "  已请求 PID $($p.Id) 优雅退出 (/api/shutdown，端口 $pp)" }
+    elseif ($isIt) { Warn "PID $($p.Id) 没有接受退出请求（端口 $pp），稍后会强制结束" }
+    elseif ($cfg) { Warn "端口 $pp 上回应的不是 PID $($p.Id)（是 PID $($cfg.pid)），稍后会强制结束它" }
+    else { Warn "PID $($p.Id) 在端口 $pp 上没有回应，稍后会强制结束" }
 }
 # 默认端口上的实例读不到路径（例如以管理员身份运行）时，按 /api/config 里的 app_dir 认是不是本文件夹的
 $cfg = Get-LocalConfig $Port
@@ -476,7 +547,7 @@ if ($NoLaunch) {
 } else {
     Step '[5/5] 启动新版程序 ...'
     $script:LaunchTried = $true
-    try { Start-Process -FilePath $OutExe -WorkingDirectory $Root -ErrorAction Stop }
+    try { Start-AppDetached $OutExe }
     catch { Fail "新版程序已覆盖到位，但启动失败：$($_.Exception.Message)`n  如果是杀毒软件拦截，请把 $OutExe 加入信任后自己双击启动。" }
 }
 Write-Host ''

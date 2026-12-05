@@ -25,6 +25,10 @@ def test(binary):
         alpha = stealth(image, True)
         disguised = library / "隐写.jpg"
         alpha.save(disguised, format="PNG")
+        disguised_gif = library / "假装动图.jpg"
+        g1 = Image.new("RGB", (64, 64), (240, 50, 50))
+        g2 = Image.new("RGB", (64, 64), (50, 50, 240))
+        g1.save(disguised_gif, format="GIF", save_all=True, append_images=[g2], duration=100, loop=0)
         scrambled = home / "scrambled.png"
         scramble_square(alpha).save(scrambled)
         board = "com.kokomi.verify." + uuid.uuid4().hex
@@ -58,11 +62,20 @@ def test(binary):
                 # A second synthetic file goes through the browser's upload endpoint without changing the library.
                 normal_drop = drop(url, original)
                 assert normal_drop["drop"] and normal_drop["source"] == "none"
-                assert request(url, "/api/query", {})["total"] == 2
+                assert request(url, "/api/query", {})["total"] == 3
                 drag = request(url, f"/api/drag_info?id={records[disguised.name]['id']}")
                 assert drag["name"] == "隐写.png" and drag["mime"] == "image/png", drag
                 assert request(url, f"/api/img?id={records[disguised.name]['id']}&dl=1") == disguised.read_bytes()
-                print("PASS drag-in isolation and metadata-bearing drag-out bytes with corrected PNG name/MIME")
+                gif_rec = records[disguised_gif.name]
+                gif_drag = request(url, f"/api/drag_info?id={gif_rec['id']}")
+                assert gif_drag["name"] == "假装动图.gif" and gif_drag["mime"] == "image/gif", gif_drag
+                assert request(url, f"/api/img?id={gif_rec['id']}&dl=1") == disguised_gif.read_bytes()
+                copied_gif = request(url, "/api/copy_image", {"id": gif_rec["id"]})
+                assert copied_gif.get("ok") and copied_gif["with_bitmap"], copied_gif
+                info = json.loads(subprocess.check_output([str(readback), board, str(png)], timeout=5))
+                assert Path(info["path"]).name == "假装动图.gif", info
+                assert Path(info["path"]).read_bytes() == disguised_gif.read_bytes()
+                print("PASS drag-in isolation, corrected PNG/GIF drag-out, and clipboard copy extension restoration")
                 if os.environ.get("KOKOMI_SKIP_BROWSER") != "1":
                     subprocess.run(["node", str(Path(__file__).with_name("drag-browser.mjs")), url,
                                     str(home), str(scrambled), str(original), str(disguised)], check=True, timeout=70)
@@ -80,6 +93,12 @@ def test(binary):
                 assert Image.open(png).tobytes() == alpha.tobytes()
                 assert Image.open(info["path"]).tobytes() == alpha.tobytes()
                 print("PASS copying a scrambled library image returns its restored file and bitmap")
+
+                assert request(url, "/api/copy_tomato", {"id": rid}).get("ok")
+                info = json.loads(subprocess.check_output([str(readback), board, str(png)], timeout=5))
+                assert Path(info["path"]).name.endswith("_混淆.png")
+                assert Image.open(info["path"]).tobytes() == Image.open(scrambled).tobytes()
+                print("PASS copy_tomato on an already-scrambled library image re-scrambles from restored pixels")
 
                 for route in ("/api/pick_folder", "/api/pick_export_dir", "/api/pick_qqmap", "/api/pick_tiefsee"):
                     response = request(url, route, {"initial_dir": str(library), "no_save": True})

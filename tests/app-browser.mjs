@@ -32,16 +32,20 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
   const character = await card('角色.png');
   await click(character);
   await wait('document.querySelector("#sideDetail").textContent.includes("red coat") && document.querySelector("#sideDetail").textContent.includes("A5")', 'NovelAI character prompts and position');
+  await wait('document.querySelector("#sideMeta").textContent.includes("512 × 512")', 'side panel W x H dimensions');
+  assert.ok(await evaluate('!!document.querySelector("#sourceFilter option[value=anim]")'), 'anim source option');
   assert.equal(await evaluate('document.querySelector("#sideDetail details.dfold").open'), false);
   await click(await card('long.png'));
   await wait('document.querySelector("#sideDetail .dtok.over")?.textContent.includes("520 tok")', 'red T5 over-limit indicator');
   await click(await card('comfy.png'));
   await wait('document.querySelector("#sideDetail .dtok")?.title.includes("CLIP")', 'CLIP token badge');
-  console.log('PASS packaged Chrome prompt panel, collapsed negative, character position, T5 over-limit and CLIP');
+  console.log('PASS packaged Chrome prompt panel, W x H dimensions, collapsed negative, character position, T5 over-limit and CLIP');
 
   await click(character);
   await key('Enter', 'Enter', 13);
   await wait('lbOpen && document.querySelector("#lbImg").naturalWidth > 0 && lbView.natW > 0', 'lightbox image');
+  await wait('document.querySelector("#lbRes")?.textContent === "512 × 512"', 'lightbox W x H dimensions');
+  assert.ok(await evaluate('!!document.querySelector("#lbTomatoCopy") && !!document.querySelector("#lbTomatoFix")'), 'lightbox Tomato copy & unscramble actions');
   const zoom = await evaluate('lbView.scale');
   const center = await evaluate('(() => { const r = document.querySelector("#lbStage").getBoundingClientRect(); return {x: r.x + r.width / 2, y: r.y + r.height / 2}; })()');
   await send('Input.dispatchMouseEvent', { type: 'mouseWheel', ...center, deltaX: 0, deltaY: -140 });
@@ -77,6 +81,7 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
   await click('#ffTrigger');
   await click(`.ff-item[title=${JSON.stringify(firstLibrary)}]`);
   await wait('currentItems.length === 5 && currentItems.filter(item => item.starred).length === 1', 'saved library switch and star persistence');
+  await wait('document.querySelectorAll("#grid .card.starred").length === 1', 'always-on starred border class');
 
   await evaluate('openGuide("qce")');
   await wait('document.querySelector("#guideBody").textContent.includes("launcher-user.sh") && document.querySelector("#guideBody").textContent.includes("完全退出桌面 QQ")', 'macOS QCE setup guidance');

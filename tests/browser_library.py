@@ -33,11 +33,16 @@ def test(binary):
     with tempfile.TemporaryDirectory(prefix="kokomi-library-browser-") as temp:
         home = Path(temp)
         a, b, _ = make_libraries(home)
+        scroll_lib = home / "滚动库"
+        scroll_lib.mkdir()
+        plain_bytes = (b / "plain.png").read_bytes()
+        for i in range(36):
+            (scroll_lib / f"scroll-{i:02d}.png").write_bytes(plain_bytes)
         with backend(binary, home, home / "state") as (_, url, _):
             scan(url, b)
             scan(url, a)
             subprocess.run(["node", str(Path(__file__).with_name("library-browser.mjs")),
-                            url, str(home)], timeout=75, check=True)
+                            url, str(home), str(scroll_lib), str(b / "plain.png")], timeout=75, check=True)
 
 
 if __name__ == "__main__":

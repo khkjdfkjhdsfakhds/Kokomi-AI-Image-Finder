@@ -185,7 +185,11 @@ def original_drag(host, library, records, nodes):
     assert payload.read_bytes() == source.read_bytes()
     item = drop(host.url, payload)
     assert request(host.url, f"/api/prompt_detail?id={item['id']}")["positive"] == "青空, test character"
-    print("PASS native NSDraggingSession file URL, corrected .png, original bytes and Stealth metadata")
+    gif_source = library / "假装动图.jpg"
+    gif_payload = dragged_file(host, records[gif_source.name]["id"])
+    assert gif_payload.is_relative_to(host.home) and gif_payload.name == "假装动图.gif", gif_payload
+    assert gif_payload.read_bytes() == gif_source.read_bytes()
+    print("PASS native NSDraggingSession file URL, corrected .png/.gif, original bytes and Stealth metadata")
 
 
 def restored_drag(host, library, records, nodes):
@@ -262,6 +266,9 @@ def test(app, case):
         library, _, nodes = make_libraries(home)
         alpha = stealth(picture(), True)
         alpha.save(library / "隐写.jpg", format="PNG", compress_level=0)
+        g1 = Image.new("RGB", (64, 64), (240, 50, 50))
+        g2 = Image.new("RGB", (64, 64), (50, 50, 240))
+        g1.save(library / "假装动图.jpg", format="GIF", save_all=True, append_images=[g2], duration=100, loop=0)
         scramble_square(alpha).save(library / "混淆.png", compress_level=0)
         (home / "Downloads").mkdir()
         with packaged(app, home, home / "state", plist) as (host, launcher):

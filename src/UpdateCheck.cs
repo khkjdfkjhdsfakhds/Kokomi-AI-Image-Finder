@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -16,6 +16,9 @@ namespace TiefseeFilterApp
     // 只是一个公开的 GET 请求，不带任何用户信息（User-Agent 是固定的程序名）；配置 auto_check_update = false 可以关掉。
     // 有新版本时网页顶部提示；用户点「下载并安装」才下载安装包（只认这个仓库 Releases 里名字符合「Kokomi-AI-Image-Finder-Setup-v版本号.exe」或「扣扣米原图检索器_安装升级_v版本号.exe」的文件），
     // 核对大小（GitHub 提供 sha256 时也核对），然后以 --dir=本程序目录 --auto 运行安装包：安装包会关掉本程序、换上新版、再启动。
+    // 国内备用（2026-12-05）：GitHub 查不到（连不上、超时、次数用完）时改查 Gitee 上的同名镜像仓库；下载时一个地址失败就换另一个。
+    // Gitee 的接口不给文件大小和校验码，校验码从更新说明里「SHA-256」那串 64 位十六进制取；既没有校验码也不知道大小时不自动安装。
+    // macOS 分支（khkjdfkjhdsfakhds/Kokomi-AI-Image-Finder）：始终锁定到 fork Releases，不回退到上游 Windows 镜像。
     internal static partial class Program
     {
 #if MACOS
@@ -25,11 +28,15 @@ namespace TiefseeFilterApp
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 #else
         private const string UpdateRepo = "kokomichanchan/Kokomi-AI-Image-Finder";
+        private const string GiteeRepo = "kokomichan/Kokomi-AI-Image-Finder";
+        private const string GiteePage = "https://gitee.com/" + GiteeRepo + "/releases";
         // GitHub 可能改掉附件名里的中文，所以 Releases 里用英文名「Kokomi-AI-Image-Finder-Setup-v版本号.exe」（2026-12-03 v1.0 起），中文名也照样认
         private static readonly Regex UpdateAssetRe = new Regex(@"^(扣扣米原图检索器_安装升级_|Kokomi-AI-Image-Finder-Setup-)v\d+(\.\d+){1,2}\.exe$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 #endif
         private const string UpdatePage = "https://github.com/" + UpdateRepo + "/releases";
         private const string GitHubUpdateFeed = "https://api.github.com/repos/" + UpdateRepo + "/releases/latest";
+        internal static bool _updNoGithubForTest;   // 测试用：命令行 --update-no-github，当作 GitHub 连不上（查版本和下载都跳过 GitHub）
+        private static readonly Regex Sha256InNotesRe = new Regex(@"(?<![0-9A-Fa-f])[0-9A-Fa-f]{64}(?![0-9A-Fa-f])", RegexOptions.Compiled);
 #if MACOS
         private static Uri LocalDevReleaseFeed
         {
@@ -90,23 +97,41 @@ namespace TiefseeFilterApp
             try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; } catch { }   // TLS 1.2（.NET 4.x 默认可能没开）
             var req = (HttpWebRequest)WebRequest.Create(url);
             req.UserAgent = "KokomiImageFinder-UpdateCheck";
-            req.Accept = "application/vnd.github+json";
+            req.Accept = url.IndexOf("api.github.com", StringComparison.OrdinalIgnoreCase) >= 0 ? "application/vnd.github+json" : "application/json";
             req.Timeout = timeoutMs; req.ReadWriteTimeout = timeoutMs;
             return req;
         }
 
-        private static Dictionary<string, object> CheckUpdateNow()
+#if !MACOS
+        private static bool IsUpdateHostAllowed(string host)
         {
-            string current = KokomiBuild.BuildInfo.AppVersion;
-            var res = new Dictionary<string, object> { { "current", current }, { "checked_at", DateTime.Now.ToString("yyyy-MM-dd HH:mm") }, { "page", UpdatePage } };
+            host = (host ?? "").ToLowerInvariant();
+            return host == "github.com" || host.EndsWith(".githubusercontent.com") || host == "gitee.com" || host.EndsWith(".gitee.com");
+        }
+
+        private static bool IsGitHubHost(string host)
+        {
+            host = (host ?? "").ToLowerInvariant();
+            return host == "github.com" || host.EndsWith(".github.com") || host.EndsWith(".githubusercontent.com");
+        }
+#endif
+
+        /// <summary>读一个来源（GitHub / Gitee）的最新版本。连不上返回 null 并给出 err；「还没有发布过版本」也算读到了。</summary>
+        private static Dictionary<string, object> FetchLatestRelease(bool github, string current, out string err)
+        {
+            err = "";
+#if MACOS
+            string api = LocalDevReleaseFeed?.AbsoluteUri ?? GitHubUpdateFeed;
+            var res = new Dictionary<string, object> { { "current", current }, { "checked_at", DateTime.Now.ToString("yyyy-MM-dd HH:mm") }, { "source", "github" }, { "page", UpdatePage } };
+#else
+            string api = github ? GitHubUpdateFeed : "https://gitee.com/api/v5/repos/" + GiteeRepo + "/releases/latest";
+            var res = new Dictionary<string, object> { { "current", current }, { "checked_at", DateTime.Now.ToString("yyyy-MM-dd HH:mm") }, { "source", github ? "github" : "gitee" }, { "page", github ? UpdatePage : GiteePage } };
+#endif
+            if (github && _updNoGithubForTest) { err = "测试：当作连不上"; return null; }
             string json;
             try
             {
-                string feed = GitHubUpdateFeed;
-#if MACOS
-                feed = LocalDevReleaseFeed?.AbsoluteUri ?? feed;
-#endif
-                var req = NewGitHubRequest(feed, 10000);
+                var req = NewGitHubRequest(api, 10000);
                 using (var resp = (HttpWebResponse)req.GetResponse())
                 using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
                     json = sr.ReadToEnd();
@@ -115,34 +140,91 @@ namespace TiefseeFilterApp
             {
                 using (var hr = ex.Response as HttpWebResponse)
                 {
-                    if (hr != null && hr.StatusCode == HttpStatusCode.NotFound) { res["ok"] = true; res["newer"] = false; res["none"] = true; res["msg"] = "还没有发布过版本"; }
-                    else { res["ok"] = false; res["error"] = "连不上 GitHub（" + ex.Message + "）"; }
+                    if (hr != null && hr.StatusCode == HttpStatusCode.NotFound) { res["ok"] = true; res["newer"] = false; res["none"] = true; res["msg"] = "还没有发布过版本"; return res; }
                 }
-                lock (_updLock) { _updInfo = res; }
-                LogInfo("检查更新：" + (res.ContainsKey("error") ? res["error"] : res["msg"]));
-                return res;
+                err = ex.Message; return null;
             }
+            catch (Exception ex) { err = ex.Message; return null; }
             var d = NewJson().DeserializeObject(json) as IDictionary<string, object>;
-            if (d == null) { res["ok"] = false; res["error"] = "GitHub 返回的内容看不懂"; lock (_updLock) { _updInfo = res; } return res; }
+            if (d == null || JStr(d, "tag_name").Length == 0)
+            {
+#if !MACOS
+                if (!github && json.Trim() == "null") { res["ok"] = true; res["newer"] = false; res["none"] = true; res["msg"] = "还没有发布过版本"; return res; }
+#endif
+                err = "返回的内容看不懂"; return null;
+            }
             string tag = JStr(d, "tag_name"), latest = tag.TrimStart('v', 'V');
             bool newer = latest.Length > 0 && CompareVersions(latest, current) > 0;
-            string notes = JStr(d, "body");
+            string body = JStr(d, "body"), notes = body;
             if (notes.Length > 3000) notes = notes.Substring(0, 3000) + "…";
             res["ok"] = true; res["latest"] = latest; res["newer"] = newer; res["name"] = JStr(d, "name"); res["notes"] = notes;
-            res["url"] = JStr(d, "html_url"); res["published"] = JStr(d, "published_at");
+#if MACOS
+            res["url"] = JStr(d, "html_url");
+            res["published"] = JStr(d, "published_at");
+#else
+            res["url"] = github ? JStr(d, "html_url") : "https://gitee.com/" + GiteeRepo + "/releases/tag/" + tag;
+            res["published"] = github ? JStr(d, "published_at") : JStr(d, "created_at");
+#endif
             var assets = JGet(d, "assets") as System.Collections.IList;
             if (assets != null)
                 foreach (object o in assets)
                 {
                     var a = o as IDictionary<string, object>;
                     if (a == null || !UpdateAssetRe.IsMatch(JStr(a, "name"))) continue;
-                    long size; long.TryParse(ToInvariantString(JGet(a, "size")), out size);
-                    res["asset_name"] = JStr(a, "name"); res["asset_url"] = JStr(a, "browser_download_url"); res["asset_size"] = size;
-                    res["digest"] = JStr(a, "digest");   // GitHub 新增的「sha256:…」，旧的发布没有
+                    long size; long.TryParse(ToInvariantString(JGet(a, "size")), out size);   // Gitee 不给大小（0 = 不知道）
+                    string name = JStr(a, "name");
+                    res["asset_name"] = name; res["asset_url"] = JStr(a, "browser_download_url"); res["asset_size"] = size;
+                    res["digest"] = JStr(a, "digest");   // GitHub 新增的「sha256:…」，旧的发布和 Gitee 没有
+#if !MACOS
+                    // 另一个来源上同名附件的地址：一个下载失败时换另一个（校验码 / 大小照样核对）
+                    res["alt_url"] = github ? "https://gitee.com/" + GiteeRepo + "/releases/download/" + tag + "/" + Uri.EscapeDataString(name)
+                                            : "https://github.com/" + UpdateRepo + "/releases/download/" + tag + "/" + Uri.EscapeDataString(name);
+#endif
                     break;
                 }
+            if (!(res.ContainsKey("digest") && ((string)res["digest"]).Length > 0))
+            {
+                var m = Sha256InNotesRe.Match(body ?? "");   // 发布说明里都写了「SHA-256：`…`」
+                if (m.Success) res["digest"] = "sha256:" + m.Value.ToLowerInvariant();
+            }
+            return res;
+        }
+
+        private static Dictionary<string, object> CheckUpdateNow()
+        {
+            string current = KokomiBuild.BuildInfo.AppVersion;
+            string ghErr;
+            var res = FetchLatestRelease(true, current, out ghErr);
+            if (res == null)
+            {
+#if MACOS
+                res = new Dictionary<string, object>
+                {
+                    { "current", current }, { "checked_at", DateTime.Now.ToString("yyyy-MM-dd HH:mm") },
+                    { "page", UpdatePage }, { "ok", false }, { "error", "连不上 GitHub（" + ghErr + "）" }
+                };
+                lock (_updLock) { _updInfo = res; }
+                LogInfo("检查更新：" + res["error"]);
+                return res;
+#else
+                string geErr;
+                res = FetchLatestRelease(false, current, out geErr);   // 国内连不上 GitHub 时改查 Gitee
+                if (res != null && res.ContainsKey("none")) { geErr = "上面没有找到发布的版本"; res = null; }   // GitHub 上明明发布过：Gitee 那边还没同步，不能说成「还没有发布过」
+                if (res != null) { res["github_error"] = ghErr; LogInfo("检查更新：连不上 GitHub（" + ghErr + "），改查 Gitee"); }
+                else
+                {
+                    res = new Dictionary<string, object> { { "current", current }, { "checked_at", DateTime.Now.ToString("yyyy-MM-dd HH:mm") }, { "page", UpdatePage },
+                        { "ok", false }, { "error", "连不上 GitHub（" + ghErr + "），Gitee 也连不上（" + geErr + "）" } };
+                    lock (_updLock) { _updInfo = res; }
+                    LogInfo("检查更新：" + res["error"]);
+                    return res;
+                }
+#endif
+            }
             lock (_updLock) { _updInfo = res; }
-            LogInfo("检查更新：最新 v" + latest + "，当前 v" + current + (newer ? "（有新版本）" : ""));
+            string src = (res["source"] as string) == "gitee" ? "（来自 Gitee）" : "";
+            if (res.ContainsKey("none")) LogInfo("检查更新：" + res["msg"] + src);
+            else LogInfo("检查更新：最新 v" + res["latest"] + "，当前 v" + current + ((bool)res["newer"] ? "（有新版本）" : "") + src);
             return res;
         }
 
@@ -156,7 +238,7 @@ namespace TiefseeFilterApp
 #if MACOS
                 { "info", info }, { "busy", false }, { "progress", "" }, { "page", UpdatePage }
 #else
-                { "info", info }, { "busy", _updBusy == 1 }, { "progress", _updProgress }, { "page", UpdatePage }
+                { "info", info }, { "busy", _updBusy == 1 }, { "progress", _updProgress }, { "page", info != null && info.ContainsKey("page") ? info["page"] : UpdatePage }
 #endif
             };
         }
@@ -175,21 +257,31 @@ namespace TiefseeFilterApp
             Dictionary<string, object> info;
             lock (_updLock) { info = _updInfo; }
             if (info == null || !(info.ContainsKey("newer") && info["newer"] is bool && (bool)info["newer"])) return new Dictionary<string, object> { { "error", "没有可以安装的新版本，请先检查更新。" } };
-            string url = info.ContainsKey("asset_url") ? (info["asset_url"] as string ?? "") : "", name = info.ContainsKey("asset_name") ? (info["asset_name"] as string ?? "") : "";
 #if MACOS
+            string url = info.ContainsKey("asset_url") ? (info["asset_url"] as string ?? "") : "", name = info.ContainsKey("asset_name") ? (info["asset_name"] as string ?? "") : "";
             if (UpdateAssetRe.IsMatch(name) && Uri.TryCreate(url, UriKind.Absolute, out Uri download) &&
                 download.Scheme == "https" && download.Host == "github.com" &&
                 download.AbsolutePath.StartsWith("/" + UpdateRepo + "/releases/download/", StringComparison.Ordinal))
                 return new Dictionary<string, object> { { "ok", true }, { "url", url }, { "page", UpdatePage } };
             return new Dictionary<string, object> { { "ok", true }, { "url", UpdatePage }, { "page", UpdatePage } };
 #else
-            if (url.Length == 0 || !UpdateAssetRe.IsMatch(name)) return new Dictionary<string, object> { { "error", "这个版本没有附带安装包，请到发布页手动下载。" }, { "page", UpdatePage } };
-            Uri u;
-            if (!Uri.TryCreate(url, UriKind.Absolute, out u) || u.Scheme != "https" || !(u.Host == "github.com" || u.Host.EndsWith(".githubusercontent.com")))
-                return new Dictionary<string, object> { { "error", "下载地址不对，已拒绝。" } };
-            if (Interlocked.CompareExchange(ref _updBusy, 1, 0) != 0) return new Dictionary<string, object> { { "error", "正在下载，请稍等。" } };
+            string page = info.ContainsKey("page") ? (info["page"] as string ?? UpdatePage) : UpdatePage;
+            string name = info.ContainsKey("asset_name") ? (info["asset_name"] as string ?? "") : "";
+            var urls = new List<string>();
+            foreach (string k in new[] { "asset_url", "alt_url" })
+            {
+                string u0 = info.ContainsKey(k) ? (info[k] as string ?? "") : "";
+                Uri uu;
+                if (u0.Length == 0 || !Uri.TryCreate(u0, UriKind.Absolute, out uu) || uu.Scheme != "https" || !IsUpdateHostAllowed(uu.Host)) continue;
+                if (_updNoGithubForTest && IsGitHubHost(uu.Host)) continue;
+                urls.Add(u0);
+            }
+            if (urls.Count == 0 || !UpdateAssetRe.IsMatch(name)) return new Dictionary<string, object> { { "error", "这个版本没有附带安装包，请到发布页手动下载。" }, { "page", page } };
             long expectSize = info.ContainsKey("asset_size") ? Convert.ToInt64(info["asset_size"]) : 0;
             string digest = info.ContainsKey("digest") ? (info["digest"] as string ?? "") : "";
+            bool hasDigest = digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) && digest.Length == 7 + 64;
+            if (!hasDigest && expectSize <= 0) return new Dictionary<string, object> { { "error", "这个版本没有校验码，没法确认下载的文件完整无误，请到发布页手动下载。" }, { "page", page } };
+            if (Interlocked.CompareExchange(ref _updBusy, 1, 0) != 0) return new Dictionary<string, object> { { "error", "正在下载，请稍等。" } };
             _updProgress = "正在下载新版安装包…";
             var th = new Thread(() =>
             {
@@ -198,30 +290,32 @@ namespace TiefseeFilterApp
                     string dir = Path.Combine(Path.GetTempPath(), "KokomiUpdate");
                     Directory.CreateDirectory(dir);
                     string part = Path.Combine(dir, name + ".part"), file = Path.Combine(dir, name);
-                    var req = NewGitHubRequest(url, 30000);
-                    req.Accept = "application/octet-stream";
-                    long got = 0;
-                    using (var resp = (HttpWebResponse)req.GetResponse())
-                    using (var rs = resp.GetResponseStream())
-                    using (var fs = new FileStream(part, FileMode.Create, FileAccess.Write))
+                    long got = 0; string fails = "";
+                    for (int ui = 0; ui < urls.Count; ui++)
                     {
-                        long total = resp.ContentLength > 0 ? resp.ContentLength : expectSize;
-                        var buf = new byte[65536];
-                        int n;
-                        while ((n = rs.Read(buf, 0, buf.Length)) > 0)
+                        string url = urls[ui];
+                        string where = IsGitHubHost(new Uri(url).Host) ? "GitHub" : "Gitee";
+                        _updProgress = (ui == 0 ? "" : "上一个地址失败，") + "正在从 " + where + " 下载新版安装包…";
+                        try
                         {
-                            fs.Write(buf, 0, n); got += n;
-                            if (got > 300L * 1024 * 1024) throw new IOException("文件大得不正常");
-                            if (total > 0) _updProgress = "正在下载新版安装包… " + (got * 100 / total) + "%";
+                            got = DownloadUpdateFile(url, part, expectSize, where);
+                            if (expectSize > 0 && got != expectSize) throw new IOException("下载不完整（" + got + " / " + expectSize + " 字节）");
+                            if (hasDigest)
+                            {
+                                string hex;
+                                using (var sha = SHA256.Create()) using (var fs = File.OpenRead(part)) hex = BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
+                                if (!string.Equals(hex, digest.Substring(7).Trim(), StringComparison.OrdinalIgnoreCase)) throw new IOException("校验码对不上，文件可能被改过，已删除");
+                            }
+                            fails = ""; break;
+                        }
+                        catch (Exception ex)
+                        {
+                            fails += (fails.Length > 0 ? "；" : "") + where + "：" + ex.Message;
+                            LogWarn("下载新版安装包：" + where + " 失败（" + ex.Message + "）" + (ui + 1 < urls.Count ? "，换下一个地址" : ""));
+                            try { if (File.Exists(part)) File.Delete(part); } catch { }
                         }
                     }
-                    if (expectSize > 0 && got != expectSize) throw new IOException("下载不完整（" + got + " / " + expectSize + " 字节）");
-                    if (digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
-                    {
-                        string hex;
-                        using (var sha = SHA256.Create()) using (var fs = File.OpenRead(part)) hex = BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
-                        if (!string.Equals(hex, digest.Substring(7).Trim(), StringComparison.OrdinalIgnoreCase)) throw new IOException("校验码对不上，文件可能被改过，已删除");
-                    }
+                    if (fails.Length > 0) throw new IOException(fails);
                     if (File.Exists(file)) File.Delete(file);
                     File.Move(part, file);
                     // 不在默认端口运行（隔离测试的副本、或默认端口被占换过端口）：安装完不自动启动，免得安装包为了腾端口去关别处的检索器
@@ -241,5 +335,32 @@ namespace TiefseeFilterApp
             return new Dictionary<string, object> { { "ok", true }, { "progress", _updProgress } };
 #endif
         }
+
+#if !MACOS
+        /// <summary>把一个地址下载到 part 文件，返回字节数。</summary>
+        private static long DownloadUpdateFile(string url, string part, long expectSize, string where)
+        {
+            var req = NewGitHubRequest(url, 30000);
+            req.Accept = "application/octet-stream";
+            long got = 0;
+            using (var resp = (HttpWebResponse)req.GetResponse())
+            using (var rs = resp.GetResponseStream())
+            using (var fs = new FileStream(part, FileMode.Create, FileAccess.Write))
+            {
+                string ctype = resp.ContentType ?? "";
+                if (ctype.StartsWith("text/html", StringComparison.OrdinalIgnoreCase)) throw new IOException("拿到的是网页而不是安装包（可能要求登录）");
+                long total = resp.ContentLength > 0 ? resp.ContentLength : expectSize;
+                var buf = new byte[65536];
+                int n;
+                while ((n = rs.Read(buf, 0, buf.Length)) > 0)
+                {
+                    fs.Write(buf, 0, n); got += n;
+                    if (got > 300L * 1024 * 1024) throw new IOException("文件大得不正常");
+                    if (total > 0) _updProgress = "正在从 " + where + " 下载新版安装包… " + (got * 100 / total) + "%";
+                }
+            }
+            return got;
+        }
+#endif
     }
 }

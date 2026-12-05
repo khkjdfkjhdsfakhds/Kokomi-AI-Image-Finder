@@ -312,6 +312,7 @@ namespace TiefseeFilterApp
                 SyncRecordsListLocked();
                 _dataVersion++;
                 if (addedCount > 0 || upgradedCount > 0) ScheduleSimIndex(8000); // 新收录的图也补上相似图指纹
+                if (addedCount > 0 || upgradedCount > 0 || removedCount > 0) ScheduleAnimIndex(4000); // 新图也识别是不是动图，并重算动图张数
             }
 
             // 被删除的代表图：同一张图的其它副本（Ori / Thumb）重新参与收录

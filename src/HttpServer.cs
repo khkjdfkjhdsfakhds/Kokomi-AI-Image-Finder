@@ -285,6 +285,8 @@ namespace TiefseeFilterApp
                             { "tomato_version", _tomatoVersion },   // 后台新认出了小番茄混淆图：网页刷新这一页的缩略图和标注
                             { "sim_done", _simDone }, { "sim_total", _simTotal }, { "sim_running", _simRunning }, { "sim_enabled", _config.sim_index },
                             { "sim_all_done", _simAllDone }, { "sim_all_total", _simAllTotal },
+                            // 动图识别进度：来源下拉「动图」的张数；网页正在看动图时 anim_version 变了就刷新
+                            { "anim_count", _animCount }, { "anim_done", _animDone }, { "anim_total", _animTotal }, { "anim_running", _animRunning }, { "anim_version", _animVersion },
                             // 后台换了新版本（部署 / 升级后）：旧网页据此提示刷新
                             { "run_id", RunId }, { "build", KokomiBuild.BuildInfo.BuiltAt }, { "app_version", AppVersionText }
                         };
@@ -311,6 +313,7 @@ namespace TiefseeFilterApp
                     return;
                 }
                 if (path == "/api/drag_info") { SendJson(ns, GetDragInfo(GetRecordById(ParseQueryInt(query, "id", -1)))); return; }
+                if (path == "/api/img_dims") { SendJson(ns, GetImageDims(GetRecordById(ParseQueryInt(query, "id", -1)))); return; }   // 分辨率（右栏 / 大图信息栏）
                 SendStatus(ns, 404, "Not Found");
                 return;
             }
@@ -511,16 +514,22 @@ namespace TiefseeFilterApp
                     var crec = GetRecordById(GetBodyInt(body, "id", -1));
                     if (crec != null && IsTomatoRecord(crec))
                     {
-                        // 本身就是混淆图：复制图片 = 复制还原后的图；复制混淆图 = 原文件照原样复制（不再混淆一遍）
-                        if (path == "/api/copy_tomato") { SendJson(ns, CopyImageToClipboard(crec)); return; }
+                        // 本身就是混淆图：复制图片 = 复制还原后的图；复制混淆图 = 把还原后的图重新混淆成 PNG
+                        // （不再直接复制原文件：显示的这份可能被 QQ 缩小过，别人拿到也还原不了）
                         string rf = WriteTomatoRestoredFile(crec);
-                        if (rf != null) { SendJson(ns, CopyImageToClipboard(new ImageRecord { id = crec.id, path = rf, name = Path.GetFileName(rf) })); return; }
+                        if (rf != null)
+                        {
+                            var rrec = new ImageRecord { id = crec.id, path = rf, name = path == "/api/copy_tomato" ? crec.name : Path.GetFileName(rf) };
+                            SendJson(ns, path == "/api/copy_tomato" ? CopyTomatoToClipboard(rrec) : CopyImageToClipboard(rrec));
+                            return;
+                        }
                     }
                     SendJson(ns, path == "/api/copy_image" ? CopyImageToClipboard(crec) : CopyTomatoToClipboard(crec));
                     return;
                 }
                 if (path == "/api/tomato_flags") { SendJson(ns, GetTomatoFlags(GetBodyIntList(body, "ids"))); return; }
                 if (path == "/api/tomato_mark") { SendJson(ns, MarkTomato(GetRecordById(GetBodyInt(body, "id", -1)), GetBodyBool(body, "tomato", false))); return; }
+                if (path == "/api/drop_untomato") { SendJson(ns, ForceUntomatoDrop(GetRecordById(GetBodyInt(body, "id", -1)))); return; } // 拖入的图手动解混淆
                 if (path == "/api/scan")
                 {
                     string folder = GetBodyStr(body, "folder", "").Trim();

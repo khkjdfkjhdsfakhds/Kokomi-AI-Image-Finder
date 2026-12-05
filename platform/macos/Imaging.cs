@@ -186,4 +186,38 @@ internal static partial class Program
         int[] pixels = ReadOrientedPixels(bitmap, codec.EncodedOrigin, out int width, out int height);
         return EncodeArgbPng(pixels, width, height, !bitmap.Info.IsOpaque);
     }
+
+    private static bool TryReadImageDims(string path, out int width, out int height)
+    {
+        width = height = 0;
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var stream = new SKManagedStream(fs, false);
+            using var codec = SKCodec.Create(stream);
+            if (codec == null) return false;
+            var size = OrientedSize(codec.Info.Width, codec.Info.Height, codec.EncodedOrigin);
+            width = size.Width;
+            height = size.Height;
+            return width > 0 && height > 0;
+        }
+        catch { return false; }
+    }
+
+    private static bool TryReadTomatoCandidateDims(string path, out int width, out int height, out long size, out bool isAnimatedOrGif)
+    {
+        width = height = 0;
+        size = 0;
+        isAnimatedOrGif = false;
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        size = fs.Length;
+        if (size <= 0) return false;
+        using var stream = new SKManagedStream(fs, false);
+        using var codec = SKCodec.Create(stream);
+        if (codec == null) return false;
+        isAnimatedOrGif = codec.EncodedFormat == SKEncodedImageFormat.Gif || codec.FrameCount > 1;
+        width = codec.Info.Width;
+        height = codec.Info.Height;
+        return width > 0 && height > 0;
+    }
 }
