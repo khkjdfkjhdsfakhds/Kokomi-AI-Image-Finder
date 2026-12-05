@@ -164,18 +164,119 @@ namespace TiefseeFilterApp
 
         private static string QceStatePath { get { return Path.Combine(DataDir, "qce_export_state.json"); } }
 
+        private sealed class QceExportStateData
+        {
+            public readonly Dictionary<string, Dictionary<string, object>> Groups = new Dictionary<string, Dictionary<string, object>>();
+            public readonly Dictionary<string, Dictionary<string, object>> Friends = new Dictionary<string, Dictionary<string, object>>();
+        }
+
+        private static QceExportStateData LoadQceExportStateAll()
+        {
+            var res = new QceExportStateData();
+            LoadDataFile(QceStatePath, "QCE 导出进度", delegate(string text)
+            {
+                string clean = (text ?? "").TrimStart('\uFEFF');
+                var root = NewJson().DeserializeObject(clean) as IDictionary<string, object>;
+                if (root == null) return false;
+                res.Groups.Clear();
+                res.Friends.Clear();
+                var groups = JGet(root, "groups") as IDictionary<string, object>;
+                if (groups != null) foreach (var kv in groups) { var d = kv.Value as Dictionary<string, object>; if (d != null) res.Groups[kv.Key] = d; }
+                var friends = JGet(root, "friends") as IDictionary<string, object>;
+                if (friends != null) foreach (var kv in friends) { var d = kv.Value as Dictionary<string, object>; if (d != null) res.Friends[kv.Key] = d; }
+                return true;
+            });
+            return res;
+        }
+
         private static Dictionary<string, Dictionary<string, object>> LoadQceExportState()
         {
-            var res = new Dictionary<string, Dictionary<string, object>>();
+            return LoadQceExportStateAll().Groups;
+        }
+
+        private static bool SyncSingleQceFile(string filePath)
+        {
+            if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return false;
+            lock (_qceSyncLock)
+            {
+                try
+                {
+                    var fi = new FileInfo(filePath);
+                    if (!fi.Exists || fi.Length <= 0 || fi.Name.StartsWith(".")) return false;
+#if MACOS
+                    if (IsAppleDouble(fi.Name) || (fi.Attributes & FileAttributes.ReparsePoint) != 0) return false;
+#endif
+                    string ext = Path.GetExtension(fi.FullName);
+                    if (string.IsNullOrEmpty(ext) || !ExportExts.Contains(ext)) return false;
+                    var syncedState = LoadQceSyncedState();
+                    if (syncedState == null) return false;
+                    string sig = fi.LastWriteTimeUtc.Ticks + "|" + fi.Length;
+                    string oldSig;
+                    if (syncedState.TryGetValue(fi.FullName, out oldSig) && oldSig == sig) return true;
+                    var res = ImportQceFilesLocked(new List<FileInfo> { fi }, syncedState, false, false);
+                    return GetBodyBool(res, "ok", false);
+                }
+                catch (Exception ex) { LogQceFileError("即时同步 QCE 导出失败", filePath, ex); return false; }
+            }
+        }
+
+        private static Dictionary<string, object> ImportQceFilesLocked(List<FileInfo> toImport, Dictionary<string, string> syncedState, bool reparseAll, bool markVersions)
+        {
+            var parseWatch = Stopwatch.StartNew();
+            var extracted = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            int notMarked = 0;
             try
             {
-                if (!File.Exists(QceStatePath)) return res;
-                var root = NewJson().DeserializeObject(File.ReadAllText(QceStatePath, Encoding.UTF8)) as IDictionary<string, object>;
-                var groups = JGet(root, "groups") as IDictionary<string, object>;
-                if (groups != null) foreach (var kv in groups) { var d = kv.Value as Dictionary<string, object>; if (d != null) res[kv.Key] = d; }
+                foreach (var fi in toImport)
+                {
+                    try
+                    {
+                        ParseAnyQqExportFile(fi.FullName, extracted);
+                        RecordSyncFile(fi.FullName, 0, 0, null, true); // JSON 导出已在来源档案提交时记下了条数，这里只补 html / txt 等
+                        // 来源档案有没写进磁盘的行（文件被占用等）：先不标记为已同步，下次启动还会重新导入这份（审查 D8）
+                        if (SourcePendingRowCount() == 0) syncedState[fi.FullName] = fi.LastWriteTimeUtc.Ticks + "|" + fi.Length;
+                        else notMarked++;
+                    }
+                    catch (Exception ex) { LogQceFileError("解析 QCE 导出失败", fi.FullName, ex); RecordSyncFile(fi.FullName, 0, 0, "解析失败：" + ex.Message, false); }
+                }
             }
-            catch (Exception ex) { LogError("读取 QCE 导出进度失败", ex); }
-            return res;
+            finally { ReleaseSourceImportKeys(); }
+            if (notMarked > 0) LogWarn("来源档案写入失败，" + notMarked + " 个导出文件暂不标记为已同步，之后会自动补写 / 重新导入");
+            if (markVersions)
+            {
+                syncedState[QceParserVersionKey] = QceParserVersion;
+                syncedState[SourceArchiveVersionKey] = SourceArchiveVersion;
+            }
+            FlushDirectoriesIfDirty(true);
+
+            int added, totalMap;
+            int changed;
+            string targetMapPath = MergeAndSaveQqMap(extracted, out added, out changed, out totalMap);
+            if (totalMap > 0 || extracted.Count == 0) _qqMapNeedsRebuild = false;
+            // 映射表写成功（或无需写）后再保存同步记录：写失败时下次还会重新解析这些文件，映射不会永久缺失（审查 D7）
+            if (!_qqMapWriteFailed) SaveQceSyncedState(syncedState);
+            int updatedImgs = extracted.Count > 0 ? ApplyQqMapToLoadedRecords() : 0;
+            // 来源档案的结果最后应用、优先于旧映射（首发者 + 昵称 + 群）
+            int srcUpdated = ApplySourceArchiveToLoaded();
+            updatedImgs = Math.Max(updatedImgs, srcUpdated);
+
+            if (extracted.Count > 0 || updatedImgs > 0)
+            {
+                lock (_stateLock)
+                {
+                    _lastSyncNotice = reparseAll
+                        ? string.Format("已重新解析 {0} 个 QCE 文件并更新图片来源档案（映射改正 {1} 条、新增 {2} 条，更新 {3} 张图）", toImport.Count, changed, added, updatedImgs)
+                        : string.Format("自动同步了 {0} 个 QCE 文件（新增 {1} 条映射，改正 {2} 条，更新 {3} 张图）", toImport.Count, added, changed, updatedImgs);
+                    _dataVersion++;
+                }
+                LogInfo("QCE 同步：" + _lastSyncNotice + string.Format("（提取 {0} 条，耗时 {1:F1} 秒）", extracted.Count, parseWatch.Elapsed.TotalSeconds));
+            }
+            return new Dictionary<string, object>
+            {
+                { "ok", true }, { "files", toImport.Count }, { "extracted", extracted.Count },
+                { "added", added }, { "changed", changed }, { "total", totalMap }, { "updated_imgs", updatedImgs }, { "path", targetMapPath },
+                { "reparsed_all", reparseAll }
+            };
         }
 
         private static void ParseAnyQqExportFile(string filePath, Dictionary<string, string> extracted)
@@ -257,59 +358,8 @@ namespace TiefseeFilterApp
                     return new Dictionary<string, object> { { "ok", true }, { "files", 0 }, { "added", 0 }, { "updated_imgs", 0 }, { "msg", "已是最新，无新增 QCE 导出文件" } };
                 }
 
-                var parseWatch = Stopwatch.StartNew();
                 if (reparseAll) LogInfo((archiveMissing ? "建立图片来源档案" : "QQ 记录解析器已升级到 v" + QceParserVersion) + "：重新解析全部 " + toImport.Count + " 个 QCE 导出文件");
-                var extracted = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                int notMarked = 0;
-                try
-                {
-                    foreach (var fi in toImport)
-                    {
-                        try
-                        {
-                            ParseAnyQqExportFile(fi.FullName, extracted);
-                            RecordSyncFile(fi.FullName, 0, 0, null, true); // JSON 导出已在来源档案提交时记下了条数，这里只补 html / txt 等
-                            // 来源档案有没写进磁盘的行（文件被占用等）：先不标记为已同步，下次启动还会重新导入这份（审查 D8）
-                            if (SourcePendingRowCount() == 0) syncedState[fi.FullName] = fi.LastWriteTimeUtc.Ticks + "|" + fi.Length;
-                            else notMarked++;
-                        }
-                        catch (Exception ex) { LogQceFileError("解析 QCE 导出失败", fi.FullName, ex); RecordSyncFile(fi.FullName, 0, 0, "解析失败：" + ex.Message, false); }
-                    }
-                }
-                finally { ReleaseSourceImportKeys(); }
-                if (notMarked > 0) LogWarn("来源档案写入失败，" + notMarked + " 个导出文件暂不标记为已同步，之后会自动补写 / 重新导入");
-                syncedState[QceParserVersionKey] = QceParserVersion;
-                syncedState[SourceArchiveVersionKey] = SourceArchiveVersion;
-                FlushDirectoriesIfDirty(true);
-
-                int added, totalMap;
-                int changed;
-                string targetMapPath = MergeAndSaveQqMap(extracted, out added, out changed, out totalMap);
-                if (totalMap > 0 || extracted.Count == 0) _qqMapNeedsRebuild = false;
-                // 映射表写成功（或无需写）后再保存同步记录：写失败时下次还会重新解析这些文件，映射不会永久缺失（审查 D7）
-                if (!_qqMapWriteFailed) SaveQceSyncedState(syncedState);
-                int updatedImgs = extracted.Count > 0 ? ApplyQqMapToLoadedRecords() : 0;
-                // 来源档案的结果最后应用、优先于旧映射（首发者 + 昵称 + 群）
-                int srcUpdated = ApplySourceArchiveToLoaded();
-                updatedImgs = Math.Max(updatedImgs, srcUpdated);
-
-                if (extracted.Count > 0 || updatedImgs > 0)
-                {
-                    lock (_stateLock)
-                    {
-                        _lastSyncNotice = reparseAll
-                            ? string.Format("已重新解析 {0} 个 QCE 文件并更新图片来源档案（映射改正 {1} 条、新增 {2} 条，更新 {3} 张图）", toImport.Count, changed, added, updatedImgs)
-                            : string.Format("自动同步了 {0} 个 QCE 文件（新增 {1} 条映射，改正 {2} 条，更新 {3} 张图）", toImport.Count, added, changed, updatedImgs);
-                        _dataVersion++;
-                    }
-                    LogInfo("QCE 同步：" + _lastSyncNotice + string.Format("（提取 {0} 条，耗时 {1:F1} 秒）", extracted.Count, parseWatch.Elapsed.TotalSeconds));
-                }
-                return new Dictionary<string, object>
-                {
-                    { "ok", true }, { "files", toImport.Count }, { "extracted", extracted.Count },
-                    { "added", added }, { "changed", changed }, { "total", totalMap }, { "updated_imgs", updatedImgs }, { "path", targetMapPath },
-                    { "reparsed_all", reparseAll }
-                };
+                return ImportQceFilesLocked(toImport, syncedState, reparseAll, true);
             }
         }
 

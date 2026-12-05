@@ -17,11 +17,14 @@ import socket
 import subprocess
 import tempfile
 import threading
+import time
 from urllib.parse import parse_qs, quote, urlsplit
 
 from host import fixture_command, request, start, wait_for
 
 
+IMAGE_MD5 = "cefb06378b9742d5983bff957d0713b7"
+DAY = 86400
 TOKEN = "synthetic+token/with?symbols"
 
 
@@ -74,15 +77,14 @@ def fixture(root, home=None):
     return home, data, install
 
 
-def chat_export(path, group, name, message_time):
+def chat_export(path, group, name, message_time, chat_type="group"):
     path.write_text(json.dumps({
-        "chatInfo": {"type": "group", "peerUid": group, "name": name},
-        "messages": [{"id": "synthetic-" + group, "timestamp": message_time,
+        "chatInfo": {"type": chat_type, "peerUid": group, "name": name},
+        "messages": [{"id": f"synthetic-{group}-{message_time}", "timestamp": message_time,
                       "sender": {"uin": "910010", "nickname": "Synthetic sender"},
                       "content": {"elements": [{"type": "image", "data": {
-                          "md5": "cefb06378b9742d5983bff957d0713b7",
-                          "filename": "cefb06378b9742d5983bff957d0713b7.png"}}]}}]
-    }))
+                          "md5": IMAGE_MD5, "filename": IMAGE_MD5 + ".png"}}]}}]
+    }), encoding="utf-8-sig")
 
 
 @contextlib.contextmanager
@@ -111,6 +113,10 @@ def mock_service(deferred=False):
                     {"groupCode": "910002", "groupName": "Synthetic online group"} if page == "1"
                     else {"groupCode": "910003", "groupName": "Synthetic second page"}],
                     "hasNext": page == "1"}})
+            elif self.authorized() and self.path == "/api/friends":
+                self.reply({"success": True, "data": {"friends": [
+                    {"uid": "u_fixture", "uin": "910020", "nick": "Synthetic friend"},
+                    {"uid": "u_other", "uin": "910021", "nick": "Unselected friend"}]}})
             elif self.authorized() and self.path.startswith("/api/tasks/"):
                 task = self.server.tasks[self.path.split("/")[-1]]
                 task["polls"] += 1
@@ -124,8 +130,10 @@ def mock_service(deferred=False):
                     return
                 export = task["export"]
                 group = export["peer"]["peerUid"]
-                file = self.server.exports / f"group_synthetic_{group}_20261112_123456.json"
-                chat_export(file, group, export["sessionName"], export["filter"]["endTime"])
+                chat_type = "friend" if export["peer"]["chatType"] == 1 else "group"
+                end = export["filter"]["endTime"]
+                file = Path(export["options"]["outputDir"]) / f"{chat_type}_synthetic_{group}_{end}.json"
+                chat_export(file, export["peer"]["peerUin"], export["sessionName"], end, chat_type)
                 self.reply({"success": True, "data": {"status": "completed", "messageCount": 1,
                                                        "filePath": str(file)}})
             else:
@@ -372,7 +380,9 @@ def incremental(binary):
             mock.hold = True
             assert request(url, "/api/qce/update", {})["ok"]
             wait_for(lambda: "37%" in job()["message"])
-            assert mock.tasks["2"]["export"]["filter"]["startTime"] == window["endTime"] - 600
+            incremental_window = mock.tasks["2"]["export"]["filter"]
+            assert incremental_window["startTime"] == window["endTime"] - 600
+            assert 0 <= int(time.time()) - incremental_window["endTime"] < 10
             assert request(url, "/api/qce/cancel", {})["ok"]
             wait_for(lambda: not job()["running"])
             cancelled = job()
@@ -408,12 +418,12 @@ def auto_close(binary):
                    "KOKOMI_TEST_DATA_DIR": str(data)}
             with qce_backend(binary, home, data, env) as url:
                 assert request(url, "/api/qce/config", {"export_dir": str(mock.exports), "groups": ["910002"],
-                                                        "auto_control": True, "auto_close": True})["ok"]
-                confirmation = request(url, "/api/qce/update", {"keep_qq": True})
+                                                        "auto_control": False, "auto_close": False, "auto_sync_qce": False})["ok"]
+                confirmation = request(url, "/api/qce/update", {"mode": "incremental", "keep_qq": True})
                 assert confirmation.get("need_confirm") == "close_qq", confirmation
                 assert plain.poll() is None and not (install / "running.pid").exists()
                 try:
-                    assert request(url, "/api/qce/update", {"close_qq": True}).get("starting")
+                    assert request(url, "/api/qce/update", {"mode": "incremental", "close_qq": True}).get("starting")
                     wait_for(lambda: (install / "running.pid").exists())
                     assert plain.wait(timeout=3) < 0
                     mock.activate()
@@ -435,6 +445,10 @@ def auto_close(binary):
                     assert final["done"] == 1 and "失败" not in final["message"], final
                     monitor.join(timeout=3)
                     assert not monitor.is_alive()
+                    config = json.loads((data / "tiefsee_filter_config.json").read_text(encoding="utf-8-sig"))
+                    status = request(url, "/api/qce/status")
+                    assert not config["auto_sync_qce"] and not config["qce_auto_control"]
+                    assert not status["injected_qq"] and not status["auto_control"]
                     assert (root / "opened").read_text() == str(plain_path.parents[2])
                 finally:
                     request(url, "/api/qce/stop", {}, timeout=12)
@@ -558,7 +572,8 @@ def browser(binary):
                         str(Path(__file__).with_name("qce-browser.swift")), "-o", str(runner)], check=True)
         env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
         with qce_backend(binary, home, data, env) as url:
-            assert request(url, "/api/qce/config", {"export_dir": str(mock.exports), "groups": ["910002"]})["ok"]
+            source_fixture(url, home)
+            assert request(url, "/api/qce/config", {"export_dir": str(mock.exports), "groups": ["910002"], "auto_sync_qce": False})["ok"]
             subprocess.run([str(runner), url], check=True, timeout=80, env={**os.environ, "HOME": str(home)})
             assert mock.tasks["1"]["cancelled"]
 
@@ -629,57 +644,161 @@ def signed(app):
             host.clean_up()
 
 
-def error_backoff(binary):
+def source_fixture(url, home):
+    from library import png
+    from images import scan
+
+    folder = home / "images"
+    folder.mkdir(exist_ok=True)
+    png(folder / (IMAGE_MD5 + ".png"), {"Software": "NovelAI", "Description": "synthetic AI"})
+    png(folder / "unmatched.png", {"Software": "NovelAI", "Description": "another AI"})
+    png(folder / "plain.png", {})
+    records = scan(url, folder, ai_only=False, dedupe=False)
+    return f"/api/image_sources?id={records[IMAGE_MD5 + '.png']['id']}"
+
+
+def chunked_history(binary, code):
     with tempfile.TemporaryDirectory(prefix="kokomi-qce-", dir="/tmp") as tmp, mock_service() as mock:
         root = Path(tmp).resolve()
         home, data, _ = fixture(root)
         mock.exports = home / "exports"
         mock.exports.mkdir()
+        config = data / "tiefsee_filter_config.json"
+        config.write_text(config.read_text(), encoding="utf-8-sig")
+        state_path = data / "qce_export_state.json"
+        rate_limited = code == 2004007
+        fail_older = True
+        first = None
+        observed = []
 
-        def on_poll(task):
-            export = task["export"]
-            group = export["peer"]["peerUid"]
-            if group == "910002":
-                flt = export["filter"]
-                if "startTime" not in flt or flt["endTime"] - flt["startTime"] > 30 * 86400:
-                    return {"success": True, "data": {
-                        "status": "failed",
-                        "error": "获取消息失败: 原生消息查询失败 result=2004000: no any more msg!"
-                    }}
-                file = mock.exports / f"group_synthetic_{group}_20261112_123456.json"
-                chat_export(file, group, export["sessionName"], flt["endTime"])
-                return {"success": True, "data": {"status": "completed", "messageCount": 1, "filePath": str(file)}}
-            return {"success": True, "data": {
-                "status": "failed",
-                "error": "获取消息失败: 原生消息查询失败 result=-2"
-            }}
+        def poll(task):
+            nonlocal first
+            flt = task["export"]["filter"]
+            window = (flt.get("startTime", 0), flt["endTime"])
+            if task["polls"] == 1:
+                observed.append(window)
+            if first is None:
+                first = window
+            if window[1] == first[1]:
+                return None
+            if window[1] >= first[0] - 2 * DAY and rate_limited and fail_older:
+                error = 2004007
+            elif rate_limited and window[1] >= first[0] - 2 * DAY:
+                return None
+            else:
+                error = 2004000
+            return {"success": True, "data": {"status": "failed", "error": f"result={error}"}}
 
-        mock.on_task_poll = on_poll
+        mock.on_task_poll = poll
+        env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+        with qce_backend(binary, home, data, env) as url:
+            sources = source_fixture(url, home)
+            assert request(url, "/api/qce/config", {
+                "export_dir": str(mock.exports), "groups": ["910002"], "new_group_days": 60,
+                "auto_sync_qce": False})["ok"]
+            job = lambda: request(url, "/api/qce/status")["job"]
+            checkpoint = lambda: json.loads(state_path.read_text(encoding="utf-8-sig"))["groups"]["910002"]
+
+            assert request(url, "/api/qce/update", {})["ok"]
+            wait_for(lambda: len(observed) >= 2 or not job()["running"], seconds=25)
+            assert first[1] - first[0] == 30 * DAY, observed
+            assert request(url, sources)["total"] == 1, "first chunk must sync before the next finishes"
+            wait_for(lambda: not job()["running"], seconds=40)
+            saved = checkpoint()
+            assert saved["earliest_done"] == first[0] and saved["latest_done"] == saved["last_end"] == first[1], saved
+            assert saved["last_export"] > 0 and saved["messages"] == 1, saved
+            assert {30, 14, 7, 1} <= {round((end - start) / DAY) for start, end in observed[1:]}, observed
+            assert all(end < first[1] for _, end in observed[1:]), observed
+            assert job()["failed"] == int(rate_limited), job()
+
+            if rate_limited:
+                assert "2004007" in saved["last_error"] and saved["history_complete"] is False, saved
+                state_path.write_text(state_path.read_text(encoding="utf-8-sig"), encoding="utf-8-sig")
+                fail_older = False
+                count = len(observed)
+                assert request(url, "/api/qce/update", {"mode": "backfill"})["ok"]
+                wait_for(lambda: not job()["running"], seconds=40)
+                resumed = checkpoint()
+                assert observed[count][1] in (first[0], first[0] - 1), observed
+                assert resumed["latest_done"] == first[1] and resumed["earliest_done"] < first[0], resumed
+                assert resumed["history_complete"] and not resumed["last_error"], resumed
+                assert request(url, sources)["total"] >= 2
+            else:
+                assert saved["history_complete"] and not saved["last_error"], saved
+            print(f"PASS reverse chunk checkpoint, immediate archive sync and {code} handling")
+
+
+def no_older_messages(binary):
+    chunked_history(binary, 2004000)
+
+
+def rate_limit_backfill(binary):
+    chunked_history(binary, 2004007)
+
+
+def friend_export(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, _ = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+        with qce_backend(binary, home, data, env) as url:
+            source = source_fixture(url, home)
+            endpoints = ("/api/scan_status", "/api/qce/status")
+            assert all(request(url, route)["unmatched_ai_count"] == 2 for route in endpoints)
+            assert not request(url, source)["found"]
+            request(url, "/api/qce/groups")
+            assert not any(path == "/api/friends" for path, _ in mock.requests)
+            assert request(url, "/api/qce/config", {"export_dir": str(mock.exports), "groups": [],
+                           "qce_include_friends": True, "friends": ["910020"], "auto_sync_qce": False})["ok"]
+            assert request(url, "/api/qce/update", {})["ok"]
+            wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"])
+            assert any(path == "/api/friends" for path, _ in mock.requests)
+            task, = mock.tasks.values()
+            peer = task["export"]["peer"]
+            assert (peer["chatType"], peer["peerUid"], peer["peerUin"]) == (1, "u_fixture", "910020"), peer
+            sources = request(url, source)
+            assert sources["primary"]["group"] == "私聊 · Synthetic friend", sources
+            assert all(request(url, route)["unmatched_ai_count"] == 1 for route in endpoints)
+            assert sum(f.stat().st_size for f in mock.exports.glob("**/resources/**/*") if f.is_file()) == 0
+        with qce_backend(binary, home, data, env) as url:
+            source = source_fixture(url, home)
+            assert request(url, source)["primary"]["group"] == "私聊 · Synthetic friend"
+        print("PASS opt-in selected friend export, durable DM attribution and unmatched AI counts")
+
+
+def real_error_surfacing(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, _ = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        mock.on_task_poll = lambda _task: {
+            "success": True,
+            "data": {"status": "failed", "error": "获取消息失败: 原生消息查询失败 result=-2"},
+        }
         env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
         with qce_backend(binary, home, data, env) as url:
             assert request(url, "/api/qce/config", {
-                "export_dir": str(mock.exports), "groups": ["910002"], "new_group_days": 0})["ok"]
-            assert request(url, "/api/qce/update", {})["ok"]
-            wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=20)
-            done = request(url, "/api/qce/status")["job"]
-            assert done["done"] == 1 and done["failed"] == 0, done
-            assert done["results"][0]["status"] == "completed", done
-            assert len(mock.tasks) >= 3, mock.tasks
-
-            assert request(url, "/api/qce/config", {"groups": ["910003"]})["ok"]
+                "export_dir": str(mock.exports), "groups": ["910003"], "auto_sync_qce": False})["ok"]
             assert request(url, "/api/qce/update", {})["ok"]
             wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=15)
             failed = request(url, "/api/qce/status")["job"]
             assert failed["done"] == 0 and failed["failed"] == 1, failed
-            assert failed["results"][0]["error"] == "原生消息查询失败 result=-2" or "result=-2" in failed["results"][0]["error"], failed
-            print("PASS skipDownloadResourceTypes, 2004000 lookback backoff, and real error surfacing")
+            assert len(mock.tasks) == 1, mock.tasks
+            assert "result=-2" in failed["results"][0]["error"], failed
+            saved = json.loads((data / "qce_export_state.json").read_text(encoding="utf-8-sig"))["groups"]["910003"]
+            assert "result=-2" in saved["last_error"] and saved["history_complete"] is False, saved
+        print("PASS real non-backoff error surfacing and checkpoint persistence")
 
 
 if __name__ == "__main__":
     import sys
     os.environ["no_proxy"] = "127.0.0.1,localhost"
     binary = Path(sys.argv[1]).resolve()
-    for case in (discovery, isolation, passwordless, control, incremental, error_backoff, auto_close,
+    for case in (no_older_messages, rate_limit_backfill, friend_export, real_error_surfacing,
+                 discovery, isolation, passwordless, control, incremental, auto_close,
                  cancel_before_ready, readiness_failure):
         if len(sys.argv) == 2 or case.__name__ == sys.argv[2]:
             case(binary)

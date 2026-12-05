@@ -373,6 +373,13 @@ namespace TiefseeFilterApp
             public int Messages;
         }
 
+        private static long DmPeerHashId(string uid)
+        {
+            ulong h = 2166136261U;
+            foreach (char ch in uid) { h ^= ch; h *= 16777619U; }
+            return -1000000000000L - (long)(h & 0x7FFFFFFFU);
+        }
+
         private static SourceImport BeginSourceImport(string filePath)
         {
             var ctx = new SourceImport();
@@ -380,10 +387,11 @@ namespace TiefseeFilterApp
             if (m.Success)
             {
                 ctx.IsGroup = m.Groups[1].Value.Equals("group", StringComparison.OrdinalIgnoreCase);
-                if (ctx.IsGroup)
+                long p;
+                if (long.TryParse(m.Groups[3].Value, out p))
                 {
-                    long.TryParse(m.Groups[3].Value, out ctx.Group);
-                    ctx.GroupName = m.Groups[2].Value;
+                    if (ctx.IsGroup && p > 0) { ctx.Group = p; ctx.GroupName = m.Groups[2].Value; }
+                    else if (!ctx.IsGroup && p >= 2) { ctx.Group = -p; ctx.GroupName = m.Groups[2].Value; }
                 }
             }
             return ctx;
@@ -395,9 +403,20 @@ namespace TiefseeFilterApp
             if (ctx == null || chatInfo == null) return;
             string type = JStr(chatInfo, "type");
             if (type.Length > 0) ctx.IsGroup = type.Equals("group", StringComparison.OrdinalIgnoreCase);
-            long g;
-            if (ctx.IsGroup && long.TryParse(FirstNonEmpty(JStr(chatInfo, "peerUid"), JStr(chatInfo, "groupId"), JStr(chatInfo, "groupCode")), out g) && g > 0) ctx.Group = g;
-            if (!ctx.IsGroup) ctx.Group = 0;
+            if (ctx.IsGroup)
+            {
+                long g;
+                if (long.TryParse(FirstNonEmpty(JStr(chatInfo, "peerUid"), JStr(chatInfo, "groupId"), JStr(chatInfo, "groupCode")), out g) && g > 0) ctx.Group = g;
+            }
+            else
+            {
+                string rawUid = JStr(chatInfo, "peerUid");
+                string rawUin = FirstNonEmpty(JStr(chatInfo, "peerUin"), JStr(chatInfo, "uin"), rawUid);
+                long p;
+                if (long.TryParse(rawUin, out p) && p >= 2) ctx.Group = -p;
+                else if (rawUid.Length > 0) ctx.Group = DmPeerHashId(rawUid);
+                else ctx.Group = 0;
+            }
             ctx.GroupName = FirstNonEmpty(JStr(chatInfo, "name"), JStr(chatInfo, "groupName"), ctx.GroupName);
         }
 
@@ -529,7 +548,7 @@ namespace TiefseeFilterApp
             lock (_srcLock)
             {
                 EnsureDirectoriesLoadedLocked();
-                if (ctx.IsGroup && ctx.Group > 0)
+                if ((ctx.IsGroup && ctx.Group > 0) || (!ctx.IsGroup && ctx.Group <= -2))
                 {
                     GroupInfo gi;
                     if (!_groups.TryGetValue(ctx.Group, out gi)) _groups[ctx.Group] = gi = new GroupInfo();
@@ -576,8 +595,15 @@ namespace TiefseeFilterApp
         private static string GroupNameLocked(long group)
         {
             if (group == 0) return "私聊";
-            GroupInfo g;
-            return _groups != null && _groups.TryGetValue(group, out g) && g.Name.Length > 0 ? g.Name : "群 " + group;
+            GroupInfo g = null;
+            bool has = _groups != null && _groups.TryGetValue(group, out g) && g.Name.Length > 0;
+            if (group <= -2)
+            {
+                if (has) return g.Name.StartsWith("私聊 · ", StringComparison.Ordinal) ? g.Name : "私聊 · " + g.Name;
+                long abs = -group;
+                return abs < 1000000000000L ? "私聊 · " + abs : "私聊";
+            }
+            return has ? g.Name : "群 " + group;
         }
 
         /// <summary>按来源档案给记录补上发送者 / 昵称 / 群；档案里没有的图保留旧映射的 QQ 并标记为 legacy。</summary>
@@ -628,13 +654,16 @@ namespace TiefseeFilterApp
                 foreach (var r in _records) before[r.id] = r.sender_qq + "|" + r.sender_name + "|" + r.group_id;
                 ApplySourceArchive(_records);
                 var qqCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                int unmatched = 0;
                 foreach (var r in _records)
                 {
                     string old;
                     if (before.TryGetValue(r.id, out old) && old != r.sender_qq + "|" + r.sender_name + "|" + r.group_id) changed++;
                     if (!string.IsNullOrEmpty(r.sender_qq)) { int c; qqCounts.TryGetValue(r.sender_qq, out c); qqCounts[r.sender_qq] = c + 1; }
+                    if (IsUnmatchedAiRecord(r)) unmatched++;
                 }
                 _qqCounts = qqCounts;
+                _unmatchedAiCount = unmatched;
                 if (changed > 0) _dataVersion++;
             }
             return changed;
