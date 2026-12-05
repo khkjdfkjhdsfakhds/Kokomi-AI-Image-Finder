@@ -13,6 +13,9 @@ Keep portable C# business logic in `src/` and `web/index.html` closely aligned w
 3. **Upstream Parity & Thin Platform Adapters**: Keep the existing `/api/*` HTTP contracts and portable `src/` core logic intact. Isolate macOS-specific behaviors (imaging, pasteboard, pickers, Finder reveal, viewer discovery/launch, NTQQ paths, POSIX atomic replace/hardlinks, TCP port owner lookup) behind clean macOS adapter boundaries.
 4. **Privacy & Safety**: Automated tests MUST use synthetic fixtures in temporary directories and an isolated `--data-dir`. NEVER scan, read, or mutate the user's real personal QQ folders or personal image libraries during tests. Keep log redaction active for QQ numbers, group IDs/names, and macOS usernames.
 5. **No Fake Verification**: Never claim completion based solely on builds or mocked unit checks. Verify against real HTTP endpoints, real synthetic image/QQ/QCE fixtures, `node --check` on `web/index.html` inline scripts, native pasteboard readback, and the packaged `.app` lifecycle.
+6. **Format & Encoding Hygiene**: All JSON/config/map readers (including streaming readers) MUST tolerate UTF-8 BOM (`0xEF 0xBB 0xBF`) and be covered by BOM-prefixed tests. Preserve each modified file's original LF or CRLF line endings; run `git -c core.whitespace=cr-at-eol diff --check` before committing.
+7. **No Silent QCE History Truncation**: QCE export MUST NEVER mark a group's history complete after a short fallback truncation on `2004000` / `2004007`; track explicit per-group checkpoints (`earliest_done`, `latest_done`, `history_complete`).
+8. **TDD & Zero-Error Real-Data Verification**: Implement each ticket red-green (failing regression/feature test first, then minimal implementation). Real-data benchmark/acceptance runs MUST report `0` `[ERROR]` lines in `运行日志.log`. Never push, file issues, or comment on `upstream` (`kokomichanchan/Kokomi-AI-Image-Finder`).
 
 ## Build & Verification Commands
 
