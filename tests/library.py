@@ -1,9 +1,11 @@
 """Verify metadata, query, persistence, watcher and batch operations over HTTP."""
+from datetime import datetime
 import json
 import os
 from pathlib import Path
 import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
 import time
@@ -203,6 +205,39 @@ def test(binary):
                 wait_for(lambda: set(query(url)) == {"sample.png"})
                 scan(url, b)
             print("PASS case-distinct cache records, stars and watch delete on mounted case-sensitive APFS")
+
+            timeline_lib = home / "时间线测试库"
+            (timeline_lib / "2024-08" / "Ori").mkdir(parents=True)
+            (timeline_lib / "2024-08" / "normal.png").unlink(missing_ok=True)
+            normal_img = timeline_lib / "2024-08" / "normal.png"
+            qq_like_img = timeline_lib / "2024-08" / "Ori" / "qq_like.png"
+            png(normal_img, {"Software": "NovelAI", "Description": "normal"})
+            png(qq_like_img, {"Software": "NovelAI", "Description": "qq-like"})
+            sep_ts = datetime(2026, 9, 12, 12, 0, 0).timestamp()
+            os.utime(normal_img, (sep_ts, sep_ts))
+            os.utime(qq_like_img, (sep_ts, sep_ts))
+            (data / "qq_map.json").write_text(json.dumps({"qq_like": "912345001"}), encoding="utf-8")
+            t_recs = scan(url, timeline_lib)
+            assert t_recs["normal.png"]["date"].startswith("2026-09-12"), t_recs["normal.png"]
+            assert t_recs["qq_like.png"]["date"].startswith("2024-08-12"), t_recs["qq_like.png"]
+            assert set(query(url, date_from="2024-08-01", date_to="2024-08-31")) == {"qq_like.png"}
+            assert set(query(url, date_from="2026-09-01", date_to="2026-09-30")) == {"normal.png"}
+
+            # Unreadable newly added file must not cause repeated qq_map.json reloads across 9s.
+            log_path = data / "运行日志.log"
+            offset = len(log_path.read_text(encoding="utf-8"))
+            blocked_file = timeline_lib / "blocked.png"
+            png(blocked_file, {"Software": "NovelAI", "Description": "blocked"})
+            mode = stat.S_IMODE(blocked_file.stat().st_mode)
+            blocked_file.chmod(0)
+            try:
+                time.sleep(9)
+            finally:
+                blocked_file.chmod(mode)
+            new_log = log_path.read_text(encoding="utf-8")[offset:]
+            assert "[ERROR]" not in new_log, new_log
+            assert new_log.count("QQ 映射表已载入") <= 1, new_log
+            print("PASS non-QQ vs QQ-folder timeline distinction and unreadable file watcher guard")
 
 
 def _ticks_from_ns(ns):

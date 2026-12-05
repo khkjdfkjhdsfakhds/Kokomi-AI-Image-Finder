@@ -25,13 +25,89 @@ namespace TiefseeFilterApp
         private static int _watchVersion = 0;      // 监控造成的数据变化次数（前端据此显示「有 N 张新图」而不是直接重排）
         private static int _watchAddedTotal = 0;   // 监控累计新增的图片数
         private const int MaxWatchRetries = 6;
+        private static readonly ConcurrentDictionary<string, DateTime> _watchDeniedRoots = new ConcurrentDictionary<string, DateTime>(PathComparer);
+        private static readonly TimeSpan WatchDeniedCooldown = TimeSpan.FromSeconds(60);
+
+        private static string PermissionDeniedGuidance()
+        {
+#if MACOS
+            return "无权访问这个文件夹：请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中允许 Kokomi（若刚更新过应用，请移除旧条目后重新添加或重新开关一次）";
+#else
+            return "无权访问这个文件夹，请检查系统权限设置";
+#endif
+        }
+
+        private static bool CanReadDirectory(string dir, out string denialReason)
+        {
+            denialReason = "";
+            if (string.IsNullOrEmpty(dir)) return false;
+            try
+            {
+                foreach (var _ in Directory.EnumerateFileSystemEntries(dir)) break;
+                return true;
+            }
+            catch (UnauthorizedAccessException ex) { denialReason = ex.Message; return false; }
+            catch { return true; }
+        }
+
+        private static void ClearPendingWatchForFolder(string folder)
+        {
+            if (string.IsNullOrEmpty(folder)) return;
+            string prefix = DirectoryPrefix(folder);
+            string trimmed = TrimDirectoryEnd(folder);
+            DateTime dummy;
+            foreach (var k in _pendingImages.Keys.ToList())
+                if (k.StartsWith(prefix, PathComparison) || string.Equals(TrimDirectoryEnd(k), trimmed, PathComparison))
+                    _pendingImages.TryRemove(k, out dummy);
+            foreach (var k in _pendingDeletes.Keys.ToList())
+                if (k.StartsWith(prefix, PathComparison) || string.Equals(TrimDirectoryEnd(k), trimmed, PathComparison))
+                    _pendingDeletes.TryRemove(k, out dummy);
+            Interlocked.Exchange(ref _watcherOverflow, 0);
+        }
+
+        private static void HandleWatchPermissionDenied(string folder, string detail)
+        {
+            if (string.IsNullOrEmpty(folder)) return;
+            string norm = TrimDirectoryEnd(folder);
+            bool firstNotice = !_watchDeniedRoots.ContainsKey(norm);
+            _watchDeniedRoots[norm] = DateTime.UtcNow.Add(WatchDeniedCooldown);
+            ClearPendingWatchForFolder(folder);
+            lock (_watcherLock)
+            {
+                if (_imgWatcher != null && string.Equals(TrimDirectoryEnd(_imgWatcher.Path), norm, PathComparison))
+                    StopImageWatcherInternal();
+            }
+            lock (_stateLock)
+            {
+                if (string.Equals(TrimDirectoryEnd(_currentFolder), norm, PathComparison) && string.IsNullOrEmpty(_scanError))
+                {
+                    _scanError = PermissionDeniedGuidance();
+                    _dataVersion++;
+                }
+            }
+            if (firstNotice)
+                LogWarn("监控目录无权限，已暂停监控 " + folder + (string.IsNullOrEmpty(detail) ? "" : "：" + detail));
+        }
 
         private static void UpdateImageWatcher(string folder, bool recursive, bool enabled)
         {
+            DateTime dummy;
+            if (!string.IsNullOrEmpty(folder)) _watchDeniedRoots.TryRemove(TrimDirectoryEnd(folder), out dummy);
+            if (!enabled || string.IsNullOrEmpty(folder) || !Directory.Exists(folder))
+            {
+                StopImageWatcher();
+                return;
+            }
+            string denial;
+            if (!CanReadDirectory(folder, out denial))
+            {
+                StopImageWatcher();
+                HandleWatchPermissionDenied(folder, denial);
+                return;
+            }
             lock (_watcherLock)
             {
                 StopImageWatcherInternal();
-                if (!enabled || string.IsNullOrEmpty(folder) || !Directory.Exists(folder)) return;
                 try
                 {
                     var w = new FileSystemWatcher(folder);
@@ -49,6 +125,7 @@ namespace TiefseeFilterApp
                     w.EnableRaisingEvents = true;
                     _imgWatcher = w;
                 }
+                catch (UnauthorizedAccessException ex) { StopImageWatcherInternal(); HandleWatchPermissionDenied(folder, ex.Message); }
                 catch (Exception ex) { LogError("启动新图监控失败 " + folder, ex); }
             }
         }
@@ -63,6 +140,16 @@ namespace TiefseeFilterApp
             EnqueueWatchPath(e.FullPath);
 #if MACOS
             if (e.ChangeType == WatcherChangeTypes.Created) ReconcileDirectoryEvent(sender, e.FullPath, false);
+            else if (e.ChangeType == WatcherChangeTypes.Changed && !IsWatchableImagePath(e.FullPath) && Directory.Exists(e.FullPath))
+            {
+                string denial;
+                if (!CanReadDirectory(e.FullPath, out denial))
+                {
+                    string watchRoot = (sender as FileSystemWatcher)?.Path;
+                    if (string.IsNullOrEmpty(watchRoot)) lock (_stateLock) { watchRoot = _currentFolder; }
+                    HandleWatchPermissionDenied(watchRoot, denial);
+                }
+            }
 #endif
         }
 
@@ -97,6 +184,14 @@ namespace TiefseeFilterApp
         private static void OnImageWatcherError(object sender, ErrorEventArgs e)
         {
             Exception ex = e.GetException();
+            string watchRoot = (sender as FileSystemWatcher)?.Path;
+            if (string.IsNullOrEmpty(watchRoot)) lock (_stateLock) { watchRoot = _currentFolder; }
+            string denial;
+            if (ex is UnauthorizedAccessException || (!string.IsNullOrEmpty(watchRoot) && !CanReadDirectory(watchRoot, out denial)))
+            {
+                HandleWatchPermissionDenied(watchRoot, ex != null ? ex.Message : "");
+                return;
+            }
             LogWarn("新图监控事件溢出或出错，稍后对整个目录做一次核对：" + (ex != null ? ex.Message : ""));
             Interlocked.Exchange(ref _watcherOverflow, 1);
         }
@@ -123,14 +218,35 @@ namespace TiefseeFilterApp
 
         private static bool HasPendingWatchWork()
         {
-            return !_pendingImages.IsEmpty || !_pendingDeletes.IsEmpty || Volatile.Read(ref _watcherOverflow) == 1;
+            if (!_pendingImages.IsEmpty || !_pendingDeletes.IsEmpty || Volatile.Read(ref _watcherOverflow) == 1) return true;
+            string folder; bool scanning;
+            lock (_stateLock) { folder = _currentFolder; scanning = _scanning; }
+            if (scanning || string.IsNullOrEmpty(folder)) return false;
+            string norm = TrimDirectoryEnd(folder);
+            DateTime resumeAt;
+            if (_watchDeniedRoots.TryGetValue(norm, out resumeAt))
+                return DateTime.UtcNow >= resumeAt;
+            bool hasWatcher;
+            lock (_watcherLock) { hasWatcher = _imgWatcher != null; }
+            if (hasWatcher)
+            {
+                string denial;
+                if (!CanReadDirectory(folder, out denial)) return true;
+            }
+            return false;
         }
 
         /// <summary>事件溢出后：枚举目录，与本目录已知文件比对，补上漏掉的新图与删除（枚举 14.5 万个文件约 0.2 秒）。</summary>
-        private static void ReconcileWatchedFolder(string folder, bool recursive)
+        private static bool ReconcileWatchedFolder(string folder, bool recursive)
         {
             var sw = Stopwatch.StartNew();
-            var files = EnumerateImagesSafe(folder, recursive);
+            bool permissionDenied;
+            var files = EnumerateImagesSafe(folder, recursive, out permissionDenied);
+            if (permissionDenied)
+            {
+                HandleWatchPermissionDenied(folder, "目录枚举无权限");
+                return false;
+            }
             HashSet<string> known;
 #if MACOS
             known = SqliteGetPathSetForFolder(folder, recursive);
@@ -147,12 +263,21 @@ namespace TiefseeFilterApp
             }
             foreach (string p in known) if (!onDisk.Contains(p)) { _pendingDeletes[p] = ready; removed++; }
             LogInfo("新图监控核对目录完成：补收 " + added + " 个、移除 " + removed + " 个，耗时 " + sw.ElapsedMilliseconds + " ms");
+            return true;
         }
 
         private static readonly object _flushLock = new object();
         private static void FlushPendingImages() { lock (_flushLock) { FlushPendingImagesCore(false); } }
         /// <summary>立即处理待收录 / 待移除的文件（撤销移动等操作后调用，不受「自动监控新图」开关影响）。</summary>
         private static void FlushPendingImagesNow() { lock (_flushLock) { FlushPendingImagesCore(true); } }
+
+        private struct PendingResolvedItem
+        {
+            public FileInfo Fi;
+            public CacheEntry OldCache;
+            public MetaResult Meta;
+            public bool CacheHit;
+        }
 
         private static void FlushPendingImagesCore(bool immediate)
         {
@@ -161,9 +286,45 @@ namespace TiefseeFilterApp
             lock (_stateLock) { isScanningNow = _scanning; isReconcilingNow = _reconciling; folder = _currentFolder; enableStealth = _currentStealth; fastAlpha = _currentFastAlpha; dedupe = _currentDedupe; recursive = _currentRecursive; aiOnly = _currentAiOnly; }
             if (isScanningNow || (!immediate && isReconcilingNow) || string.IsNullOrEmpty(folder)) return;
 
+            string normFolder = TrimDirectoryEnd(folder);
+            DateTime resumeAt;
+            if (_watchDeniedRoots.TryGetValue(normFolder, out resumeAt))
+            {
+                if (DateTime.UtcNow < resumeAt) { ClearPendingWatchForFolder(folder); return; }
+                string retryDenial;
+                if (!CanReadDirectory(folder, out retryDenial))
+                {
+                    _watchDeniedRoots[normFolder] = DateTime.UtcNow.Add(WatchDeniedCooldown);
+                    ClearPendingWatchForFolder(folder);
+                    return;
+                }
+                _watchDeniedRoots.TryRemove(normFolder, out resumeAt);
+                lock (_stateLock)
+                {
+                    if (string.Equals(TrimDirectoryEnd(_currentFolder), normFolder, PathComparison) && _scanError == PermissionDeniedGuidance())
+                    {
+                        _scanError = "";
+                        _dataVersion++;
+                    }
+                }
+                UpdateImageWatcher(folder, recursive, _config.auto_watch_images);
+                Interlocked.Exchange(ref _watcherOverflow, 1);
+            }
+
+            string rootDenial;
+            if (!CanReadDirectory(folder, out rootDenial))
+            {
+                HandleWatchPermissionDenied(folder, rootDenial);
+                return;
+            }
+
             if (Interlocked.Exchange(ref _watcherOverflow, 0) == 1)
             {
-                try { ReconcileWatchedFolder(folder, recursive); } catch (Exception ex) { LogError("新图监控核对目录失败", ex); }
+                bool reconciled = false;
+                try { reconciled = ReconcileWatchedFolder(folder, recursive); }
+                catch (UnauthorizedAccessException ex) { HandleWatchPermissionDenied(folder, ex.Message); return; }
+                catch (Exception ex) { LogError("新图监控核对目录失败", ex); return; }
+                if (!reconciled) return;
             }
 
             DateTime cutoff = DateTime.UtcNow.AddSeconds(-1.8);
@@ -187,22 +348,45 @@ namespace TiefseeFilterApp
                 try
                 {
                     var fi = new FileInfo(fp);
-                    if (!fi.Exists) { deletes.Add(fp); continue; }
+                    if (!fi.Exists)
+                    {
+                        string parent = Path.GetDirectoryName(fp);
+                        string parentDenial;
+                        if (!string.IsNullOrEmpty(parent) && Directory.Exists(parent) && !CanReadDirectory(parent, out parentDenial))
+                        {
+                            HandleWatchPermissionDenied(folder, parentDenial);
+                            return;
+                        }
+                        deletes.Add(fp);
+                        continue;
+                    }
 #if MACOS
                     if ((fi.Attributes & FileAttributes.ReparsePoint) != 0) continue;
 #endif
                     if (fi.Length > 0) readyInfos.Add(fi);
                 }
+                catch (UnauthorizedAccessException ex) { HandleWatchPermissionDenied(folder, ex.Message); return; }
                 catch { }
             }
 
-            var qqMap = readyInfos.Count > 0 ? LoadQqMapForKeys(folder, BuildWantKeysForPaths(readyInfos.Select(f => f.FullName))) : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = deletes.Count - 1; i >= 0; i--)
+            {
+                string dp = deletes[i];
+                if (File.Exists(dp)) continue;
+                string parent = Path.GetDirectoryName(dp);
+                string parentDenial;
+                if (!string.IsNullOrEmpty(parent) && Directory.Exists(parent) && !CanReadDirectory(parent, out parentDenial))
+                {
+                    HandleWatchPermissionDenied(folder, parentDenial);
+                    return;
+                }
+            }
+
             int cacheVer = GetTargetCacheVer(enableStealth, fastAlpha);
-            var newRecs = new List<ImageRecord>();
-            var newCache = new List<CacheEntry>();
 #if MACOS
             var knownInCache = new HashSet<string>(PathComparer);
 #endif
+            var resolved = new List<PendingResolvedItem>();
             foreach (var fi in readyInfos)
             {
                 try
@@ -216,19 +400,23 @@ namespace TiefseeFilterApp
 #endif
                     if (IsCacheHit(old, ticks, size, cacheVer))
                     {
-                        string q = old.qq ?? "";
-                        if (qqMap.Count > 0) { string mapped = ResolveSenderQq(fi.FullName, new Dictionary<string, string>(), qqMap); if (!string.IsNullOrEmpty(mapped)) q = mapped; }
-                        newRecs.Add(NewRecordFromCache(fi, old, q));
+                        resolved.Add(new PendingResolvedItem { Fi = fi, OldCache = old, CacheHit = true });
                         continue;
                     }
                     var meta = ClassifyMetadata(fi.FullName, enableStealth, fastAlpha);
                     if (meta.ReadFailed)
                     {
+                        if (meta.AccessDenied)
+                        {
+                            int dummyRetry; _watchRetries.TryRemove(fi.FullName, out dummyRetry);
+                            LogWarn("文件无读取权限，跳过监控收录：" + fi.FullName);
+                            continue;
+                        }
                         int n = _watchRetries.AddOrUpdate(fi.FullName, 1, delegate(string k, int v) { return v + 1; });
                         if (n <= MaxWatchRetries) { _pendingImages[fi.FullName] = DateTime.UtcNow; continue; } // 正在写入：稍后再读
                         // 多次读不了：先按「无数据」显示，但不写缓存，下次扫描再读
-                        int dummyRetry; _watchRetries.TryRemove(fi.FullName, out dummyRetry);
-                        newRecs.Add(NewRecordFromMeta(fi, meta, ResolveSenderQq(fi.FullName, meta.Chunks, qqMap)));
+                        int dummyRetry2; _watchRetries.TryRemove(fi.FullName, out dummyRetry2);
+                        resolved.Add(new PendingResolvedItem { Fi = fi, OldCache = old, Meta = meta, CacheHit = false });
                         continue;
                     }
                     int dummy; _watchRetries.TryRemove(fi.FullName, out dummy);
@@ -238,11 +426,30 @@ namespace TiefseeFilterApp
                         meta.Source = old.src; meta.Prompt = old.pr ?? "";
                         if (string.IsNullOrEmpty(meta.Model)) meta.Model = old.mdl ?? "";
                     }
-                    string qq = ResolveSenderQq(fi.FullName, meta.Chunks, qqMap);
-                    newRecs.Add(NewRecordFromMeta(fi, meta, qq));
-                    newCache.Add(new CacheEntry { p = fi.FullName, t = ticks, s = size, v = cacheVer, mv = CurrentModelVer, src = meta.Source, mdl = meta.Model, pr = meta.Prompt, qq = qq });
+                    resolved.Add(new PendingResolvedItem { Fi = fi, OldCache = old, Meta = meta, CacheHit = false });
                 }
                 catch (Exception ex) { LogError("收录新图失败 " + fi.FullName, ex); }
+            }
+
+            if (resolved.Count == 0 && deletes.Count == 0) return;
+            var qqMap = resolved.Count > 0 ? LoadQqMapForKeys(folder, BuildWantKeysForPaths(resolved.Select(x => x.Fi.FullName))) : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var newRecs = new List<ImageRecord>();
+            var newCache = new List<CacheEntry>();
+            foreach (var item in resolved)
+            {
+                var fi = item.Fi;
+                if (item.CacheHit)
+                {
+                    string q = item.OldCache.qq ?? "";
+                    if (qqMap.Count > 0) { string mapped = ResolveSenderQq(fi.FullName, new Dictionary<string, string>(), qqMap); if (!string.IsNullOrEmpty(mapped)) q = mapped; }
+                    newRecs.Add(NewRecordFromCache(fi, item.OldCache, q));
+                    continue;
+                }
+                var meta = item.Meta;
+                string qq = ResolveSenderQq(fi.FullName, meta.Chunks, qqMap);
+                newRecs.Add(NewRecordFromMeta(fi, meta, qq));
+                if (!meta.ReadFailed)
+                    newCache.Add(new CacheEntry { p = fi.FullName, t = fi.LastWriteTimeUtc.Ticks, s = fi.Length, v = cacheVer, mv = CurrentModelVer, src = meta.Source, mdl = meta.Model, pr = meta.Prompt, qq = qq });
             }
             if (newCache.Count > 0) AppendCacheEntries(newCache);
             var archiveTargets = aiOnly ? newRecs.Where(r => !string.Equals(r.source, "none", StringComparison.Ordinal)).ToList() : newRecs;
@@ -313,12 +520,14 @@ namespace TiefseeFilterApp
                         if (IsBetterImageRecord(nr, old))
                         {
                             if (string.IsNullOrEmpty(nr.sender_qq) && !string.IsNullOrEmpty(old.sender_qq)) { nr.sender_qq = old.sender_qq; nr.sender_name = old.sender_name; nr.group_id = old.group_id; nr.source_kind = old.source_kind; }
+                            if (nr.chat_time == 0 && old.chat_time > 0) { nr.chat_time = old.chat_time; nr.display_time = ResolveDisplayTime(nr); }
                             ReplaceRecordLocked(old, nr);
                             upgradedCount++;
                         }
                         else
                         {
                             if (string.IsNullOrEmpty(old.sender_qq) && !string.IsNullOrEmpty(nr.sender_qq)) { old.sender_qq = nr.sender_qq; AdjustQqCountLocked(nr.sender_qq, 1); }
+                            if (old.chat_time == 0 && nr.chat_time > 0) { old.chat_time = nr.chat_time; old.display_time = ResolveDisplayTime(old); }
                         }
                         continue;
                     }

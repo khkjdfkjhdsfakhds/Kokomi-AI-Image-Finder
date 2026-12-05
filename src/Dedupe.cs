@@ -115,7 +115,8 @@ namespace TiefseeFilterApp
             if (r1 != r2) return r1 > r2;
             int e1 = GetExtPriority(Path.GetExtension(cand.path)), e2 = GetExtPriority(Path.GetExtension(best.path));
             if (e1 != e2) return e1 > e2;
-            return cand.mtime > best.mtime;
+            long d1 = DisplayTimeOf(cand), d2 = DisplayTimeOf(best);
+            return d1 != d2 ? d1 > d2 : cand.mtime > best.mtime;
         }
 
         private static List<ImageRecord> DeduplicateImageRecords(IEnumerable<ImageRecord> rawRecords, out int skippedDuplicates)
@@ -148,10 +149,10 @@ namespace TiefseeFilterApp
             var merged = new List<ImageRecord>(bestByMd5.Count + nonMd5List.Count);
             merged.AddRange(bestByMd5.Values);
             merged.AddRange(nonMd5List);
-            // 按修改时间新→旧（先取出时间再排，v3.3）
+            // 按显示时间新→旧（先取出时间再排，v3.3）
             var arr = merged.ToArray();
             var keys = new long[arr.Length];
-            for (int i = 0; i < arr.Length; i++) keys[i] = -arr[i].mtime;
+            for (int i = 0; i < arr.Length; i++) keys[i] = -DisplayTimeOf(arr[i]);
             Array.Sort(keys, arr);
             return new List<ImageRecord>(arr);
         }

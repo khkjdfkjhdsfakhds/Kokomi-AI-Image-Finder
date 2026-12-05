@@ -1,11 +1,13 @@
 """Verify QQ and QCE against synthetic account trees, chat exports and log identifiers."""
 from contextlib import contextmanager
+from datetime import datetime
 import json
 import os
 from pathlib import Path
 import stat
 import sys
 import tempfile
+import time
 
 from host import backend, request, wait_for
 from images import scan
@@ -265,6 +267,9 @@ def test(binary):
             assert image_sources(url, ai_dropped_rec)["primary"]["qq"] == FIRST
 
             restored_records = scan(url, pic / "2026-11", ai_only=False)
+            if plain_drop.name not in restored_records:
+                wait_for(lambda: plain_drop.name in query(url))
+                restored_records = query(url)
             assert plain_drop.name in restored_records and (OTHER + ".png") in restored_records, restored_records
             assert request(url, "/api/config")["ai_only"] is False
 
@@ -287,8 +292,123 @@ def test(binary):
             print("PASS redacted QQ IDs, group IDs/names and macOS username")
 
 
+def test_timeline_and_watcher_guard(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-qq-timeline-") as temp:
+        home = Path(temp).resolve()
+        pic = qq_pic(home)
+        md5_aug = "11111111111111111111111111111111"
+        md5_corrupt = "22222222222222222222222222222222"
+        md5_feb = "33333333333333333333333333333333"
+        md5_jun = "44444444444444444444444444444444"
+        md5_chat = "55555555555555555555555555555555"
+        md5_sep = "66666666666666666666666666666666"
+
+        for m in ("2024-08", "2025-02", "2026-06", "2026-09"):
+            (pic / m / "Ori").mkdir(parents=True)
+
+        files_and_times = [
+            (pic / "2024-08/Ori" / f"{md5_aug}.png", datetime(2026, 9, 12, 10, 0, 0).timestamp()),
+            (pic / "2024-08/Ori" / f"{md5_corrupt}.png", datetime(2026, 9, 12, 8, 0, 0).timestamp()),
+            (pic / "2025-02/Ori" / f"{md5_feb}.png", datetime(2026, 3, 31, 14, 15, 0).timestamp()),
+            (pic / "2026-06/Ori" / f"{md5_jun}.png", datetime(2026, 9, 12, 14, 30, 0).timestamp()),
+            (pic / "2026-06/Ori" / f"{md5_chat}.png", datetime(2026, 9, 12, 16, 0, 0).timestamp()),
+            (pic / "2026-09/Ori" / f"{md5_sep}.png", datetime(2026, 9, 12, 18, 0, 0).timestamp()),
+        ]
+        for path, ts in files_and_times:
+            png(path, {"Software": "NovelAI", "Description": "timeline test"})
+            os.utime(path, (ts, ts))
+
+        data = home / "state"
+        data.mkdir()
+        exports = home / "exports"
+        exports.mkdir()
+        chat_jun_ts = int(datetime(2026, 6, 3, 12, 0, 0).timestamp())
+        (data / "image_sources.tsv").write_text("\n".join([
+            "#md5\tqq\tgroup\ttime\tkind\tactor\tmsg_id",
+            f"{md5_corrupt}\t{FIRST}\t{GROUPS[0]}\t0\td\t0\tmsg-corrupt-0",
+            f"{md5_corrupt}\t{FIRST}\t{GROUPS[0]}\t100\td\t0\tmsg-corrupt-100",
+            f"{md5_chat}\t{FIRST}\t{GROUPS[0]}\t{chat_jun_ts}\td\t0\tmsg-chat-jun",
+        ]) + "\n", encoding="utf-8")
+        (data / "qq_map.json").write_text(json.dumps({md5_jun: FIRST}), encoding="utf-8")
+
+        with backend(binary, home, data) as (_, url, runtime):
+            recs = scan(url, pic)
+            assert len(recs) == 6, recs
+
+            assert recs[f"{md5_aug}.png"]["date"].startswith("2024-08-12"), recs[f"{md5_aug}.png"]
+            assert recs[f"{md5_corrupt}.png"]["date"].startswith("2024-08-12"), recs[f"{md5_corrupt}.png"]
+            assert recs[f"{md5_feb}.png"]["date"].startswith("2025-02-28"), recs[f"{md5_feb}.png"]
+            assert recs[f"{md5_jun}.png"]["date"].startswith("2026-06-12"), recs[f"{md5_jun}.png"]
+            assert recs[f"{md5_chat}.png"]["date"].startswith("2026-06-03"), recs[f"{md5_chat}.png"]
+            assert recs[f"{md5_sep}.png"]["date"].startswith("2026-09-12"), recs[f"{md5_sep}.png"]
+
+            assert set(query(url, date_from="2026-09-01", date_to="2026-09-30")) == {f"{md5_sep}.png"}
+            assert set(query(url, date_from="2026-06-01", date_to="2026-06-30")) == {f"{md5_jun}.png", f"{md5_chat}.png"}
+            assert set(query(url, date_from="2024-08-01", date_to="2024-08-31")) == {f"{md5_aug}.png", f"{md5_corrupt}.png"}
+            assert set(query(url, date_from="1970-01-01", date_to="1970-01-02")) == set()
+
+            expected_new = [
+                f"{md5_sep}.png", f"{md5_jun}.png", f"{md5_chat}.png",
+                f"{md5_feb}.png", f"{md5_aug}.png", f"{md5_corrupt}.png",
+            ]
+            actual_new = [it["name"] for it in request(url, "/api/query", {"sort": "new"})["items"]]
+            assert actual_new == expected_new, (actual_new, expected_new)
+            actual_old = [it["name"] for it in request(url, "/api/query", {"sort": "old"})["items"]]
+            assert actual_old == list(reversed(expected_new)), actual_old
+            jump = request(url, "/api/query", {"sort": "new", "jump_date": "2024-08-12"})
+            assert jump["jump_id"] == recs[f"{md5_aug}.png"]["id"], jump
+
+            # Second scan must still hit cache via raw file_mtime (zero re-parses).
+            recs2 = scan(url, pic)
+            assert len(recs2) == 6
+            log_text = (runtime / "运行日志.log").read_text(encoding="utf-8")
+            scan_lines = [ln for ln in log_text.splitlines() if "扫描完成 " in ln]
+            assert len(scan_lines) >= 2 and "缓存命中 6，新解析 0" in scan_lines[-1], scan_lines[-1]
+
+            # Importing a valid earlier chat sighting updates display_time/date dynamically.
+            assert request(url, "/api/qce/config", {"export_dir": str(exports), "auto_sync_qce": False}).get("ok")
+            chat_aug_ts = int(datetime(2024, 8, 5, 9, 30, 0).timestamp())
+            make_chat(exports, GROUPS[0], NAMES[0], SECOND, "八月发图", md5_aug, chat_aug_ts)
+            os.utime(exports / f"group_{NAMES[0]}_{GROUPS[0]}_20261112_123456.json", (chat_aug_ts, chat_aug_ts))
+            assert request(url, "/api/sync_qce_now", {}).get("ok")
+            assert query(url)[f"{md5_aug}.png"]["date"].startswith("2024-08-05"), query(url)[f"{md5_aug}.png"]
+            print("PASS timeline resolution (chat_time -> QQ YYYY-MM -> mtime), corrupt epoch filtering, and cache hits")
+
+            # Permission-denied watcher guard: child dir chmod 000 + reconcile trigger, then watched root chmod 000.
+            log_path = runtime / "运行日志.log"
+            offset1 = len(log_path.read_text(encoding="utf-8"))
+            with unreadable_qq_directory(home, pic / "2025-02"):
+                trigger = pic / "trigger_reconcile"
+                trigger.mkdir()
+                trigger.rmdir()
+                time.sleep(10)
+            slice1 = log_path.read_text(encoding="utf-8")[offset1:]
+            assert "[ERROR]" not in slice1, slice1
+            assert slice1.count("QQ 映射表已载入") == 0, slice1
+            assert slice1.count("枚举目录无权限") <= 1, slice1
+            assert slice1.count("监控目录无权限") == 1, slice1
+            status1 = request(url, "/api/scan_status")
+            assert "无权访问" in status1["scan_error"] and "完全磁盘访问权限" in status1["scan_error"], status1
+            assert len(query(url)) == 6, query(url)
+
+            scan(url, pic)
+            offset2 = len(log_path.read_text(encoding="utf-8"))
+            with unreadable_qq_directory(home, pic):
+                time.sleep(10)
+                status2 = request(url, "/api/scan_status")
+            slice2 = log_path.read_text(encoding="utf-8")[offset2:]
+            assert "[ERROR]" not in slice2, slice2
+            assert slice2.count("QQ 映射表已载入") == 0, slice2
+            assert slice2.count("枚举目录无权限") <= 1, slice2
+            assert slice2.count("监控目录无权限") == 1, slice2
+            assert "无权访问" in status2["scan_error"] and "完全磁盘访问权限" in status2["scan_error"], status2
+            assert len(query(url)) == 6, query(url)
+            print("PASS ImageWatcher permission-denied guard without 4s log/qq_map spam or record loss")
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     test_discovery(binary)
     if sys.argv[2:] != ["--discovery-only"]:
         test(binary)
+        test_timeline_and_watcher_guard(binary)
