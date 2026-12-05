@@ -295,6 +295,7 @@ namespace TiefseeFilterApp
                     return;
                 }
                 if (path == "/api/drag_info") { SendJson(ns, GetDragInfo(GetRecordById(ParseQueryInt(query, "id", -1)))); return; }
+                if (path == "/api/img_dims") { SendJson(ns, GetImageDims(GetRecordById(ParseQueryInt(query, "id", -1)))); return; }   // 分辨率（右栏 / 大图信息栏）
                 SendStatus(ns, 404, "Not Found");
                 return;
             }
