@@ -214,6 +214,7 @@ namespace TiefseeFilterApp
                     {
                         _recByPath.Remove(src);
                         rec.path = dst; rec.name = Path.GetFileName(dst); rec.origin_tag = string.Intern(GetOriginTag(dst));
+                        rec.display_time = ResolveDisplayTime(rec);
                         _recByPath[dst] = rec;
                         _knownPaths.Add(dst);
                     }

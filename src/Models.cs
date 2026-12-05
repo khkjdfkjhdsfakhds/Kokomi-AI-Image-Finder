@@ -112,6 +112,8 @@ namespace TiefseeFilterApp
         public string sender_qq = "";
         public string origin_tag = "";
         public long mtime;
+        public long chat_time;
+        public long display_time;
         public long size;
         // 来源档案补充（不进缓存，每次载入时按档案计算）
         public string md5 = "";          // NTQQ 文件名里的 32 位 MD5
@@ -150,5 +152,6 @@ namespace TiefseeFilterApp
         public Dictionary<string, string> Chunks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         /// <summary>文件打不开 / 读到一半出错（被占用、正在写入、权限）。为 true 时调用方不得把结果写进缓存，也不得覆盖已有记录（审查 D9）。</summary>
         public bool ReadFailed = false;
+        public bool AccessDenied = false;
     }
 }

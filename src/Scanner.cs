@@ -138,7 +138,13 @@ namespace TiefseeFilterApp
                 ApplySourceArchive(snapshot, true);
                 lock (_stateLock) { if (token != _scanToken) return; RecountStatsLocked(); _dataVersion++; }
 
-                var files = EnumerateImagesSafe(folder, recursive);
+                bool enumPermissionDenied;
+                var files = EnumerateImagesSafe(folder, recursive, out enumPermissionDenied);
+                if (enumPermissionDenied)
+                {
+                    HandleWatchPermissionDenied(folder, "目录枚举无权限");
+                    return;
+                }
                 HashSet<string> known;
                 var recInfo = new Dictionary<string, long[]>(PathComparer); // 记录自己的修改时间和大小（别的图库这期间可能重读过同一个文件，比缓存更准）
                 lock (_stateLock)
@@ -207,8 +213,8 @@ namespace TiefseeFilterApp
             while (stack.Count > 0)
             {
                 var dir = stack.Pop();
-                dirs.Add(dir);
-                if (!recursive) continue;
+                if (!recursive) { dirs.Add(dir); continue; }
+                bool dirDenied = false;
                 try
                 {
                     foreach (var sub in dir.EnumerateDirectories())
@@ -219,8 +225,9 @@ namespace TiefseeFilterApp
                         if (!sub.Name.Equals(ViewDirName, StringComparison.OrdinalIgnoreCase)) stack.Push(sub);
                     }
                 }
-                catch (UnauthorizedAccessException ex) { Interlocked.Increment(ref denied); LogWarn("枚举目录无权限 " + dir.FullName + "：" + ex.Message); }
+                catch (UnauthorizedAccessException ex) { dirDenied = true; Interlocked.Increment(ref denied); LogWarn("枚举目录无权限 " + dir.FullName + "：" + ex.Message); }
                 catch (Exception ex) { LogWarn("枚举目录失败 " + dir.FullName + "：" + ex.Message); }
+                if (!dirDenied) dirs.Add(dir);
             }
             var parts = new List<FileInfo>[dirs.Count];
             var po = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(8, Math.Max(2, Environment.ProcessorCount)) };
@@ -492,6 +499,7 @@ namespace TiefseeFilterApp
                 SetRecordText(r, ce.src, ce.mdl, pr);
                 ce.lower = r.prompt_lower; ce.negStart = r.neg_start; ce.lowerFor = pr;
             }
+            r.display_time = ResolveDisplayTime(r);
             return r;
         }
 
@@ -504,6 +512,7 @@ namespace TiefseeFilterApp
             };
             r.md5 = ExtractNtqqMd5Key(r.path);
             SetRecordText(r, meta.Source, meta.Model, meta.Prompt);
+            r.display_time = ResolveDisplayTime(r);
             return r;
         }
 
