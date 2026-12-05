@@ -207,11 +207,11 @@ internal static partial class Program
         return error != noAttribute && error != unsupported;
     }
 
-    private static Dictionary<string, object> StartQce(bool closeQq, bool keepQq)
+    private static Dictionary<string, object> StartQce(bool closeQq, bool keepQq, bool jobOwned = false)
     {
         lock (MacQceControlLock)
         {
-            if (!QceAutoControlOn || MacQcePort == 0)
+            if ((!QceAutoControlOn && !jobOwned) || MacQcePort == 0)
                 return new() { { "error", "当前未启用 QCE 自动开关。" } };
             var info = DetectQce(_config.qce_dir);
             if (info.Edition != "macos")

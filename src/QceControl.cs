@@ -346,6 +346,9 @@ namespace TiefseeFilterApp
                     { "started_at", j.StartedAt }, { "finished_at", j.FinishedAt }, { "results", new List<object>(j.Results) }
                 };
             }
+            int unmatchedAi;
+            lock (_stateLock) { unmatchedAi = _unmatchedAiCount; }
+            int backfillCount = CountQceBackfillTargets();
             return new Dictionary<string, object>
             {
                 { "configured", info.Exists && info.Edition != "unknown" }, { "dir", info.Dir }, { "edition", info.Edition },
@@ -357,7 +360,8 @@ namespace TiefseeFilterApp
 #endif
                 { "injected_qq", procs.Injected.Count }, { "plain_qq", procs.Plain.Count },
                 { "running", apiOk || procs.Injected.Count > 0 }, { "export_dir", _config.qce_export_dir ?? "" },
-                { "auto_close", _config.qce_auto_close }, { "new_group_days", _config.qce_new_group_days }, { "job", job }, { "auto_control", QceAutoControlOn }
+                { "auto_close", _config.qce_auto_close }, { "new_group_days", _config.qce_new_group_days }, { "job", job }, { "auto_control", QceAutoControlOn },
+                { "include_friends", _config.qce_include_friends }, { "unmatched_ai_count", unmatchedAi }, { "backfill_count", backfillCount }
             };
         }
 
@@ -434,10 +438,118 @@ namespace TiefseeFilterApp
             return res;
         }
 
-        private static void SaveQceExportState(Dictionary<string, Dictionary<string, object>> state)
+        private sealed class QceFriendInfo
         {
-            try { WriteFileAtomic(QceStatePath, NewJson().Serialize(new Dictionary<string, object> { { "version", 1 }, { "groups", state } })); }
+            public string Key = "";
+            public string Uid = "";
+            public string Uin = "";
+            public string Name = "";
+        }
+
+        private sealed class QceTarget
+        {
+            public bool IsFriend;
+            public string ConfigKey = "";
+            public string StateKey = "";
+            public string PeerUid = "";
+            public string PeerUin = "";
+            public string Name = "";
+            public string DisplayName { get { return IsFriend ? "私聊 · " + Name : Name; } }
+        }
+
+        private static List<QceFriendInfo> FetchQceFriends()
+        {
+            var res = new List<QceFriendInfo>();
+            var r = QceApiCall("GET", "/api/friends", null, 15000);
+            if (!QceOk(r)) throw new Exception("获取好友列表失败：" + QceErr(r));
+            var dataObj = JGet(r, "data");
+            var dataDict = dataObj as IDictionary<string, object>;
+            var friends = (dataDict != null ? (JGet(dataDict, "friends") as IList ?? JGet(dataDict, "list") as IList) : null) ?? dataObj as IList;
+            if (friends != null)
+            {
+                foreach (object f in friends)
+                {
+                    var fd = f as IDictionary<string, object>;
+                    if (fd == null) continue;
+                    string uid = FirstNonEmpty(JStr(fd, "uid"), JStr(fd, "peerUid"), JStr(fd, "uin"), JStr(fd, "peerUin"));
+                    string uin = FirstNonEmpty(JStr(fd, "uin"), JStr(fd, "peerUin"), JStr(fd, "qq"), PureQqRe.IsMatch(uid) ? uid : "");
+                    string key = uin.Length > 0 ? uin : uid;
+                    if (key.Length == 0) continue;
+                    string name = FirstNonEmpty(JStr(fd, "remark"), JStr(fd, "nick"), JStr(fd, "nickname"), JStr(fd, "name"), uin, uid);
+                    res.Add(new QceFriendInfo { Key = key, Uid = uid.Length > 0 ? uid : key, Uin = uin.Length > 0 ? uin : key, Name = name });
+                }
+            }
+            return res;
+        }
+
+        private static void SaveQceExportState(QceExportStateData state)
+        {
+            try
+            {
+                var payload = new Dictionary<string, object> { { "version", 1 }, { "groups", state.Groups }, { "friends", state.Friends } };
+                WriteFileAtomic(QceStatePath, NewJson().Serialize(payload));
+            }
             catch (Exception ex) { LogError("保存 QCE 导出进度失败", ex); }
+        }
+
+        private static long GetStateLong(IDictionary<string, object> st, string key, long defVal)
+        {
+            if (st == null) return defVal;
+            long v;
+            return long.TryParse(ToInvariantString(JGet(st, key)), out v) ? v : defVal;
+        }
+
+        private static int GetStateInt(IDictionary<string, object> st, string key, int defVal)
+        {
+            if (st == null) return defVal;
+            int v;
+            return int.TryParse(ToInvariantString(JGet(st, key)), out v) ? v : defVal;
+        }
+
+        private static bool GetStateBool(IDictionary<string, object> st, string key, bool defVal)
+        {
+            if (st == null) return defVal;
+            object v = JGet(st, key);
+            if (v is bool) return (bool)v;
+            bool b;
+            return v != null && bool.TryParse(v.ToString(), out b) ? b : defVal;
+        }
+
+        private static long GetStateLatestDone(IDictionary<string, object> st)
+        {
+            long v = GetStateLong(st, "latest_done", 0);
+            return v > 0 ? v : GetStateLong(st, "last_end", 0);
+        }
+
+        private static bool NeedsQceBackfill(IDictionary<string, object> st)
+        {
+            if (st == null) return true;
+            if (!GetStateBool(st, "history_complete", false)) return true;
+            if (!string.IsNullOrEmpty(JStr(st, "last_error"))) return true;
+            return GetStateLatestDone(st) <= 0;
+        }
+
+        private static int CountQceBackfillTargets()
+        {
+            var state = LoadQceExportStateAll();
+            int count = 0;
+            foreach (string code in DefaultQceExportGroups())
+            {
+                Dictionary<string, object> st;
+                state.Groups.TryGetValue(code, out st);
+                if (NeedsQceBackfill(st)) count++;
+            }
+            if (_config.qce_include_friends && _config.qce_export_friends != null)
+            {
+                foreach (string f in _config.qce_export_friends)
+                {
+                    if (string.IsNullOrEmpty(f)) continue;
+                    Dictionary<string, object> st;
+                    state.Friends.TryGetValue(f, out st);
+                    if (NeedsQceBackfill(st)) count++;
+                }
+            }
+            return count;
         }
 
         private static List<string> DefaultQceExportGroups()
@@ -446,19 +558,49 @@ namespace TiefseeFilterApp
             lock (_srcLock) { EnsureDirectoriesLoadedLocked(); return _groups.Keys.Where(k => k > 0).Select(k => k.ToString(CultureInfo.InvariantCulture)).ToList(); }
         }
 
-        private static Dictionary<string, object> GetQceGroupsForUi()
+        private static string FormatUnixMinute(long ts)
+        {
+            return ts > 0 ? new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(ts).ToLocalTime().ToString("yyyy-MM-dd HH:mm") : "";
+        }
+
+        private static void PopulateStateSummary(Dictionary<string, object> item, Dictionary<string, object> st)
+        {
+            long earliest = 0, latest = 0, lastExport = 0;
+            bool complete = false;
+            string lastErr = "";
+            if (st != null)
+            {
+                earliest = GetStateLong(st, "earliest_done", 0);
+                latest = GetStateLatestDone(st);
+                lastExport = GetStateLong(st, "last_export", 0);
+                if (lastExport <= 0) lastExport = latest;
+                complete = GetStateBool(st, "history_complete", false);
+                lastErr = JStr(st, "last_error");
+            }
+            item["last_export"] = FormatUnixMinute(lastExport);
+            item["earliest_done"] = earliest;
+            item["latest_done"] = latest;
+            item["history_complete"] = complete;
+            item["last_error"] = lastErr;
+        }
+
+        private static Dictionary<string, object> GetQceGroupsForUi(bool includeFriendsParam = false)
         {
             var selected = new HashSet<string>(DefaultQceExportGroups());
-            var state = LoadQceExportState();
+            var stateAll = LoadQceExportStateAll();
+            var state = stateAll.Groups;
             var byCode = new Dictionary<string, Dictionary<string, object>>();
             string apiError = "";
             bool apiUp = QceApiReady(1500);
+            bool fetchFriends = includeFriendsParam || _config.qce_include_friends;
+            var friendsList = new List<QceFriendInfo>();
             if (apiUp)
             {
                 try
                 {
                     foreach (var kv in FetchQceGroups())
                         byCode[kv.Key] = new Dictionary<string, object> { { "code", kv.Key }, { "name", FirstNonEmpty(JStr(kv.Value, "groupName"), JStr(kv.Value, "name"), kv.Key) }, { "members", ToInvariantString(JGet(kv.Value, "memberCount")) }, { "in_qce", true } };
+                    if (fetchFriends) friendsList = FetchQceFriends();
                 }
                 catch (Exception ex)
                 {
@@ -480,26 +622,60 @@ namespace TiefseeFilterApp
                     d["known"] = true;
                 }
             }
+            int backfillCount = 0;
             foreach (var d in byCode.Values)
             {
                 string code = (string)d["code"];
-                d["checked"] = selected.Contains(code);
+                bool chk = selected.Contains(code);
+                d["checked"] = chk;
                 if (!d.ContainsKey("known")) d["known"] = false;
                 Dictionary<string, object> s;
-                long lastEnd = 0;
-                if (state.TryGetValue(code, out s))
-                {
-#if MACOS
-                    long.TryParse(FirstNonEmpty(ToInvariantString(JGet(s, "last_export")),
-                        ToInvariantString(JGet(s, "last_end"))), out lastEnd);
-#else
-                    long.TryParse(ToInvariantString(JGet(s, "last_end")), out lastEnd);
-#endif
-                }
-                d["last_export"] = lastEnd > 0 ? new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(lastEnd).ToLocalTime().ToString("yyyy-MM-dd HH:mm") : "";
+                state.TryGetValue(code, out s);
+                PopulateStateSummary(d, s);
+                if (chk && NeedsQceBackfill(s)) backfillCount++;
             }
             var list = byCode.Values.OrderByDescending(d => (bool)d["checked"]).ThenByDescending(d => (bool)d["known"]).ThenBy(d => (string)d["name"], StringComparer.CurrentCulture).Cast<object>().ToList();
-            return new Dictionary<string, object> { { "api_up", apiUp }, { "api_error", apiError }, { "groups", list } };
+            var res = new Dictionary<string, object>
+            {
+                { "api_up", apiUp }, { "api_error", apiError }, { "groups", list },
+                { "include_friends", _config.qce_include_friends }
+            };
+            if (fetchFriends)
+            {
+                var selectedFriends = new HashSet<string>(_config.qce_export_friends ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
+                var byFriend = new Dictionary<string, Dictionary<string, object>>(StringComparer.OrdinalIgnoreCase);
+                foreach (var f in friendsList)
+                {
+                    bool chk = selectedFriends.Contains(f.Key) || selectedFriends.Contains(f.Uid) || selectedFriends.Contains(f.Uin);
+                    byFriend[f.Key] = new Dictionary<string, object>
+                    {
+                        { "code", f.Key }, { "uid", f.Uid }, { "uin", f.Uin }, { "name", f.Name }, { "in_qce", true }, { "checked", chk }
+                    };
+                }
+                foreach (string sk in selectedFriends)
+                {
+                    if (string.IsNullOrEmpty(sk) || byFriend.ContainsKey(sk)) continue;
+                    if (byFriend.Values.Any(fd => string.Equals(JStr(fd, "uid"), sk, StringComparison.OrdinalIgnoreCase) || string.Equals(JStr(fd, "uin"), sk, StringComparison.OrdinalIgnoreCase))) continue;
+                    Dictionary<string, object> fs;
+                    stateAll.Friends.TryGetValue(sk, out fs);
+                    string sname = fs != null ? FirstNonEmpty(JStr(fs, "name"), sk) : sk;
+                    byFriend[sk] = new Dictionary<string, object>
+                    {
+                        { "code", sk }, { "uid", sk }, { "uin", sk }, { "name", sname }, { "in_qce", false }, { "checked", true }
+                    };
+                }
+                foreach (var fd in byFriend.Values)
+                {
+                    string fcode = (string)fd["code"];
+                    Dictionary<string, object> fs;
+                    if (!stateAll.Friends.TryGetValue(fcode, out fs) && !string.IsNullOrEmpty(JStr(fd, "uid"))) stateAll.Friends.TryGetValue(JStr(fd, "uid"), out fs);
+                    PopulateStateSummary(fd, fs);
+                    if ((bool)fd["checked"] && NeedsQceBackfill(fs)) backfillCount++;
+                }
+                res["friends"] = byFriend.Values.OrderByDescending(d => (bool)d["checked"]).ThenBy(d => (string)d["name"], StringComparer.CurrentCulture).Cast<object>().ToList();
+            }
+            res["backfill_count"] = backfillCount;
+            return res;
         }
 
         private static Dictionary<string, object> SaveQceSettings(Dictionary<string, object> body)
@@ -543,6 +719,15 @@ namespace TiefseeFilterApp
                 _config.qce_export_groups = groups;
                 _config.qce_groups_set = true;
             }
+            if (body.ContainsKey("qce_include_friends") || body.ContainsKey("include_friends"))
+                _config.qce_include_friends = GetBodyBool(body, body.ContainsKey("qce_include_friends") ? "qce_include_friends" : "include_friends", false);
+            if (body.ContainsKey("friends"))
+            {
+                var friends = new List<string>();
+                var farr = JGet(body, "friends") as IList;
+                if (farr != null) foreach (object o in farr) { string s = ToInvariantString(o).Trim(); if (s.Length > 0 && !friends.Contains(s)) friends.Add(s); }
+                _config.qce_export_friends = friends;
+            }
             if (body.ContainsKey("new_group_days")) _config.qce_new_group_days = Math.Max(0, GetBodyInt(body, "new_group_days", 30));
             if (body.ContainsKey("auto_close")) _config.qce_auto_close = GetBodyBool(body, "auto_close", false);
             if (body.ContainsKey("auto_control")) _config.qce_auto_control = GetBodyBool(body, "auto_control", false);
@@ -552,12 +737,13 @@ namespace TiefseeFilterApp
 #if MACOS
             result["export_dir"] = _config.qce_export_dir;
             result["auto_control"] = QceAutoControlOn;
+            result["include_friends"] = _config.qce_include_friends;
 #endif
             return result;
         }
 
-        // ---------- 一键更新：（必要时启动 QCE）→ 按群导出新消息 → 同步 →（可选）关闭 ----------
-        private static Dictionary<string, object> StartQceUpdate(bool closeQq, bool keepQq, List<string> groups)
+        // ---------- 一键更新：（必要时启动 QCE）→ 按群/好友分块导出新消息 → 即时同步 →（可选）关闭 ----------
+        private static Dictionary<string, object> StartQceUpdate(bool closeQq, bool keepQq, List<string> groups, List<string> friends = null, string mode = "")
         {
             lock (_qceJobLock) { if (_qceJob.Running) return new Dictionary<string, object> { { "error", "已有一个更新任务在进行中" } }; }
             string qceDirectory = _config.qce_dir;
@@ -568,13 +754,42 @@ namespace TiefseeFilterApp
             keepQq = false;
 #endif
             if (!info.Exists || info.Edition == "unknown") return new Dictionary<string, object> { { "error", "请先在「QCE 设置」里选择有效的 QCE 目录" } };
-            var targets = (groups != null && groups.Count > 0) ? groups : DefaultQceExportGroups();
-            if (targets.Count == 0) return new Dictionary<string, object> { { "error", "还没有要导出的群：请在「QCE 设置」里勾选" } };
+            string normMode = (mode ?? "").Trim().ToLowerInvariant();
+            bool isBackfill = normMode == "backfill";
+            bool semiAuto = normMode == "incremental" || isBackfill;
+
+            bool hasExplicit = (groups != null && groups.Count > 0) || (friends != null && friends.Count > 0);
+            var targetGroups = hasExplicit ? (groups ?? new List<string>()) : DefaultQceExportGroups();
+            var targetFriends = hasExplicit ? (friends ?? new List<string>()) : (_config.qce_include_friends ? new List<string>(_config.qce_export_friends ?? new List<string>()) : new List<string>());
+
+            var targets = new List<QceTarget>();
+            foreach (string g in targetGroups)
+                if (!string.IsNullOrEmpty(g)) targets.Add(new QceTarget { IsFriend = false, ConfigKey = g, StateKey = g, PeerUid = g, PeerUin = g, Name = g });
+            foreach (string f in targetFriends)
+                if (!string.IsNullOrEmpty(f)) targets.Add(new QceTarget { IsFriend = true, ConfigKey = f, StateKey = f, PeerUid = f, PeerUin = f, Name = f });
+
+            if (targets.Count == 0)
+                return new Dictionary<string, object> { { "error", _config.qce_include_friends ? "还没有要导出的群或好友：请在「QCE 设置」里勾选" : "还没有要导出的群：请在「QCE 设置」里勾选" } };
+
+            if (isBackfill)
+            {
+                var stateAll = LoadQceExportStateAll();
+                targets = targets.Where(t =>
+                {
+                    var map = t.IsFriend ? stateAll.Friends : stateAll.Groups;
+                    Dictionary<string, object> st;
+                    map.TryGetValue(t.StateKey, out st);
+                    return NeedsQceBackfill(st);
+                }).ToList();
+                if (targets.Count == 0)
+                    return new Dictionary<string, object> { { "error", "没有需要补拉的缺失或断层会话" } };
+            }
+
             bool apiUp = QceApiReady(1500);
             if (!apiUp)
             {
 #if MACOS
-                if (!QceAutoControlOn)
+                if (!QceAutoControlOn && !semiAuto)
                     return new Dictionary<string, object> { { "error", "请先手动启动 QCE 并登录 QQ，再一键更新。" } };
 #endif
                 var procs = ScanQqProcesses();
@@ -591,7 +806,7 @@ namespace TiefseeFilterApp
 #endif
                 _qceJob = job;
             }
-            var th = new Thread(() => RunQceUpdate(job, info, !apiUp, closeQq, keepQq, targets)) { IsBackground = true, Name = "QceUpdate" };
+            var th = new Thread(() => RunQceUpdate(job, info, !apiUp, closeQq, keepQq, targets, isBackfill, semiAuto)) { IsBackground = true, Name = "QceUpdate" };
             th.Start();
             return new Dictionary<string, object> { { "ok", true }, { "groups", targets.Count }, { "starting", !apiUp } };
         }
@@ -603,7 +818,7 @@ namespace TiefseeFilterApp
             lock (_qceJobLock) { if (phase != null) job.Phase = phase; if (message != null) job.Message = message; }
         }
 
-        private static void RunQceUpdate(QceJob job, QceInfo info, bool needStart, bool closeQq, bool keepQq, List<string> targets)
+        private static void RunQceUpdate(QceJob job, QceInfo info, bool needStart, bool closeQq, bool keepQq, List<QceTarget> targets, bool isBackfill, bool semiAuto)
         {
             var sw = Stopwatch.StartNew();
             try
@@ -612,8 +827,10 @@ namespace TiefseeFilterApp
                 {
 #if MACOS
                     if (job.Cancel) { SetJob(job, "cancelled", "已取消一键更新"); return; }
-#endif
+                    var r = StartQce(closeQq, keepQq, jobOwned: semiAuto);
+#else
                     var r = StartQce(closeQq, keepQq);
+#endif
                     if (r.ContainsKey("error")) throw new Exception((string)r["error"]);
                     job.StartedQce = r.ContainsKey("started");
 #if MACOS
@@ -635,128 +852,81 @@ namespace TiefseeFilterApp
                     if (!ready) throw new Exception(job.Cancel ? "已取消" : "等待 " + (readyAttempts * 2) + " 秒 QCE 仍未就绪：请确认 QQ 已登录，或在 QCE 网页检查状态");
                 }
 
-                SetJob(job, "exporting", "正在读取群列表…");
                 var qceGroups = new Dictionary<string, string>();
-                try { foreach (var kv in FetchQceGroups()) qceGroups[kv.Key] = FirstNonEmpty(JStr(kv.Value, "groupName"), JStr(kv.Value, "name"), kv.Key); }
-                catch (Exception ex) { LogWarn("获取 QCE 群列表失败，按已知群名导出：" + ex.Message); }
+                if (targets.Any(t => !t.IsFriend))
+                {
+                    SetJob(job, "exporting", "正在读取群列表…");
+                    try { foreach (var kv in FetchQceGroups()) qceGroups[kv.Key] = FirstNonEmpty(JStr(kv.Value, "groupName"), JStr(kv.Value, "name"), kv.Key); }
+                    catch (Exception ex) { LogWarn("获取 QCE 群列表失败，按已知群名导出：" + ex.Message); }
+                }
+                var qceFriends = new List<QceFriendInfo>();
+                if (targets.Any(t => t.IsFriend))
+                {
+                    SetJob(job, "exporting", "正在读取好友列表…");
+                    try { qceFriends = FetchQceFriends(); }
+                    catch (Exception ex) { LogWarn("获取 QCE 好友列表失败，按已知信息导出：" + ex.Message); }
+                }
 
-                var state = LoadQceExportState();
+                var state = LoadQceExportStateAll();
                 var latest = new Dictionary<long, long>();
                 lock (_srcLock)
                 {
                     ScanAllSourceStatsLocked(out _, out _, latest, null);
                 }
                 string outDir = (_config.qce_export_dir ?? "").Trim();
+                if (string.IsNullOrEmpty(outDir)) outDir = DefaultQceExportsDir;
 
-                foreach (string code in targets)
+                foreach (var target in targets)
                 {
                     if (job.Cancel) break;
-                    string name = code;
-                    if (qceGroups.ContainsKey(code)) name = qceGroups[code];
-                    else lock (_srcLock) { long g; GroupInfo gi; if (long.TryParse(code, out g) && _groups.TryGetValue(g, out gi) && gi.Name.Length > 0) name = gi.Name; }
-                    lock (_qceJobLock) { job.Current = name; job.Message = "正在导出「" + name + "」（" + (job.Done + job.Failed + 1) + "/" + job.Total + "）"; }
-                    var result = new Dictionary<string, object> { { "code", code }, { "name", name } };
-                    if (qceGroups.Count > 0 && !qceGroups.ContainsKey(code))
+                    if (!target.IsFriend)
+                    {
+                        if (qceGroups.ContainsKey(target.ConfigKey)) target.Name = qceGroups[target.ConfigKey];
+                        else lock (_srcLock) { long g; GroupInfo gi; if (long.TryParse(target.ConfigKey, out g) && _groups.TryGetValue(g, out gi) && gi.Name.Length > 0) target.Name = gi.Name; }
+                    }
+                    else
+                    {
+                        var matched = qceFriends.FirstOrDefault(fi =>
+                            string.Equals(fi.Uin, target.ConfigKey, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(fi.Uid, target.ConfigKey, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(fi.Key, target.ConfigKey, StringComparison.OrdinalIgnoreCase));
+                        if (matched != null)
+                        {
+                            target.PeerUid = matched.Uid;
+                            target.PeerUin = matched.Uin;
+                            target.Name = matched.Name;
+                        }
+                    }
+
+                    lock (_qceJobLock) { job.Current = target.DisplayName; job.Message = "正在导出「" + target.DisplayName + "」（" + (job.Done + job.Failed + 1) + "/" + job.Total + "）"; }
+                    var result = new Dictionary<string, object> { { "code", target.ConfigKey }, { "name", target.DisplayName } };
+                    if (!target.IsFriend && qceGroups.Count > 0 && !qceGroups.ContainsKey(target.ConfigKey))
                     {
                         result["status"] = "skipped"; result["error"] = "QQ 群列表里没有这个群（可能已退群）";
                         lock (_qceJobLock) { job.Failed++; job.Results.Add(result); }
                         continue;
                     }
-
-                    // 导出范围：上次导出结束时间（无则用来源档案里该群最新一条图片的时间）往前留 10 分钟重叠；新群按设置的天数
-                    long now = UnixNow(), lastEnd = 0, start = 0;
-                    Dictionary<string, object> st;
-                    if (state.TryGetValue(code, out st)) long.TryParse(ToInvariantString(JGet(st, "last_end")), out lastEnd);
-                    long gcode; long arch = 0;
-                    if (long.TryParse(code, out gcode)) latest.TryGetValue(gcode, out arch);
-                    if (lastEnd > 0) start = lastEnd - 600;
-                    else if (arch > 0) start = arch - 600;
-                    else if (_config.qce_new_group_days > 0) start = now - _config.qce_new_group_days * 86400L;
-                    Func<long, string> formatRangeFrom = s => s > 0
-                        ? new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(s).ToLocalTime().ToString("yyyy-MM-dd HH:mm")
-                        : "全部历史";
-                    result["range_from"] = formatRangeFrom(start);
+                    if (target.IsFriend && qceFriends.Count > 0 && qceFriends.All(fi =>
+                        !string.Equals(fi.Uin, target.ConfigKey, StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(fi.Uid, target.ConfigKey, StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(fi.Key, target.ConfigKey, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        result["status"] = "skipped"; result["error"] = "好友列表里没有这个好友";
+                        lock (_qceJobLock) { job.Failed++; job.Results.Add(result); }
+                        continue;
+                    }
 
                     try
                     {
-                        int msgCount; string fileName, taskErr;
-                        string status = RunSingleQceExport(job, code, name, outDir, start, now, out msgCount, out fileName, out taskErr);
-
-                        if ((status == "failed" || status == "error") && !job.Cancel && IsQceRetryLimitError(taskErr))
-                        {
-                            Thread.Sleep(_devMode ? 50 : 5000);
-                            if (!job.Cancel)
-                            {
-                                status = RunSingleQceExport(job, code, name, outDir, start, now, out msgCount, out fileName, out taskErr);
-                            }
-                        }
-
-                        if ((status == "failed" || status == "error") && !job.Cancel && (IsQceNoMoreMsgError(taskErr) || IsQceRetryLimitError(taskErr)))
-                        {
-                            bool exhausted = true;
-                            foreach (long days in new long[] { 180, 90, 30, 7, 1 })
-                            {
-                                if (job.Cancel) { exhausted = false; break; }
-                                long candStart = now - days * 86400L;
-                                if (start > 0 && candStart <= start) continue;
-                                if (IsQceRetryLimitError(taskErr))
-                                {
-                                    Thread.Sleep(_devMode ? 50 : 3000);
-                                    if (job.Cancel) { exhausted = false; break; }
-                                }
-                                start = candStart;
-                                result["range_from"] = formatRangeFrom(candStart);
-                                status = RunSingleQceExport(job, code, name, outDir, candStart, now, out msgCount, out fileName, out taskErr);
-                                if ((status == "failed" || status == "error") && !job.Cancel && IsQceRetryLimitError(taskErr))
-                                {
-                                    Thread.Sleep(_devMode ? 50 : 5000);
-                                    if (!job.Cancel)
-                                        status = RunSingleQceExport(job, code, name, outDir, candStart, now, out msgCount, out fileName, out taskErr);
-                                }
-                                if (status == "completed" || status == "success" || (!IsQceNoMoreMsgError(taskErr) && !IsQceRetryLimitError(taskErr)))
-                                {
-                                    exhausted = false;
-                                    break;
-                                }
-                            }
-                            if (exhausted && !job.Cancel && IsQceNoMoreMsgError(taskErr))
-                            {
-                                status = "skipped";
-                                taskErr = "该群近期无消息或建群时间较短（QCE 返回 no any more msg）";
-                            }
-                        }
-
-                        result["status"] = status; result["messages"] = msgCount; result["file"] = fileName;
-                        if (status == "completed" || status == "success")
-                        {
-                            state[code] = new Dictionary<string, object> { { "name", name }, { "last_end", now }, { "last_export", UnixNow() }, { "messages", msgCount }, { "file", fileName } };
-                            SaveQceExportState(state);
-                            lock (_qceJobLock) { job.Done++; job.Messages += msgCount; job.Results.Add(result); }
-                        }
-#if MACOS
-                        else if (status == "cancelled" && job.Cancel)
-                        {
-                            lock (_qceJobLock) job.Results.Add(result);
-                        }
-#endif
-                        else if (status == "skipped")
-                        {
-                            result["error"] = taskErr;
-                            lock (_qceJobLock) job.Results.Add(result);
-                        }
-                        else
-                        {
-                            result["error"] = status == "timeout" ? "等待超过 60 分钟" : (taskErr.Length > 0 ? taskErr : "QCE 任务状态：" + status);
-                            lock (_qceJobLock) { job.Failed++; job.Results.Add(result); }
-                        }
+                        ExportTargetReverseChunked(job, target, outDir, state, latest, isBackfill, result);
                     }
                     catch (Exception ex)
                     {
                         result["status"] = "failed"; result["error"] = ex.Message;
 #if MACOS
-                        LogWarn("QCE 群导出失败：" + ex.GetType().Name);
+                        LogWarn("QCE 会话导出失败：" + ex.GetType().Name);
 #else
-                        LogWarn("QCE 导出「" + name + "」失败：" + ex.Message);
+                        LogWarn("QCE 导出「" + target.DisplayName + "」失败：" + ex.Message);
 #endif
                         lock (_qceJobLock) { job.Failed++; job.Results.Add(result); }
                     }
@@ -764,11 +934,12 @@ namespace TiefseeFilterApp
                 }
 
                 SetJob(job, "syncing", "正在把新导出的记录同步进来源档案…");
-                Thread.Sleep(2500); // 等导出文件写完（同步会跳过 1.5 秒内仍在变化的文件）
+                if (job.Done > 0) Thread.Sleep(_devMode ? 200 : 1600);
                 var sr = SyncQceExportDir(true);
                 string syncText = ToInvariantString(JGet(sr, "files")) == "0" ? "" : "，同步 " + ToInvariantString(JGet(sr, "files")) + " 个文件";
 
-                if (_config.qce_auto_close && job.StartedQce && !job.Cancel)
+                bool shouldAutoClose = _config.qce_auto_close || (semiAuto && job.StartedQce);
+                if (shouldAutoClose && job.StartedQce && !job.Cancel)
                 {
                     SetJob(job, "closing", "正在关闭 QCE…");
 #if MACOS
@@ -779,8 +950,8 @@ namespace TiefseeFilterApp
                     StopQce(true);
 #endif
                 }
-                string summary = string.Format("一键更新完成：{0} 个群导出成功{1}，共 {2} 条新消息{3}（{4:F0} 秒）", job.Done, job.Failed > 0 ? "、" + job.Failed + " 个失败" : "", job.Messages, syncText, sw.Elapsed.TotalSeconds);
-                if (job.Cancel) summary = "已取消一键更新（已完成 " + job.Done + " 个群）";
+                string summary = string.Format("一键更新完成：{0} 个会话导出成功{1}，共 {2} 条新消息{3}（{4:F0} 秒）", job.Done, job.Failed > 0 ? "、" + job.Failed + " 个失败" : "", job.Messages, syncText, sw.Elapsed.TotalSeconds);
+                if (job.Cancel) summary = "已取消一键更新（已完成 " + job.Done + " 个会话）";
 #if MACOS
                 if (job.Cancel && job.Failed > 0)
                     summary += "。部分任务未成功，请在 QCE 网页检查任务状态。";
@@ -844,6 +1015,262 @@ namespace TiefseeFilterApp
             }
         }
 
+        private sealed class ChunkRunProgress
+        {
+            public long EarliestDone;
+            public long LatestDone;
+            public long LastExport;
+            public int TotalMsgs;
+            public int SessionMsgs;
+            public int ChunksSucceeded;
+            public string LastFile = "";
+            public bool HitNoMoreFloor;
+            public bool HadFailure;
+            public string LastStatus = "";
+            public string FatalErr = "";
+        }
+
+        private static void SaveTargetCheckpoint(QceExportStateData state, QceTarget target, ChunkRunProgress cp, bool historyComplete, string lastError)
+        {
+            var map = target.IsFriend ? state.Friends : state.Groups;
+            map[target.StateKey] = new Dictionary<string, object>
+            {
+                { "name", target.Name },
+                { "earliest_done", cp.EarliestDone },
+                { "latest_done", cp.LatestDone },
+                { "last_end", cp.LatestDone },
+                { "history_complete", historyComplete },
+                { "last_error", lastError ?? "" },
+                { "last_export", cp.LastExport },
+                { "messages", cp.TotalMsgs },
+                { "file", cp.LastFile ?? "" }
+            };
+            SaveQceExportState(state);
+        }
+
+        private static void ExportTargetReverseChunked(QceJob job, QceTarget target, string outDir, QceExportStateData state,
+            Dictionary<long, long> archiveLatest, bool isBackfill, Dictionary<string, object> result)
+        {
+            var map = target.IsFriend ? state.Friends : state.Groups;
+            Dictionary<string, object> st;
+            map.TryGetValue(target.StateKey, out st);
+
+            long prevEarliest = GetStateLong(st, "earliest_done", 0);
+            long prevLatest = GetStateLatestDone(st);
+            bool prevComplete = GetStateBool(st, "history_complete", false);
+            string prevError = JStr(st, "last_error");
+            long now = UnixNow();
+
+            var cp = new ChunkRunProgress
+            {
+                EarliestDone = prevEarliest,
+                LatestDone = prevLatest,
+                LastExport = GetStateLong(st, "last_export", 0),
+                TotalMsgs = GetStateInt(st, "messages", 0),
+                LastFile = JStr(st, "file")
+            };
+
+            Func<long, string> formatRangeFrom = s => s > 0
+                ? new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(s).ToLocalTime().ToString("yyyy-MM-dd HH:mm")
+                : "全部历史";
+
+            bool willMarkComplete = false;
+            if (isBackfill)
+            {
+                long anchor = prevLatest > 0 ? prevLatest : now;
+                long desiredFloor = _config.qce_new_group_days > 0 ? Math.Max(0, anchor - _config.qce_new_group_days * 86400L) : 0;
+                result["range_from"] = formatRangeFrom(desiredFloor);
+                if (prevLatest == 0)
+                {
+                    RunReverseChunkWindow(job, target, outDir, state, cp, desiredFloor, now);
+                }
+                else if (prevEarliest == 0)
+                {
+                    RunReverseChunkWindow(job, target, outDir, state, cp, desiredFloor, prevLatest);
+                }
+                else if (prevEarliest > desiredFloor)
+                {
+                    RunReverseChunkWindow(job, target, outDir, state, cp, desiredFloor, prevEarliest);
+                }
+                if (!cp.HadFailure && !job.Cancel && prevLatest > 0 &&
+                    (now - prevLatest >= 600 || ((prevEarliest == 0 || prevEarliest <= desiredFloor) && !string.IsNullOrEmpty(prevError))))
+                {
+                    RunReverseChunkWindow(job, target, outDir, state, cp, Math.Max(0, prevLatest - 600), now);
+                }
+                willMarkComplete = !cp.HadFailure && !job.Cancel && (cp.ChunksSucceeded > 0 || cp.HitNoMoreFloor || (prevEarliest > 0 && prevEarliest <= desiredFloor));
+            }
+            else
+            {
+                long start = 0;
+                if (prevLatest > 0)
+                {
+                    start = Math.Max(0, prevLatest - 600);
+                    willMarkComplete = prevComplete;
+                }
+                else
+                {
+                    long arch = 0, gcode;
+                    if (!target.IsFriend && long.TryParse(target.ConfigKey, out gcode)) archiveLatest.TryGetValue(gcode, out arch);
+                    else if (target.IsFriend && long.TryParse(target.PeerUin, out gcode) && gcode >= 2) archiveLatest.TryGetValue(-gcode, out arch);
+                    if (arch > 0)
+                    {
+                        start = Math.Max(0, arch - 600);
+                        willMarkComplete = _config.qce_new_group_days > 0 && start <= now - _config.qce_new_group_days * 86400L;
+                    }
+                    else
+                    {
+                        start = _config.qce_new_group_days > 0 ? Math.Max(0, now - _config.qce_new_group_days * 86400L) : 0;
+                        willMarkComplete = true;
+                    }
+                }
+                result["range_from"] = formatRangeFrom(start);
+                RunReverseChunkWindow(job, target, outDir, state, cp, start, now);
+                if (cp.HitNoMoreFloor && !cp.HadFailure && !job.Cancel && (cp.ChunksSucceeded > 0 || prevLatest == 0))
+                    willMarkComplete = true;
+            }
+
+            result["messages"] = cp.SessionMsgs;
+            result["file"] = cp.LastFile;
+
+            if (job.Cancel)
+            {
+                if (cp.ChunksSucceeded > 0) SaveTargetCheckpoint(state, target, cp, prevComplete, prevError);
+                result["status"] = cp.LastStatus.Length > 0 ? cp.LastStatus : "cancelled";
+                lock (_qceJobLock) { job.Messages += cp.SessionMsgs; job.Results.Add(result); }
+                return;
+            }
+
+            if (cp.HadFailure)
+            {
+                SaveTargetCheckpoint(state, target, cp, false, cp.FatalErr);
+                result["status"] = "failed";
+                result["error"] = cp.FatalErr;
+                lock (_qceJobLock) { job.Failed++; job.Messages += cp.SessionMsgs; job.Results.Add(result); }
+                return;
+            }
+
+            if (cp.ChunksSucceeded > 0 || (prevLatest > 0 && isBackfill && cp.HitNoMoreFloor) || (prevLatest > 0 && prevEarliest > 0 && isBackfill && cp.EarliestDone <= (_config.qce_new_group_days > 0 ? Math.Max(0, prevLatest - _config.qce_new_group_days * 86400L) : 0)))
+            {
+                SaveTargetCheckpoint(state, target, cp, willMarkComplete, "");
+                result["status"] = "completed";
+                lock (_qceJobLock) { job.Done++; job.Messages += cp.SessionMsgs; job.Results.Add(result); }
+                return;
+            }
+
+            if (cp.HitNoMoreFloor)
+            {
+                result["status"] = "skipped";
+                result["error"] = prevLatest > 0 ? "该会话近期无新消息" : "该群近期无消息或建群时间较短（QCE 返回 no any more msg）";
+                lock (_qceJobLock) job.Results.Add(result);
+                return;
+            }
+
+            result["status"] = "completed";
+            lock (_qceJobLock) { job.Done++; job.Results.Add(result); }
+        }
+
+        private static void RunReverseChunkWindow(QceJob job, QceTarget target, string outDir, QceExportStateData state,
+            ChunkRunProgress cp, long rangeStart, long rangeEnd)
+        {
+            const long DaySec = 86400L;
+            const long MaxChunkSec = 30L * DaySec;
+            const long MinHistoryEpoch = 946684800L; // 2000-01-01
+            long curEnd = rangeEnd;
+            long maxSpan = MaxChunkSec;
+
+            while (curEnd > rangeStart && !job.Cancel)
+            {
+                if (rangeStart == 0 && curEnd <= MinHistoryEpoch) { cp.HitNoMoreFloor = true; break; }
+                long span = rangeStart > 0 ? Math.Min(maxSpan, curEnd - rangeStart) : maxSpan;
+                long chunkStart = Math.Max(rangeStart, curEnd - span);
+
+                int msgCount; string fileName, filePath, taskErr;
+                string status = RunSingleQceExport(job, target, outDir, chunkStart, curEnd, out msgCount, out fileName, out filePath, out taskErr);
+                if ((status == "failed" || status == "error") && !job.Cancel && IsQceRetryLimitError(taskErr))
+                {
+                    Thread.Sleep(_devMode ? 50 : 5000);
+                    if (!job.Cancel)
+                        status = RunSingleQceExport(job, target, outDir, chunkStart, curEnd, out msgCount, out fileName, out filePath, out taskErr);
+                }
+
+                cp.LastStatus = status;
+                if (status == "completed" || status == "success")
+                {
+                    CommitChunkCompletion(outDir, state, target, cp, chunkStart, curEnd, msgCount, fileName, filePath);
+                    curEnd = chunkStart;
+                    continue;
+                }
+                if (status == "cancelled" && job.Cancel) break;
+
+                if ((status == "failed" || status == "error") && (IsQceNoMoreMsgError(taskErr) || IsQceRetryLimitError(taskErr)))
+                {
+                    long lastFailedSpan = curEnd - chunkStart;
+                    bool splitSucceeded = false;
+                    foreach (long days in new long[] { 14, 7, 1 })
+                    {
+                        if (job.Cancel) break;
+                        long subSpan = days * DaySec;
+                        if (subSpan >= lastFailedSpan) continue;
+                        if (IsQceRetryLimitError(taskErr))
+                        {
+                            Thread.Sleep(_devMode ? 50 : 3000);
+                            if (job.Cancel) break;
+                        }
+                        long subStart = Math.Max(rangeStart, curEnd - subSpan);
+                        status = RunSingleQceExport(job, target, outDir, subStart, curEnd, out msgCount, out fileName, out filePath, out taskErr);
+                        if ((status == "failed" || status == "error") && !job.Cancel && IsQceRetryLimitError(taskErr))
+                        {
+                            Thread.Sleep(_devMode ? 50 : 5000);
+                            if (!job.Cancel)
+                                status = RunSingleQceExport(job, target, outDir, subStart, curEnd, out msgCount, out fileName, out filePath, out taskErr);
+                        }
+                        cp.LastStatus = status;
+                        if (status == "completed" || status == "success")
+                        {
+                            CommitChunkCompletion(outDir, state, target, cp, subStart, curEnd, msgCount, fileName, filePath);
+                            curEnd = subStart;
+                            maxSpan = Math.Min(maxSpan, subSpan);
+                            splitSucceeded = true;
+                            break;
+                        }
+                        if (status == "cancelled" && job.Cancel) break;
+                        if (!IsQceNoMoreMsgError(taskErr) && !IsQceRetryLimitError(taskErr))
+                        {
+                            cp.HadFailure = true;
+                            cp.FatalErr = status == "timeout" ? "等待超过 60 分钟" : (taskErr.Length > 0 ? taskErr : "QCE 任务状态：" + status);
+                            return;
+                        }
+                        lastFailedSpan = curEnd - subStart;
+                    }
+                    if (job.Cancel) break;
+                    if (splitSucceeded) continue;
+                    if (IsQceNoMoreMsgError(taskErr)) { cp.HitNoMoreFloor = true; break; }
+                    cp.HadFailure = true;
+                    cp.FatalErr = status == "timeout" ? "等待超过 60 分钟" : (taskErr.Length > 0 ? taskErr : "QCE 任务状态：" + status);
+                    break;
+                }
+
+                cp.HadFailure = true;
+                cp.FatalErr = status == "timeout" ? "等待超过 60 分钟" : (taskErr.Length > 0 ? taskErr : "QCE 任务状态：" + status);
+                break;
+            }
+        }
+
+        private static void CommitChunkCompletion(string outDir, QceExportStateData state, QceTarget target, ChunkRunProgress cp,
+            long chunkStart, long chunkEnd, int msgCount, string fileName, string filePath)
+        {
+            string resolved = !string.IsNullOrEmpty(filePath) ? filePath : (!string.IsNullOrEmpty(fileName) && !string.IsNullOrEmpty(outDir) ? Path.Combine(outDir, fileName) : "");
+            if (!string.IsNullOrEmpty(resolved)) SyncSingleQceFile(resolved);
+            cp.ChunksSucceeded++;
+            cp.SessionMsgs += msgCount;
+            cp.TotalMsgs += msgCount;
+            if (chunkStart > 0 && (cp.EarliestDone == 0 || chunkStart < cp.EarliestDone)) cp.EarliestDone = chunkStart;
+            if (chunkEnd > cp.LatestDone) cp.LatestDone = chunkEnd;
+            cp.LastExport = UnixNow();
+            if (!string.IsNullOrEmpty(fileName)) cp.LastFile = fileName;
+            SaveTargetCheckpoint(state, target, cp, false, "");
+        }
+
         private static bool IsQceNoMoreMsgError(string err)
         {
             return !string.IsNullOrEmpty(err) &&
@@ -858,10 +1285,10 @@ namespace TiefseeFilterApp
                  err.IndexOf("reach max retry time limit", StringComparison.OrdinalIgnoreCase) >= 0);
         }
 
-        private static string RunSingleQceExport(QceJob job, string code, string name, string outDir, long start, long endTime,
-            out int msgCount, out string fileName, out string taskErr)
+        private static string RunSingleQceExport(QceJob job, QceTarget target, string outDir, long start, long endTime,
+            out int msgCount, out string fileName, out string filePath, out string taskErr)
         {
-            msgCount = 0; fileName = ""; taskErr = "";
+            msgCount = 0; fileName = ""; filePath = ""; taskErr = "";
             var filter = new Dictionary<string, object> { { "endTime", endTime }, { "includeRecalled", false } };
             if (start > 0) filter["startTime"] = start;
             var options = new Dictionary<string, object>
@@ -876,8 +1303,8 @@ namespace TiefseeFilterApp
             if (outDir.Length > 0) options["outputDir"] = outDir;
             var body = new Dictionary<string, object>
             {
-                { "peer", new Dictionary<string, object> { { "chatType", 2 }, { "peerUid", code }, { "peerUin", code }, { "guildId", "" } } },
-                { "sessionName", name }, { "format", "JSON" }, { "filter", filter }, { "options", options }
+                { "peer", new Dictionary<string, object> { { "chatType", target.IsFriend ? 1 : 2 }, { "peerUid", target.PeerUid }, { "peerUin", target.PeerUin }, { "guildId", "" } } },
+                { "sessionName", target.Name }, { "format", "JSON" }, { "filter", filter }, { "options", options }
             };
 
             var cr = QceApiCall("POST", "/api/messages/export", body, 30000);
@@ -921,11 +1348,12 @@ namespace TiefseeFilterApp
                 var td = (JGet(tr, "data") as IDictionary<string, object>) ?? tr;
                 status = JStr(td, "status");
                 int.TryParse(ToInvariantString(JGet(td, "messageCount")), out msgCount);
-                fileName = FirstNonEmpty(JStr(td, "fileName"), Path.GetFileName(JStr(td, "filePath")));
+                filePath = JStr(td, "filePath");
+                fileName = FirstNonEmpty(JStr(td, "fileName"), Path.GetFileName(filePath));
                 taskErr = FirstNonEmpty(JStr(td, "error"), JStr(td, "errorMessage"),
                     JStr(JGet(td, "error") as IDictionary<string, object>, "message"));
                 string prog = ToInvariantString(JGet(td, "progress")), tmsg = FirstNonEmpty(JStr(td, "message"), JStr(td, "progressMessage"));
-                SetJob(job, null, "正在导出「" + name + "」（" + (job.Done + job.Failed + 1) + "/" + job.Total + "）" + (prog.Length > 0 ? " " + prog + "%" : "") + (tmsg.Length > 0 ? " · " + tmsg : ""));
+                SetJob(job, null, "正在导出「" + target.DisplayName + "」（" + (job.Done + job.Failed + 1) + "/" + job.Total + "）" + (prog.Length > 0 ? " " + prog + "%" : "") + (tmsg.Length > 0 ? " · " + tmsg : ""));
                 if (status == "completed" || status == "success" || status == "failed" || status == "cancelled" || status == "error") break;
                 if ((DateTime.UtcNow - waitStart).TotalMinutes > 60)
                 {

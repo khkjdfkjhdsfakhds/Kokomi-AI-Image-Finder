@@ -98,6 +98,7 @@ namespace TiefseeFilterApp
             {
                 int curVer = GetTargetCacheVer(_currentStealth, _currentFastAlpha);
                 var qqCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                int unmatched = 0;
                 foreach (var r in _records)
                 {
                     string mapped = ResolveSenderQq(r.path, emptyChunks, qqMap);
@@ -111,8 +112,10 @@ namespace TiefseeFilterApp
                     {
                         int c; qqCounts.TryGetValue(r.sender_qq, out c); qqCounts[r.sender_qq] = c + 1;
                     }
+                    if (IsUnmatchedAiRecord(r)) unmatched++;
                 }
                 _qqCounts = qqCounts;
+                _unmatchedAiCount = unmatched;
             }
             if (changedEntries.Count > 0) AppendCacheEntries(changedEntries);
             return updated;

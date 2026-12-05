@@ -42,7 +42,8 @@ namespace TiefseeFilterApp
                 var count = new Dictionary<long, int>();
                 int sightings, uniqueImages;
                 ScanAllSourceStatsLocked(out sightings, out uniqueImages, latest, count);
-                var state = LoadQceExportState();
+                var stateAll = LoadQceExportStateAll();
+                var state = stateAll.Groups;
                 var ids = new HashSet<long>(count.Keys);
                 foreach (string code in state.Keys) { long g; if (long.TryParse(code, out g)) ids.Add(g); }
                 foreach (long g in ids.OrderByDescending(x => { long t; latest.TryGetValue(x, out t); return t; }))
@@ -50,10 +51,13 @@ namespace TiefseeFilterApp
                     long t; latest.TryGetValue(g, out t);
                     int c; count.TryGetValue(g, out c);
                     string lastExport = "";
-                    Dictionary<string, object> st;
-                    if (state.TryGetValue(g.ToString(CultureInfo.InvariantCulture), out st))
+                    Dictionary<string, object> st = null;
+                    if (g > 0) state.TryGetValue(g.ToString(CultureInfo.InvariantCulture), out st);
+                    else if (g <= -2) stateAll.Friends.TryGetValue((-g).ToString(CultureInfo.InvariantCulture), out st);
+                    if (st != null)
                     {
-                        long le; long.TryParse(ToInvariantString(JGet(st, "last_end")), out le);
+                        long le;
+                        if (!long.TryParse(FirstNonEmpty(ToInvariantString(JGet(st, "latest_done")), ToInvariantString(JGet(st, "last_end"))), out le)) le = 0;
                         if (le > 0) lastExport = UnixToLocal(le);
                     }
                     groupRows.Add(new Dictionary<string, object> { { "id", g.ToString(CultureInfo.InvariantCulture) }, { "name", GroupNameLocked(g) }, { "latest", t > 0 ? UnixToLocal(t) : "" }, { "last_export", lastExport }, { "count", c } });
