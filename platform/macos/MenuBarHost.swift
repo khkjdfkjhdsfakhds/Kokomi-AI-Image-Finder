@@ -189,7 +189,7 @@ final class MenuBarHost: NSObject, NSApplicationDelegate, NSWindowDelegate {
 #if KOKOMI_HOST_TESTING
             if let testDriver {
                 testDriver.observeMouse = window.observeMouse
-                gridDrag.observeSession = { [weak testDriver] session in testDriver?.recordDrag(session) }
+                gridDrag.observeSession = { [weak testDriver] pasteboard in testDriver?.recordDrag(pasteboard) }
             }
 #endif
         }

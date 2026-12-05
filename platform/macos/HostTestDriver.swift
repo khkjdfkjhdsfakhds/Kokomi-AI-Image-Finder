@@ -59,8 +59,8 @@ final class HostTestDriver {
     private var draggedFiles: [String] = []
     private var activeDrop: FixtureFileDrop?
 
-    func recordDrag(_ session: NSDraggingSession) {
-        let urls = session.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+    func recordDrag(_ pasteboard: NSPasteboard) {
+        let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
         draggedFiles = (urls as? [URL] ?? []).map(\.path)
     }
 

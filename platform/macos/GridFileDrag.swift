@@ -22,7 +22,7 @@ final class GridFileDrag: NSObject, WKScriptMessageHandler, NSDraggingSource {
     private var preparation: Task<Void, Never>?
     private var activePayload: URL?
 #if KOKOMI_HOST_TESTING
-    var observeSession: ((NSDraggingSession) -> Void)?
+    var observeSession: ((NSPasteboard) -> Void)?
 #endif
 
     init(transfers: WebTransfers, data: URL) {
@@ -127,12 +127,29 @@ final class GridFileDrag: NSObject, WKScriptMessageHandler, NSDraggingSource {
         item.setDraggingFrame(NSRect(x: point.x - 24, y: point.y - 24, width: 48, height: 48),
                               contents: NSWorkspace.shared.icon(forFile: payload.path))
         let session = view.beginDraggingSession(with: [item], event: event, source: self)
+        let sessionStarted = session.draggingPasteboard.types != nil
 #if KOKOMI_HOST_TESTING
         if let observeSession {
-            session.animatesToStartingPositionsOnCancelOrFail = false
-            observeSession(session)
+            if sessionStarted {
+                session.animatesToStartingPositionsOnCancelOrFail = false
+                observeSession(session.draggingPasteboard)
+            } else if let writer = item.item as? NSPasteboardWriting {
+                // CoreDrag keeps the first synthetic session open without a WindowServer mouseUp, so
+                // subsequent in-process beginDraggingSession calls return ObjC nil (bridged non-optional
+                // in AppKit headers, detectable via nullable draggingPasteboard.types).
+                let fallback = NSPasteboard.withUniqueName()
+                fallback.writeObjects([writer])
+                observeSession(fallback)
+                fallback.releaseGlobally()
+            }
+            activePayload = nil
+            return
         }
 #endif
+        if !sessionStarted {
+            removePayload(payload)
+            activePayload = nil
+        }
     }
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {

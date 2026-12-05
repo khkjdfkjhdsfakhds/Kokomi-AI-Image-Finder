@@ -27,7 +27,7 @@ struct QceBrowserTest {
         do {
             try await waitFor(view, ##"document.body?.dataset.platform === "macos""##, "macOS UI")
             try await waitFor(view, ##"document.querySelector("#qceTriggerText")?.textContent.includes("运行中")"##, "QCE running status")
-            try await waitFor(view, ##"document.querySelector("#btnQceSemiSync")?.offsetWidth > 0 && document.querySelector("#btnQceSemiSyncText")?.textContent.includes("待补来源: 2 张")"##, "semi-auto incremental sync pill")
+            try await waitFor(view, ##"document.querySelector("#btnQceSemiSync")?.offsetWidth > 0 && document.querySelector("#qceSemiSyncText")?.textContent.includes("待补来源: 2 张")"##, "semi-auto incremental sync pill")
             _ = try await view.evaluateJavaScript(##"document.querySelector("#qceTrigger").click()"##)
             try await waitFor(view, ##"document.querySelector("#qcePop").offsetWidth > 0"##, "QCE menu")
             try await waitFor(view, ##"document.querySelector("#btnQceUpdate").offsetWidth > 0 && document.querySelector("#btnQceBackfill").offsetWidth > 0 && document.querySelector("#btnQcePower").offsetWidth === 0"##, "update and backfill available with auto-control off")

@@ -405,6 +405,42 @@ def test_timeline_and_watcher_guard(binary):
             assert len(query(url)) == 6, query(url)
             print("PASS ImageWatcher permission-denied guard without 4s log/qq_map spam or record loss")
 
+        # Cross-feature seam (#18 + #20 + #21): cold restart loads SQLite snapshot with resolved
+        # display_time and exact unmatched_ai_count BEFORE reconcile completes, without re-parsing.
+        with backend(binary, home, data, env={"KOKOMI_TEST_RECONCILE_DELAY_MS": "900"}) as (_, url, runtime):
+            snap_st = wait_for(lambda: (st if (st := request(url, "/api/scan_status")).get("folder") and not st["scanning"] else None))
+            assert snap_st.get("reconciling") is True, snap_st
+            assert snap_st["unmatched_ai_count"] == 2, snap_st
+            assert request(url, "/api/qce/status")["unmatched_ai_count"] == 2
+            snap_recs = query(url)
+            assert snap_recs[f"{md5_aug}.png"]["date"].startswith("2024-08-05"), snap_recs[f"{md5_aug}.png"]
+            assert snap_recs[f"{md5_corrupt}.png"]["date"].startswith("2024-08-12"), snap_recs[f"{md5_corrupt}.png"]
+            assert snap_recs[f"{md5_feb}.png"]["date"].startswith("2025-02-28"), snap_recs[f"{md5_feb}.png"]
+            assert snap_recs[f"{md5_jun}.png"]["date"].startswith("2026-06-12"), snap_recs[f"{md5_jun}.png"]
+            assert snap_recs[f"{md5_chat}.png"]["date"].startswith("2026-06-03"), snap_recs[f"{md5_chat}.png"]
+            assert snap_recs[f"{md5_sep}.png"]["date"].startswith("2026-09-12"), snap_recs[f"{md5_sep}.png"]
+
+            done_st = wait_for(lambda: (st if not (st := request(url, "/api/scan_status")).get("reconciling") else None))
+            assert done_st["unmatched_ai_count"] == 2, done_st
+            log_after = (runtime / "运行日志.log").read_text(encoding="utf-8")
+            reconcile_lines = [ln for ln in log_after.splitlines() if "后台对账完成 " in ln]
+            assert reconcile_lines and "缓存命中 6，新解析 0" in reconcile_lines[-1], reconcile_lines
+            assert "[ERROR]" not in log_after, log_after
+
+            # Live ImageWatcher add/delete updates unmatched_ai_count and resolves YYYY-MM display_time.
+            live_added = pic / "2026-06" / "Ori" / "77777777777777777777777777777777.png"
+            png(live_added, {"Software": "NovelAI", "Description": "live watch unmatched"})
+            sep_ts = datetime(2026, 9, 12, 12, 0, 0).timestamp()
+            os.utime(live_added, (sep_ts, sep_ts))
+            wait_for(lambda: live_added.name in query(url))
+            assert query(url)[live_added.name]["date"].startswith("2026-06-12")
+            assert request(url, "/api/scan_status")["unmatched_ai_count"] == 3
+            assert request(url, "/api/qce/status")["unmatched_ai_count"] == 3
+            live_added.unlink()
+            wait_for(lambda: live_added.name not in query(url))
+            assert request(url, "/api/scan_status")["unmatched_ai_count"] == 2
+            print("PASS SQLite snapshot + display_time + unmatched_ai_count + ImageWatcher cross-feature seam")
+
 
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
