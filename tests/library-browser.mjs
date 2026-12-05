@@ -4,12 +4,60 @@ import { join } from 'node:path';
 import { withChrome } from './chrome.mjs';
 
 const [url, home, scrollLibOrSlice, newImageSrc] = process.argv.slice(2);
-const slice = scrollLibOrSlice === '--qq-privacy' ? '--qq-privacy' : '';
+const slice = (scrollLibOrSlice === '--qq-privacy' || scrollLibOrSlice === '--multi-account') ? scrollLibOrSlice : '';
 const scrollLib = slice ? '' : scrollLibOrSlice;
+const singleFolderArg = slice === '--multi-account' ? newImageSrc : '';
 await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) => {
   await send('Page.navigate', { url });
+  if (slice === '--multi-account') {
+    await wait('document.querySelectorAll("#grid .card").length === 1 && currentItems[0].name === "single_only.png"', 'initial single folder');
+    await evaluate('openGuide("qq")');
+    await wait('!!document.querySelector("#btnGuideQqAll")', 'unified all-QQ-accounts preset in guide');
+    await evaluate(`(() => {
+      window.__gridClearedDuringSwitch = false;
+      const obs = new MutationObserver(() => {
+        if (document.querySelectorAll("#grid .card").length === 0 &&
+            document.querySelector("#emptyHint")?.style.display === "block") {
+          window.__gridClearedDuringSwitch = true;
+        }
+      });
+      obs.observe(document.querySelector("#grid"), { childList: true });
+    })()`);
+    await click('#btnGuideQqAll');
+    await click('#btnScan');
+    await wait('currentItems.length === 3 && !isScanning && document.querySelectorAll("#grid .card").length === 3', 'unified multi-account grid');
+    assert.equal(await evaluate('window.__gridClearedDuringSwitch'), true, 'switching from single folder to unified library must clear stale cards');
+    assert.equal(await evaluate('document.querySelector("#folderInput").value'), '全部 QQ 账号');
+    await wait('document.querySelector("#accountFilter") && getComputedStyle(document.querySelector("#accountFilter")).display !== "none" && document.querySelectorAll("#accountFilter option").length === 3', 'account filter options populated');
+    const acctAOpt = await evaluate('Array.from(document.querySelectorAll("#accountFilter option")).find(o => o.value.includes("aaaa"))?.value');
+    assert.ok(acctAOpt, 'Account A option present');
+    await evaluate(`(() => { const s = document.querySelector('#accountFilter'); s.value = ${JSON.stringify(acctAOpt)}; s.dispatchEvent(new Event('change')); })()`);
+    await wait('currentItems.length === 2 && currentItems.some(it => it.name === "c3333333333333333333333333333333.png" && it.source === "novelai")', 'account filter isolates Account A including cross-account Ori');
+    await evaluate(`(() => { const s = document.querySelector('#accountFilter'); s.value = ""; s.dispatchEvent(new Event('change')); })()`);
+    await wait('currentItems.length === 3', 'clearing account filter restores all 3 cards');
+    await evaluate(`(() => {
+      window.__gridClearedBackToSingle = false;
+      const obs = new MutationObserver(() => {
+        if (document.querySelectorAll("#grid .card").length === 0 &&
+            document.querySelector("#emptyHint")?.style.display === "block") {
+          window.__gridClearedBackToSingle = true;
+        }
+      });
+      obs.observe(document.querySelector("#grid"), { childList: true });
+    })()`);
+    await click('#ffTrigger');
+    await click(`.ff-item[title=${JSON.stringify(singleFolderArg)}]`);
+    await wait('currentItems.length === 1 && currentItems[0].name === "single_only.png" && !isScanning', 'switched back to single folder');
+    assert.equal(await evaluate('window.__gridClearedBackToSingle'), true, 'switching back to single folder must clear stale cards');
+    assert.equal(await evaluate('getComputedStyle(document.querySelector("#accountFilter")).display'), 'none', 'accountFilter hidden in single-folder mode');
+    await click('#ffTrigger');
+    await click('.ff-item[title="全部 QQ 账号"]');
+    await wait('currentItems.length === 3 && !isScanning', 'switched back to unified library via folder_favs');
+    console.log('PASS Chrome multi-account onboarding, account filter, and clean library switching');
+    return;
+  }
   if (slice === '--qq-privacy') {
-    await wait('document.querySelector("#guideModal").style.display === "flex"', 'first-run guide');
+    await wait('document.querySelector("#guideModal")?.style?.display === "flex"', 'first-run guide');
     await click('#guideBody button[onclick=\'guideGo("qq")\']');
     await wait(`document.querySelector('#guideFoot button[onclick="guidePickQqRoot()"]') !== null`, 'QQ discovery results');
     const guidance = await evaluate('document.querySelector("#guideBody").textContent');

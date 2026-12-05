@@ -90,6 +90,9 @@ namespace TiefseeFilterApp
         private static Dictionary<int, ImageRecord> _recordsById = new Dictionary<int, ImageRecord>();
         private static Dictionary<string, int> _qqCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         private static string _currentFolder = "";
+        private static List<string> _currentRoots = new List<string>();
+        private static string _currentLibraryKind = "";
+        private static List<AccountDescriptor> _currentAccounts = new List<AccountDescriptor>();
         private static bool _currentRecursive = true;
         private static bool _currentStealth = true;
         private static bool _currentFastAlpha = true;
@@ -122,7 +125,7 @@ namespace TiefseeFilterApp
         private static readonly HashSet<string> _createdViewRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 #endif
 
-        private static FileSystemWatcher _imgWatcher;
+        private static readonly Dictionary<string, FileSystemWatcher> _imgWatchers = new Dictionary<string, FileSystemWatcher>(PathComparer);
         private static readonly ConcurrentDictionary<string, DateTime> _pendingImages = new ConcurrentDictionary<string, DateTime>(PathComparer);
         private static System.Threading.Timer _bgTimer;
         private static int _qceSyncRunning = 0;
@@ -181,22 +184,39 @@ namespace TiefseeFilterApp
             try
             {
                 string folder = (_config.last_folder ?? "").Trim();
+                var roots = NormalizeDistinctRoots(_config.last_roots);
+                string libKind = "";
+                if (roots.Count > 0)
+                {
+                    if (string.IsNullOrEmpty(folder)) folder = AllQqAccountsKey;
+                    libKind = string.Equals(folder, AllQqAccountsKey, StringComparison.Ordinal) || roots.Count > 1 ? "qq_all" : "";
+                }
+                else if (string.Equals(folder, AllQqAccountsKey, StringComparison.Ordinal))
+                {
+                    libKind = "qq_all";
+                    var fav = FolderFavsSnapshot().FirstOrDefault(IsMultiRootFav);
+                    roots = fav != null ? FolderFavRoots(fav) : DiscoverAllQqAccountPicRoots();
+                }
+                else if (folder.Length > 0 && Directory.Exists(folder))
+                {
 #if MACOS
-                if (folder.Length > 0 && Directory.Exists(folder)) folder = NormDir(folder);
+                    folder = NormDir(folder);
 #endif
-                bool exists = folder.Length > 0 && Directory.Exists(folder);
+                    roots = new List<string> { folder };
+                }
+                bool exists = roots.Count > 0 && roots.Any(Directory.Exists);
                 // 先开始载入图库，再做别的（v2.9：以前先同步载入约 46MB 的来源档案再扫描，启动慢 4~5 秒；
                 // 而且判断「要不要扫」和真正开始扫之间隔了这几秒，网页这时也会发起扫描，结果扫两遍，审查 B2）
                 bool started = false;
                 lock (_stateLock)
                 {
-                    if (exists && string.IsNullOrEmpty(_currentFolder) && !_scanning) started = true;
+                    if (exists && string.IsNullOrEmpty(_currentFolder) && _currentRoots.Count == 0 && !_scanning) started = true;
                 }
                 if (started)
                 {
                     LogInfo("启动时自动载入上次的图库：" + folder);
 #if MACOS
-                    StartScan(folder, _config.last_recursive, _config.last_stealth, _config.fast_alpha_only, _config.dedupe_ori_thumb, _config.ai_only, true);
+                    StartScan(folder, _config.last_recursive, _config.last_stealth, _config.fast_alpha_only, _config.dedupe_ori_thumb, _config.ai_only, true, roots, libKind);
                     StartupScanInitiated.Set();
 #else
                     StartScan(folder, _config.last_recursive, _config.last_stealth, _config.fast_alpha_only, _config.dedupe_ori_thumb, _config.ai_only);
@@ -205,7 +225,13 @@ namespace TiefseeFilterApp
 #if MACOS
                 else StartupScanInitiated.Set();
 #endif
-                if (exists) AutoAddLibrary(folder); // 升级前就在用的图库也进「已有图库」（v2.4）；放在开始扫描之后
+                if (exists)
+                {
+                    if (roots.Count > 1 || string.Equals(libKind, "qq_all", StringComparison.OrdinalIgnoreCase))
+                        AutoAddMultiRootLibrary(folder, roots, libKind);
+                    else
+                        AutoAddLibrary(folder); // 升级前就在用的图库也进「已有图库」（v2.4）；放在开始扫描之后
+                }
                 if (!started)
                 {
 #if MACOS
@@ -512,6 +538,7 @@ namespace TiefseeFilterApp
             if (loaded != null) _config = loaded;
 
             if (_config.fav_qqs == null) _config.fav_qqs = new List<QqFavorite>();
+            if (_config.last_roots == null) _config.last_roots = new List<string>();
             DedupeFolderFavs();
             if (_config.page_size <= 0) _config.page_size = 100;
             _config.page_size = ClampPageSize(_config.page_size);

@@ -266,6 +266,7 @@
   .model-pill:hover, .qq-pill:hover { background: var(--btn-hover); }
   #modelFilter { max-width: 240px; }
   #monthSelect { max-width: 190px; }
+  #accountFilter { max-width: 210px; }
   #groupFilter { max-width: 210px; }
   /* 右侧结构化提示词：卡片色分块，标题用对应语义色 */
   .detail-box { flex: 1; min-height: 150px; display: flex; flex-direction: column; gap: 8px; }
@@ -618,7 +619,7 @@
     <a class='takoma-link' href='https://staging.takoma.app/image/' target='_blank' rel='noopener noreferrer' title='打开Takoma NAI生图'><img alt='Takoma' width='26' height='26' src='data:image/png;base64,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' /></a>
     <button class='primary' onclick='openGuide()' title='选择要整理的图片：QQ 聊天图片（自动找到 QQ 的位置，按 QQ 号和月份导入）或任意图片文件夹'><svg class='i'><use href='#i-folder'/></svg><span class='t'>选择图库目录</span></button>
     <select id='monthSelect' class='qq-only' onchange='onMonthSelect()' title='快速切换 Pic 下的月份目录（标「未扫描」的月份首次打开较慢）' style='display:none;'></select>
-    <input id='folderInput' class='grow' placeholder='图库目录：点左边「选择图库目录」，或直接粘贴文件夹路径' oninput='renderMonthSelect(); updateFolderFavButton()' />
+    <input id='folderInput' class='grow' placeholder='图库目录：点左边「选择图库目录」，或直接粘贴文件夹路径' oninput='onFolderInputEdit()' />
     <span class='ff-menu' id='ffMenu'>
       <button id='ffTrigger' onclick='toggleFolderFavMenu(event)' title='已有图库：扫描过的图库都在这里，点一下就能切换'><svg class='i'><use href='#i-gallery'/></svg><span class='t'>已有图库</span></button>
       <div id='ffPop' class='ff-pop' style='display:none;'></div>
@@ -669,6 +670,9 @@
     </select>
     <select id='modelFilter' onchange='resetPageAndQuery()' title='按模型系列筛选：只列出当前来源里出现过的系列（NovelAI 按大型号，其它按 Anima / Krea 2 / MOSS 等系列）'>
       <option value=''>全部模型</option>
+    </select>
+    <select id='accountFilter' class='qq-only' onchange='resetPageAndQuery()' title='按 QQ 账号筛选（全部 QQ 账号合并图库可用）' style='display:none;'>
+      <option value=''>全部账号</option>
     </select>
     <select id='groupFilter' class='qq-only' onchange='resetPageAndQuery()' title='按图片出现过的群筛选（按张数倒序）'>
       <option value=''>全部群</option>
@@ -1180,6 +1184,7 @@ function getFilterParams() {
   const p = {
     source: $('sourceFilter').value, prompt: $('promptInput').value, prompt_scope: $('scopeSelect').value, qq: nq ? '' : $('qqInput').value,
     family: $('modelFilter').value, origin: nq ? 'all' : $('originFilter').value, subdir: nq ? $('subdirFilter').value : '',
+    account: nq ? '' : $('accountFilter').value,
     group: nq ? '' : $('groupFilter').value,
     sort: $('sortSelect').value, fav_only: !nq && favOnly && favQqs.length > 0,
     starred_only: starOnly, ...getDateRange()
@@ -1461,6 +1466,8 @@ async function init() {
   if (Array.isArray(cfg.fav_qqs)) favQqs = cfg.fav_qqs;
   if (cfg.fav_counts) favCounts = cfg.fav_counts;
   if (cfg.last_folder) document.getElementById('folderInput').value = cfg.last_folder;
+  if (Array.isArray(cfg.last_roots)) currentRoots = cfg.last_roots;
+  if (cfg.last_folder === '全部 QQ 账号' || currentRoots.length > 1) currentLibKind = 'qq_all';
   restoreLastStateEarly(cfg.last_folder); // 打开页面马上放回上次的筛选（不用等图库载完）
   if (Array.isArray(cfg.folder_favs)) folderFavs = cfg.folder_favs;
   updateFolderFavButton();
@@ -1550,6 +1557,7 @@ function applyLibraryMode(isQq) {
   target.appendChild($('syncHint')); target.appendChild($('statusText'));
   if (isQq) { if ($('subdirFilter').value) { $('subdirFilter').value = ''; return true; } return false; }
   let changed = false;
+  if ($('accountFilter').value) { $('accountFilter').value = ''; changed = true; }
   if ($('groupFilter').value) { $('groupFilter').value = ''; changed = true; }
   if ($('originFilter').value !== 'all') { $('originFilter').value = 'all'; lsSet('tf_origin', 'all'); changed = true; }
   if ($('qqInput').value) { $('qqInput').value = ''; changed = true; }
@@ -1563,8 +1571,10 @@ function onScopeChange() { lsSet('tf_scope', $('scopeSelect').value); if ($('pro
 async function resumeOrScan(folder) {
   const st = await api('/api/scan_status');
   if (st.error) { setStatus('连不上后台程序，稍后自动重试…'); setTimeout(() => resumeOrScan(folder), 2000); return; } // 不能就此放弃，否则这次打开期间不会记住选择
-  if (!st.folder || normPath(st.folder) !== normPath(folder)) { startScan(); return; }
+  if (!st.folder || normPath(st.folder) !== normPath(folder)) { startScan({ roots: currentRoots, kind: currentLibKind }); return; }
   lastScannedFolder = st.folder;
+  if (Array.isArray(st.roots)) currentRoots = st.roots;
+  if (st.library_kind !== undefined) currentLibKind = st.library_kind || '';
   $('chkRecursive').checked = !!st.recursive;
   $('chkStealth').checked = !!st.stealth;
   $('chkFastAlpha').checked = !!st.fast_alpha;
@@ -1689,13 +1699,24 @@ function dismissNotice() { watchPendingAdded = 0; watchPendingChanges = 0; rende
 
 // ===== 首次打开的引导（v2.1）：选「QQ 聊天图片」（自动找 QQ 的数据文件夹 → 选 QQ 号 → 选全部月份或某个月）或「图片文件夹」，
 // 选好后只把路径填进路径框，再引导点「扫描 / 刷新」开始导入。顶栏「选择图库目录」也打开它。
-let lastScannedFolder = '';
-const guide = { step: 'start', roots: null, root: null, account: null, months: null, month: 'all', addFav: true };
+let lastScannedFolder = '', currentRoots = [], currentLibKind = '';
+const guide = { step: 'start', roots: null, root: null, account: null, months: null, month: 'all', unified: null, allAccounts: [], addFav: true };
+function onFolderInputEdit() {
+  const v = $('folderInput').value.trim();
+  if (normPath(v) !== normPath(lastScannedFolder) && v !== '全部 QQ 账号') {
+    currentRoots = [];
+    currentLibKind = '';
+  }
+  renderMonthSelect();
+  updateFolderFavButton();
+}
 function openGuide(step) {
   closeFolderFavMenu(); closeOptMenu(); hideScanGuide();
   guide.step = step || 'start';
   $('guideModal').style.display = 'flex';
-  if (guide.step === 'qce') guideGo('qce'); else renderGuide(); // QCE 引导先检测有没有装
+  if (guide.step === 'qq') { guide.roots = null; guide.unified = null; guideGo('qq'); }
+  else if (guide.step === 'qce') guideGo('qce');
+  else renderGuide(); // QCE / QQ 引导先检测
 }
 function closeGuide() { $('guideModal').style.display = 'none'; }
 function guideSet(title, body, foot) {
@@ -1721,6 +1742,8 @@ async function guideGo(step) {
     const r = await api('/api/qq_detect');
     if (guide.step !== 'qq') return;
     guide.roots = r && !r.error ? (r.roots || []) : [];
+    guide.unified = r && !r.error && r.unified ? r.unified : null;
+    guide.allAccounts = r && !r.error && Array.isArray(r.all_accounts) ? r.all_accounts : [];
     guide.qqPermissionDenied = r?.permission_denied === true;
     if (r && r.error) toast('查找失败：' + r.error, 'err');
     if (!guide.root && guide.roots.length) guide.root = guide.roots[0];
@@ -1843,10 +1866,13 @@ function renderGuide() {
         `<button onclick='guideGo("start")'>上一步</button><button class='primary' onclick='guidePickQqRoot()'>${ico('folder-open', 'sm')}手动选择…</button>`);
       return;
     }
+    const unifiedBtn = g.unified && Array.isArray(g.unified.roots) && g.unified.roots.length >= 2
+      ? `<button class='qce' id='btnGuideQqAll' onclick='guideFinishQqAll()' title='合并全部 ${g.unified.accounts.length} 个 QQ 账号的聊天图片，跨账号自动去重'>全部 QQ 账号（${g.unified.accounts.length} 个）</button>`
+      : '';
     guideSet(ico('chat') + 'QQ 聊天图片',
       `${permissionHelp}<div>找到了 QQ 保存聊天图片的文件夹${roots.length > 1 ? '（找到好几个，选要用的那个）' : ''}，是这个吗？</div>
        <div class='guide-list'>${roots.map((r, i) => `<label class='guide-opt ${g.root === r ? 'on' : ''}'><input type='radio' name='gRoot' ${g.root === r ? 'checked' : ''} onchange='guide.root = guide.roots[${i}]; renderGuide()'><div><div class='go-main'>${esc(r.root)}</div><div class='go-sub'>${esc(r.how)} · ${r.accounts.length} 个 QQ 号有聊天图片</div></div></label>`).join('')}</div>`,
-      `<button onclick='guideGo("start")'>上一步</button><button onclick='guidePickQqRoot()'>${ico('folder-open', 'sm')}不是，我自己找…</button><button class='primary' onclick='guideGo("qq-account")' ${g.root ? '' : 'disabled'}>是这个，下一步</button>`);
+      `<button onclick='guideGo("start")'>上一步</button><button onclick='guidePickQqRoot()'>${ico('folder-open', 'sm')}不是，我自己找…</button>${unifiedBtn}<button class='primary' onclick='guideGo("qq-account")' ${g.root ? '' : 'disabled'}>是这个，下一步</button>`);
     return;
   }
   if (g.step === 'qq-account') {
@@ -1857,10 +1883,13 @@ function renderGuide() {
       return;
     }
     if (!g.account || accs.indexOf(g.account) < 0) g.account = accs[0];
+    const unifiedAccBtn = g.unified && Array.isArray(g.unified.roots) && g.unified.roots.length >= 2
+      ? `<button class='qce' id='btnGuideQqAllAcc' onclick='guideFinishQqAll()' title='合并全部 ${g.unified.accounts.length} 个 QQ 账号的聊天图片，跨账号自动去重'>全部 QQ 账号（${g.unified.accounts.length} 个）</button>`
+      : '';
     guideSet(ico('user') + '选择要导入的 QQ 号',
       `<div class='guide-bar'>${esc(g.root.root)}</div>
        <div class='guide-list'>${accs.map((a, i) => `<label class='guide-opt ${g.account === a ? 'on' : ''}'><input type='radio' name='gAcc' ${g.account === a ? 'checked' : ''} onchange='guide.account = guide.root.accounts[${i}]; renderGuide()'><div><div class='go-main'>${esc(qqAccName(a))}</div><div class='go-sub'>${a.month_count ? `${a.month_count} 个月的图片（${esc(a.first_month)} ~ ${esc(a.latest_month)}）` : '还没有按月份存的图片'}${a.last_used ? ' · 最近一次 ' + esc(a.last_used) : ''}</div></div></label>`).join('')}</div>`,
-      `<button onclick='guideGo("qq")'>上一步</button><button class='primary' onclick='guideGo("qq-month")'>下一步</button>`);
+      `<button onclick='guideGo("qq")'>上一步</button>${unifiedAccBtn}<button class='primary' onclick='guideGo("qq-month")'>下一步</button>`);
     return;
   }
   if (g.step === 'qq-month' && g.months) {
@@ -1920,7 +1949,23 @@ async function guideFinishQq() {
   closeGuide();
   applyGuidePath(path, true);
 }
+function guideFinishQqAll() {
+  const u = guide.unified;
+  if (!u || !Array.isArray(u.roots) || !u.roots.length) return;
+  closeGuide();
+  applyGuideUnified(u);
+}
+function applyGuideUnified(u) {
+  currentRoots = u.roots.slice();
+  currentLibKind = u.kind || 'qq_all';
+  $('folderInput').value = u.path || '全部 QQ 账号';
+  $('chkRecursive').checked = true;
+  monthInfo = null; renderMonthSelect(); updateFolderFavButton();
+  showScanGuide(true);
+}
 function applyGuidePath(path, isQq) {
+  currentRoots = [];
+  currentLibKind = '';
   $('folderInput').value = path;
   $('chkRecursive').checked = true; // QQ 的图在「月份\Ori」「月份\Thumb」子文件夹里；普通文件夹也连子文件夹一起导入
   monthInfo = null; renderMonthSelect(); updateFolderFavButton();
@@ -1991,22 +2036,52 @@ function toggleFolderFavMenu(e) {
   $('ffPop').style.display = ''; $('ffTrigger').classList.add('open');
 }
 document.addEventListener('mousedown', e => { if (isFolderFavMenuOpen() && !$('ffMenu').contains(e.target)) closeFolderFavMenu(); });
+function isMultiRootFav(f) { return !!f && (f.kind === 'qq_all' || (Array.isArray(f.roots) && f.roots.length > 1) || f.path === '全部 QQ 账号'); }
 function renderFolderFavMenu() {
   const cur = normPath(lastScannedFolder || $('folderInput').value);
   let h = `<div class='ff-head'>已有图库 · 点一下切换（扫描过的图库会自动加进来）</div>`;
   if (!folderFavs.length) h += `<div class='ff-empty'>还没有图库。选好图库目录、点「扫描 / 刷新」以后，它就会出现在这里，以后点一下就能切换。</div>`;
-  else h += `<div class='ff-list'>` + folderFavs.map((f, i) => `<div class='ff-item ${normPath(f.path) === cur ? 'cur' : ''}' onclick='switchFolderFav(${i})' title='${esc(f.path)}'>${ico(f.kind === 'qq' ? 'chat' : 'folder')}<div class='ff-text'><div class='ff-name'>${esc(f.name)}</div><div class='ff-path'>${esc(shortPath(f.path))}</div></div><button class='ff-act' onclick='event.stopPropagation(); renameFolderFav(${i})' title='改名'>${ico('edit', 'sm')}</button><button class='ff-act ff-del' onclick='event.stopPropagation(); deleteLibrary(${i})' title='删除这个图库（连同它的索引、星标、缩略图等缓存数据；不会删除原图）'>${ico('trash', 'sm')}</button></div>`).join('') + `</div>`;
-  h += `<div class='ff-foot'><button onclick='openGuide()' title='找 QQ 聊天图片或选择图片文件夹'>${ico('folder', 'sm')}选择新图库…</button></div>`;
+  else h += `<div class='ff-list'>` + folderFavs.map((f, i) => {
+    const multi = isMultiRootFav(f);
+    const subText = multi ? `${(f.roots || []).length} 个 QQ 账号目录 · 合并去重` : shortPath(f.path);
+    const iconName = (f.kind === 'qq' || multi) ? 'chat' : 'folder';
+    return `<div class='ff-item ${normPath(f.path) === cur ? 'cur' : ''}' onclick='switchFolderFav(${i})' title='${esc(f.path)}'>${ico(iconName)}<div class='ff-text'><div class='ff-name'>${esc(f.name)}</div><div class='ff-path'>${esc(subText)}</div></div><button class='ff-act' onclick='event.stopPropagation(); renameFolderFav(${i})' title='改名'>${ico('edit', 'sm')}</button><button class='ff-act ff-del' onclick='event.stopPropagation(); deleteLibrary(${i})' title='删除这个图库（连同它的索引、星标、缩略图等缓存数据；不会删除原图）'>${ico('trash', 'sm')}</button></div>`;
+  }).join('') + `</div>`;
+  const hasAllFav = folderFavs.some(isMultiRootFav);
+  h += `<div class='ff-foot'>${hasAllFav ? '' : `<button id='btnFfQqAll' onclick='closeFolderFavMenu(); switchToAllQqAccounts()' title='自动合并本机可访问的全部 QQ 账号'>${ico('chat', 'sm')}全部 QQ 账号</button>`}<button onclick='openGuide()' title='找 QQ 聊天图片或选择图片文件夹'>${ico('folder', 'sm')}选择新图库…</button></div>`;
   $('ffPop').innerHTML = h;
+}
+async function switchToAllQqAccounts() {
+  const d = await api('/api/qq_detect');
+  if (d && d.unified && Array.isArray(d.unified.roots) && d.unified.roots.length >= 1) {
+    currentRoots = d.unified.roots.slice();
+    currentLibKind = d.unified.kind || 'qq_all';
+    $('folderInput').value = d.unified.path || '全部 QQ 账号';
+  } else {
+    currentRoots = [];
+    currentLibKind = 'qq_all';
+    $('folderInput').value = '全部 QQ 账号';
+  }
+  $('chkRecursive').checked = true;
+  updateFolderFavButton();
+  startScan({ roots: currentRoots, kind: 'qq_all' });
+}
+function sameRootsArray(a, b) {
+  const r1 = Array.isArray(a) ? a.map(normPath) : [];
+  const r2 = Array.isArray(b) ? b.map(normPath) : [];
+  return r1.length === r2.length && r1.every((v, idx) => v === r2[idx]);
 }
 function switchFolderFav(i) {
   const f = folderFavs[i]; if (!f) return;
   closeFolderFavMenu();
-  if (normPath(f.path) === normPath(lastScannedFolder) && !isScanning) { $('folderInput').value = f.path; toast('已经是当前图库', 'ok', { timeout: 1800 }); return; }
+  const fRoots = Array.isArray(f.roots) ? f.roots.slice() : [];
+  if (normPath(f.path) === normPath(lastScannedFolder) && sameRootsArray(fRoots, currentRoots) && !isScanning) { $('folderInput').value = f.path; toast('已经是当前图库', 'ok', { timeout: 1800 }); return; }
   $('folderInput').value = f.path;
+  currentRoots = fRoots;
+  currentLibKind = f.kind || '';
   $('chkRecursive').checked = true; // 切换图库时都连子文件夹一起（上次取消过的话只扫最外层，看起来图少了一大截）
   updateFolderFavButton();
-  startScan();
+  startScan({ roots: currentRoots, kind: currentLibKind });
 }
 async function addFolderFav(path, silent) {
   const r = await api('/api/folder_favs/add', { path: path });
@@ -2252,37 +2327,61 @@ async function shutdownApp() {
   setTimeout(() => window.close(), 300);
 }
 
-async function startScan() {
+async function startScan(opts) {
+  opts = opts || {};
   const folder = $('folderInput').value.trim();
   if (!folder) { toast('请先选择图库目录', 'warn'); openGuide(); return; }
   hideScanGuide();
   const prevFolder = lastScannedFolder;
-  if (isMac && !isScanning && normPath(folder) !== normPath(prevFolder)) saveLastState();
+  const prevRoots = currentRoots.slice();
+  const prevKind = currentLibKind;
+  let rootsToSend = Array.isArray(opts.roots) ? opts.roots.slice() : [];
+  let kindToSend = opts.kind || '';
+  if (!rootsToSend.length) {
+    const matchingFav = folderFavs.find(f => normPath(f.path) === normPath(folder) && Array.isArray(f.roots) && f.roots.length > 0);
+    if (matchingFav) {
+      rootsToSend = matchingFav.roots.slice();
+      kindToSend = kindToSend || matchingFav.kind || 'qq_all';
+    } else if (currentRoots.length > 0 && (folder === '全部 QQ 账号' || normPath(folder) === normPath(prevFolder))) {
+      rootsToSend = currentRoots.slice();
+      kindToSend = kindToSend || currentLibKind;
+    } else if (folder === '全部 QQ 账号') {
+      kindToSend = kindToSend || 'qq_all';
+    }
+  }
+  const switchingCandidate = normPath(folder) !== normPath(prevFolder) || !sameRootsArray(rootsToSend, prevRoots);
+  if (isMac && !isScanning && switchingCandidate) saveLastState();
   isScanning = true;
-  const r = await api('/api/scan', {
+  const payload = {
     folder: folder, recursive: $('chkRecursive').checked,
     stealth: $('chkStealth').checked,
     fast_alpha: $('chkFastAlpha').checked,
     dedupe: $('chkDedupe').checked,
     ai_only: $('chkAiOnly').checked
-  });
+  };
+  if (rootsToSend.length) payload.roots = rootsToSend;
+  if (kindToSend) payload.kind = kindToSend;
+  const r = await api('/api/scan', payload);
   if (r.error) {
     // 后台没接受（例如文件夹已经不在了）：路径框退回正在看的图库，界面状态不变（审查 B11）
     isScanning = false;
-    if (prevFolder) $('folderInput').value = prevFolder;
+    if (prevFolder) { $('folderInput').value = prevFolder; currentRoots = prevRoots; currentLibKind = prevKind; }
     updateFolderFavButton(); renderMonthSelect();
     return toast(r.error + (r.error.indexOf('不存在') >= 0 ? '\n（U 盘拔掉了或文件夹被移走了？可以在「已有图库」里删掉它）' : ''), 'err', { timeout: 9000 });
   }
   const scannedFolder = r.folder || folder;
-  const switchedLibrary = normPath(scannedFolder) !== normPath(prevFolder);
+  const scannedRoots = Array.isArray(r.roots) ? r.roots : rootsToSend;
+  const switchedLibrary = normPath(scannedFolder) !== normPath(prevFolder) || !sameRootsArray(scannedRoots, prevRoots);
   if (switchedLibrary) {
     currentItems = []; totalMatched = 0; currentPage = 1;
     $('grid').innerHTML = ''; $('pager').style.display = 'none'; $('selBar').style.display = 'none';
     $('emptyHint').style.display = 'block';
     $('emptyHint').textContent = prevFolder ? '正在切换并扫描图库，请稍候…' : '正在扫描图库，请稍候…';
-    if (!firstLoadPending) $('subdirFilter').value = ''; // 换了图库：子文件夹筛选清空（同一个图库重扫、打开页面刚还原时保留）
+    if (!firstLoadPending) { $('subdirFilter').value = ''; $('accountFilter').value = ''; } // 换了图库：子文件夹 / 账号筛选清空（同一个图库重扫、打开页面刚还原时保留）
   }
   lastScannedFolder = scannedFolder;
+  currentRoots = scannedRoots;
+  currentLibKind = r.library_kind || kindToSend || '';
   $('folderInput').value = scannedFolder;
   clearSelection();
   if (isMac && switchedLibrary && prevFolder) restoreLastStateEarly(scannedFolder, true);
@@ -2310,6 +2409,8 @@ async function pollScanStatus() {
   lastWatchVersion = st.watch_version || 0; lastWatchAdded = st.watch_added || 0;
   if (typeof st.unmatched_ai_count === 'number') { lastUnmatchedAiCount = st.unmatched_ai_count; updateQceSemiPill(); }
   if (st.fav_counts) favCounts = st.fav_counts;
+  if (Array.isArray(st.roots)) currentRoots = st.roots;
+  if (st.library_kind !== undefined) currentLibKind = st.library_kind || '';
   applyLibraryMode(st.qq_library);
   updateSourceCounts(st.stats || {}); renderFavBar(); loadMonthFolders();
   if (firstLoadPending) { await loadFacets(); await firstLoadQuery(); } // 打开页面后的第一次：保留还原的页码，载完后选中上次那张图
@@ -2327,7 +2428,7 @@ function libraryStateKey(folder) { return 'tf_library_state:' + normPath(folder)
 function saveLastState() {
   if (restorePending || !lastScannedFolder) return;
   const st = {
-    folder: lastScannedFolder, source: $('sourceFilter').value, family: $('modelFilter').value, group: $('groupFilter').value,
+    folder: lastScannedFolder, source: $('sourceFilter').value, family: $('modelFilter').value, account: $('accountFilter').value, group: $('groupFilter').value,
     subdir: $('subdirFilter').value, prompt: $('promptInput').value, scope: $('scopeSelect').value, qq: $('qqInput').value,
     page: currentPage, sel: selectedItem && !selectedItem.drop ? selectedItem.path : (firstLoadPending ? pendingSelPath : '')
   };
@@ -2341,7 +2442,7 @@ function setSelectEarly(id, value, label) {
   if (!value) { sel.value = ''; return; }
   if (!Array.from(sel.options).some(o => o.value === value)) { const op = document.createElement('option'); op.value = value; op.text = label || value; sel.add(op); }
   sel.value = value;
-  if (id === 'subdirFilter') sel.style.display = '';
+  if (id === 'subdirFilter' || id === 'accountFilter') sel.style.display = '';
 }
 function restoreLastStateEarly(lastFolder, switching = false) {
   restorePending = false;
@@ -2357,6 +2458,7 @@ function restoreLastStateEarly(lastFolder, switching = false) {
   $('promptInput').value = s.prompt || ''; restoreSelect('scopeSelect', s.scope || 'pos');
   if (!same) return;
   setSelectEarly('modelFilter', s.family || '', s.family && s.family.endsWith('*') ? s.family.slice(0, -1) + ' 全部' : s.family);
+  setSelectEarly('accountFilter', s.account || '', s.account || '');
   setSelectEarly('groupFilter', s.group || '', s.group === 'unknown' ? '（来源未知）' : '群 ' + (s.group || ''));
   setSelectEarly('subdirFilter', s.subdir || '', s.subdir === '.' ? '（只看最外层的图）' : s.subdir);
   $('qqInput').value = s.qq || '';
@@ -2436,7 +2538,7 @@ function clearInput(id) {
 function resetFilters() {
   $('sourceFilter').value = 'all'; $('promptInput').value = ''; $('qqInput').value = '';
   renderModelOptions(); $('modelFilter').value = ''; $('originFilter').value = 'all'; lsSet('tf_origin', 'all');
-  $('groupFilter').value = ''; $('subdirFilter').value = '';
+  $('accountFilter').value = ''; $('groupFilter').value = ''; $('subdirFilter').value = '';
   favOnly = false; lsSet('tf_fav_only', '0');
   starOnly = false; starKeepIds.clear(); lsSet('tf_star_only', '0'); updateStarOnlyButton(); applyStarSortMode();
   onlyChecked = false;
@@ -2550,6 +2652,10 @@ function renderSideMeta(it) {
   const fav = it.sender_qq ? findFav(it.sender_qq) : null;
   const qqName = (fav && fav.note) || it.sender_name || '';
   const lines = [`生成工具：${SOURCE_LABEL[it.source] || it.source}` + (qqLibMode === false || it.drop ? '' : `　·　目录：${ORIGIN_LABEL[it.origin_tag || ''] || '其他目录'}`)];
+  if (!it.drop && (currentLibKind === 'qq_all' || currentRoots.length > 1 || (it.account_labels && it.account_labels.length > 1))) {
+    const accList = (it.account_labels && it.account_labels.length) ? it.account_labels.join('、') : (it.account_label || it.account || '');
+    if (accList) lines.push(`账号：${accList}`);
+  }
   if (it.sender_qq) lines.push(`${it.drop ? '图库里也有这张图，发送者' : '发送者'}：${qqName ? qqName + ' ' : ''}（${it.sender_qq}）${it.group_name ? ' · ' + it.group_name : ''}`);
   lines.push(`时间：${it.date || ''}　·　${fmtBytes(it.size || 0)}` + (it._dims ? `　·　${it._dims}` : ''));
   if (!it.drop) lines.push(`路径：${it.path}`);
@@ -2660,6 +2766,15 @@ async function loadFacets() {
   osel.options[2].text = `仅 Thumb (${o.thumb || 0})`;
   osel.options[3].text = `其他目录 (${o.other || 0})`;
   renderSubdirOptions();
+  // 账号下拉（全部 QQ 账号合并图库时显示）
+  const ac = facets.accounts || {}, asel = document.getElementById('accountFilter'), acur = asel.value;
+  const acItems = ac.items || [];
+  let ah = `<option value=''>全部账号</option>`;
+  acItems.forEach(x => { ah += `<option value='${esc(x.id)}'>${esc(x.label || x.id)} (${x.count})</option>`; });
+  asel.innerHTML = ah;
+  if (acur && !Array.from(asel.options).some(op => op.value === acur)) { const op = document.createElement('option'); op.value = acur; op.text = acur + ' (0)'; asel.add(op); }
+  asel.value = acur;
+  asel.style.display = (qqLibMode !== false && (acItems.length > 1 || acur || currentLibKind === 'qq_all')) ? '' : 'none';
   // 群下拉：按张数倒序 + 来源未知
   const g = facets.groups || {}, gsel = document.getElementById('groupFilter'), gcur = gsel.value;
   let gh = `<option value=''>全部群</option>`;
@@ -4246,6 +4361,7 @@ function activeFilterList() {
   const L = [];
   const src = $('sourceFilter').value; if (src !== 'all') L.push({ key: 'source', label: '来源', value: SOURCE_LABEL[src] || src });
   if ($('modelFilter').value) L.push({ key: 'model', label: '模型', value: selText('modelFilter') });
+  if ($('accountFilter').value) L.push({ key: 'account', label: '账号', value: selText('accountFilter') });
   if ($('groupFilter').value) L.push({ key: 'group', label: '群', value: selText('groupFilter') });
   if ($('originFilter').value !== 'all') L.push({ key: 'origin', label: '目录', value: selText('originFilter') });
   if (qqLibMode === false && $('subdirFilter').value) L.push({ key: 'subdir', label: '文件夹', value: $('subdirFilter').value === '.' ? '只看最外层' : $('subdirFilter').value });
@@ -4270,7 +4386,7 @@ function renderPresets() {
   sel.value = '';
 }
 function currentPresetState() {
-  return { source: $('sourceFilter').value, family: $('modelFilter').value, group: $('groupFilter').value, origin: $('originFilter').value, subdir: $('subdirFilter').value,
+  return { source: $('sourceFilter').value, family: $('modelFilter').value, account: $('accountFilter').value, group: $('groupFilter').value, origin: $('originFilter').value, subdir: $('subdirFilter').value,
     date: $('dateFilter').value, dateFrom: $('dateFrom').value, dateTo: $('dateTo').value, prompt: $('promptInput').value, scope: $('scopeSelect').value,
     qq: $('qqInput').value, fav: favOnly, star: starOnly, sort: $('sortSelect').value };
 }
@@ -4296,6 +4412,7 @@ async function onPresetSelect() {
   }
   const p = list[parseInt(v, 10)]; if (!p) return;
   $('sourceFilter').value = p.source || 'all'; renderModelOptions(p.family || ''); $('modelFilter').value = p.family || '';
+  restoreSelect('accountFilter', p.account || ''); if (!p.account) $('accountFilter').value = '';
   restoreSelect('groupFilter', p.group || ''); if (!p.group) $('groupFilter').value = '';
   $('originFilter').value = p.origin || 'all'; lsSet('tf_origin', $('originFilter').value);
   restoreSelect('subdirFilter', p.subdir || ''); if (!p.subdir) $('subdirFilter').value = '';
@@ -4306,7 +4423,7 @@ async function onPresetSelect() {
   favOnly = !!p.fav; lsSet('tf_fav_only', favOnly ? '1' : '0');
   starOnly = !!p.star; lsSet('tf_star_only', starOnly ? '1' : '0'); updateStarOnlyButton(); applyStarSortMode();
   if (p.sort && (starOnly || p.sort.indexOf('star_') !== 0)) { restoreSelect('sortSelect', p.sort); lsSet(starOnly ? 'tf_sort_star' : 'tf_sort', $('sortSelect').value); }
-  if (qqLibMode === false) { $('qqInput').value = ''; $('groupFilter').value = ''; $('originFilter').value = 'all'; favOnly = false; } // 非 QQ 图库：隐藏的条件不套用
+  if (qqLibMode === false) { $('qqInput').value = ''; $('accountFilter').value = ''; $('groupFilter').value = ''; $('originFilter').value = 'all'; favOnly = false; } // 非 QQ 图库：隐藏的条件不套用
   renderFavBar(); resetPageAndQuery();
   toast(`已套用「${p.name}」`, 'ok', { timeout: 2000 });
 }

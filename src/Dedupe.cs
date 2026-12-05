@@ -138,11 +138,13 @@ namespace TiefseeFilterApp
                     if (IsBetterImageRecord(r, existing))
                     {
                         if (string.IsNullOrEmpty(r.sender_qq) && !string.IsNullOrEmpty(existing.sender_qq)) r.sender_qq = existing.sender_qq;
+                        MergeRecordAccounts(r, existing);
                         bestByMd5[md5] = r;
                     }
-                    else if (string.IsNullOrEmpty(existing.sender_qq) && !string.IsNullOrEmpty(r.sender_qq))
+                    else
                     {
-                        existing.sender_qq = r.sender_qq;
+                        if (string.IsNullOrEmpty(existing.sender_qq) && !string.IsNullOrEmpty(r.sender_qq)) existing.sender_qq = r.sender_qq;
+                        MergeRecordAccounts(existing, r);
                     }
                 }
             }
@@ -155,6 +157,133 @@ namespace TiefseeFilterApp
             for (int i = 0; i < arr.Length; i++) keys[i] = -DisplayTimeOf(arr[i]);
             Array.Sort(keys, arr);
             return new List<ImageRecord>(arr);
+        }
+
+        private static readonly object _acctShareLock = new object();
+        private static readonly Dictionary<string, string[]> _sharedExtraAccounts = new Dictionary<string, string[]>(StringComparer.Ordinal);
+
+        private static string[] InternExtraAccounts(List<string> extras)
+        {
+            if (extras == null || extras.Count == 0) return null;
+            extras.Sort(StringComparer.OrdinalIgnoreCase);
+            string key = string.Join("\n", extras);
+            lock (_acctShareLock)
+            {
+                if (_sharedExtraAccounts.TryGetValue(key, out var cached)) return cached;
+                var arr = extras.ToArray();
+                if (_sharedExtraAccounts.Count < 1024) _sharedExtraAccounts[key] = arr;
+                return arr;
+            }
+        }
+
+        private static string ResolveAccountIdForPath(string path, IReadOnlyList<AccountDescriptor> accounts)
+        {
+            if (string.IsNullOrEmpty(path)) return "";
+            if (accounts != null)
+            {
+                for (int i = 0; i < accounts.Count; i++)
+                {
+                    var a = accounts[i];
+                    if (a != null && !string.IsNullOrEmpty(a.Prefix) && path.StartsWith(a.Prefix, PathComparison))
+                        return a.Id;
+                }
+            }
+            if (ParseQqPicPath(path, out string qq, out _) && !string.IsNullOrEmpty(qq)) return qq;
+            return "";
+        }
+
+        private static void InitRecordAccount(ImageRecord r, IReadOnlyList<AccountDescriptor> accounts)
+        {
+            if (r == null) return;
+            string acctId = ResolveAccountIdForPath(r.path, accounts);
+            r.account = string.IsNullOrEmpty(acctId) ? "" : string.Intern(acctId);
+            r.extra_accounts = null;
+        }
+
+        private static bool RecordHasAccount(ImageRecord r, string accountId)
+        {
+            if (r == null || string.IsNullOrEmpty(accountId)) return false;
+            if (!string.IsNullOrEmpty(r.account) && string.Equals(r.account, accountId, StringComparison.OrdinalIgnoreCase)) return true;
+            if (r.extra_accounts != null)
+            {
+                for (int i = 0; i < r.extra_accounts.Length; i++)
+                    if (string.Equals(r.extra_accounts[i], accountId, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        private static void ForEachRecordAccount(ImageRecord r, Action<string> action)
+        {
+            if (r == null || action == null) return;
+            if (!string.IsNullOrEmpty(r.account)) action(r.account);
+            if (r.extra_accounts != null)
+            {
+                for (int i = 0; i < r.extra_accounts.Length; i++)
+                    if (!string.IsNullOrEmpty(r.extra_accounts[i])) action(r.extra_accounts[i]);
+            }
+        }
+
+        private static List<string> RecordAccountIds(ImageRecord r)
+        {
+            var res = new List<string>(1 + (r?.extra_accounts?.Length ?? 0));
+            ForEachRecordAccount(r, id => res.Add(id));
+            return res;
+        }
+
+        private static bool MergeRecordAccountId(ImageRecord dst, string acctId)
+        {
+            if (dst == null || string.IsNullOrEmpty(acctId)) return false;
+            acctId = string.Intern(acctId);
+            if (string.IsNullOrEmpty(dst.account))
+            {
+                dst.account = acctId;
+                return true;
+            }
+            if (RecordHasAccount(dst, acctId)) return false;
+            var list = new List<string>((dst.extra_accounts?.Length ?? 0) + 1);
+            if (dst.extra_accounts != null) list.AddRange(dst.extra_accounts);
+            list.Add(acctId);
+            dst.extra_accounts = InternExtraAccounts(list);
+            return true;
+        }
+
+        private static bool MergeRecordAccounts(ImageRecord dst, ImageRecord src)
+        {
+            if (dst == null || src == null) return false;
+            bool changed = false;
+            if (!string.IsNullOrEmpty(src.account) && MergeRecordAccountId(dst, src.account)) changed = true;
+            if (src.extra_accounts != null)
+            {
+                for (int i = 0; i < src.extra_accounts.Length; i++)
+                    if (MergeRecordAccountId(dst, src.extra_accounts[i])) changed = true;
+            }
+            return changed;
+        }
+
+        private static bool ResetRecordAccounts(ImageRecord dst, string primaryAcctId, IEnumerable<string> allAcctIds)
+        {
+            if (dst == null) return false;
+            var before = new HashSet<string>(RecordAccountIds(dst), StringComparer.OrdinalIgnoreCase);
+            string primary = string.IsNullOrEmpty(primaryAcctId) ? "" : string.Intern(primaryAcctId);
+            var extras = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrEmpty(primary)) seen.Add(primary);
+            if (allAcctIds != null)
+            {
+                foreach (string raw in allAcctIds)
+                {
+                    if (string.IsNullOrEmpty(raw)) continue;
+                    string a = string.Intern(raw);
+                    if (seen.Add(a))
+                    {
+                        if (string.IsNullOrEmpty(primary)) primary = a;
+                        else extras.Add(a);
+                    }
+                }
+            }
+            dst.account = primary;
+            dst.extra_accounts = InternExtraAccounts(extras);
+            return !before.SetEquals(RecordAccountIds(dst));
         }
     }
 }

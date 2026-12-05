@@ -23,13 +23,14 @@ namespace TiefseeFilterApp
         public string note = "";
     }
 
-    /// <summary>图库收藏（v2.1，2026-12-03）：顶栏路径框右边的收藏下拉。kind = qq（QQ 聊天图片，qq = QQ 号）/ folder（普通图片文件夹）。</summary>
+    /// <summary>图库收藏（v2.1，2026-12-03）：顶栏路径框右边的收藏下拉。kind = qq（QQ 聊天图片，qq = QQ 号）/ qq_all（全部 QQ 账号合并）/ folder（普通图片文件夹）。</summary>
     public class FolderFav
     {
         public string path = "";
         public string name = "";
         public string kind = "folder";
         public string qq = "";
+        public List<string> roots = new List<string>();
     }
 
     public class AppConfig
@@ -39,6 +40,7 @@ namespace TiefseeFilterApp
         public int page_size = 100;
         public int grid_cols = 0;
         public string last_folder = "";
+        public List<string> last_roots = new List<string>();
         public string qq_map_path = "";
         public string qce_export_dir = "";
         public string qce_launcher_path = "";
@@ -91,6 +93,7 @@ namespace TiefseeFilterApp
         public string date_from = ""; // 本地日期 yyyy-MM-dd（含当天），空 = 不限
         public string date_to = "";   // 本地日期 yyyy-MM-dd（含当天），空 = 不限
         public string group = "";     // 群号：图片在该群出现过；"unknown" = 来源档案里没有记录；空 = 不限
+        public string account = "";   // QQ 账号 ID（全部 QQ 账号合并图库筛选用）；空 = 不限
         public string subdir = "";    // 子文件夹（相对当前图库目录，含它下面的子文件夹）；"." = 只看最外层；空 = 不限（v2.2，非 QQ 图库用）
         public int similar_to = -1;   // 找相似图：目标图 id（图库里的或拖入查看的）；设了就忽略其它筛选条件，按相似度排序
         public string similar_level = "normal"; // strict / normal / loose
@@ -122,6 +125,8 @@ namespace TiefseeFilterApp
         public string sender_name = "";  // 群名片优先，其次 QQ 昵称
         public long group_id = -1;       // 首发所在群；-1 = 档案里没有记录（来源未知）；0 = 私聊
         public string source_kind = "";  // d 直接发送 / f 合并转发原作者 / q 被引用的原发送者 / legacy 旧映射 / 空 = 无
+        public string account = "";      // 主归属 QQ 账号 ID（或根目录标识）
+        internal string[] extra_accounts; // 跨账号去重合并时保留的其它账号 ID（不占单账号内存）
         // 相似图指纹（不进缓存，存在 image_hashes.tsv；internal = 不会被序列化）
         internal ulong simP, simD;
         internal bool simHashed, simFailed;
@@ -155,5 +160,13 @@ namespace TiefseeFilterApp
         /// <summary>文件打不开 / 读到一半出错（被占用、正在写入、权限）。为 true 时调用方不得把结果写进缓存，也不得覆盖已有记录（审查 D9）。</summary>
         public bool ReadFailed = false;
         public bool AccessDenied = false;
+    }
+
+    internal sealed class AccountDescriptor
+    {
+        public string Id = "";
+        public string Label = "";
+        public string Root = "";
+        public string Prefix = "";
     }
 }

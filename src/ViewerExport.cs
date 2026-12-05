@@ -202,7 +202,10 @@ namespace TiefseeFilterApp
             int ver = GetTargetCacheVer(_currentStealth, _currentFastAlpha);
             lock (_stateLock)
             {
-                string folder = DirectoryPrefix(_currentFolder);
+                var prefixes = (_currentRoots.Count > 0 ? _currentRoots : new List<string> { _currentFolder })
+                    .Where(p => !string.IsNullOrEmpty(p) && Path.IsPathRooted(p))
+                    .Select(DirectoryPrefix)
+                    .ToList();
                 foreach (var mv in moves)
                 {
                     var rec = mv.Key; string src = rec.path, dst = mv.Value;
@@ -213,7 +216,7 @@ namespace TiefseeFilterApp
 #endif
                     ImageRecord cur;
                     bool listed = _recByPath.TryGetValue(src, out cur) && ReferenceEquals(cur, rec);
-                    bool inFolder = folder.Length > 1 && dst.StartsWith(folder, PathComparison) && (_currentRecursive || string.Equals(DirectoryPrefix(Path.GetDirectoryName(dst)), folder, PathComparison));
+                    bool inFolder = prefixes.Any(folder => folder.Length > 1 && dst.StartsWith(folder, PathComparison) && (_currentRecursive || string.Equals(DirectoryPrefix(Path.GetDirectoryName(dst)), folder, PathComparison)));
                     cacheAdds.Add(new CacheEntry { p = dst, t = rec.mtime, s = rec.size, v = ver, mv = CurrentModelVer, src = rec.source, mdl = rec.model, pr = rec.prompt, qq = rec.sender_qq });
                     if (!listed) continue;
                     if (inFolder)

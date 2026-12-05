@@ -51,8 +51,13 @@ namespace TiefseeFilterApp
                 var roots = new List<string>(); var names = new List<string>();
                 foreach (var f in favs)
                 {
-                    if (f == null || string.IsNullOrEmpty(f.path)) continue;
-                    roots.Add(DirectoryPrefix(f.path.Trim())); names.Add(string.IsNullOrEmpty(f.name) ? f.path : f.name);
+                    if (f == null) continue;
+                    string fName = string.IsNullOrEmpty(f.name) ? f.path : f.name;
+                    foreach (string r in FolderFavRoots(f))
+                    {
+                        roots.Add(DirectoryPrefix(r));
+                        names.Add(fName);
+                    }
                 }
                 string sig = PathKey(string.Join("|", roots.ToArray()));
                 if (_simGlobal != null && !force && !_simGlobalDirty && sig == _simGlobalRootsSig) return _simGlobal;

@@ -81,14 +81,14 @@ namespace TiefseeFilterApp
 
         private static int ApplyQqMapToLoadedRecords()
         {
-            string folder;
+            List<string> roots;
             HashSet<string> wantKeys;
             lock (_stateLock)
             {
-                folder = _currentFolder;
+                roots = _currentRoots.Count > 0 ? new List<string>(_currentRoots) : (string.IsNullOrEmpty(_currentFolder) ? new List<string>() : new List<string> { _currentFolder });
                 wantKeys = BuildWantKeysForPaths(_records.Where(r => r != null && !string.IsNullOrEmpty(r.path)).Select(r => r.path));
             }
-            var qqMap = LoadQqMapForKeys(folder, wantKeys);
+            var qqMap = LoadQqMapForKeys(roots, wantKeys);
             if (qqMap.Count == 0) return 0;
 
             var emptyChunks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -140,10 +140,15 @@ namespace TiefseeFilterApp
 
         private static void ApplyQqMapSubset(string folder, List<ImageRecord> recs)
         {
+            ApplyQqMapSubset(string.IsNullOrEmpty(folder) ? Array.Empty<string>() : new[] { folder }, recs);
+        }
+
+        private static void ApplyQqMapSubset(IReadOnlyList<string> roots, List<ImageRecord> recs)
+        {
             if (recs == null || recs.Count == 0) return;
             var wantKeys = BuildWantKeysForPaths(recs.Where(r => r != null && !string.IsNullOrEmpty(r.path)).Select(r => r.path));
             if (wantKeys.Count == 0) return;
-            var qqMap = LoadQqMapForKeys(folder, wantKeys);
+            var qqMap = LoadQqMapForKeys(roots, wantKeys);
             if (qqMap.Count == 0) return;
             var emptyChunks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var r in recs)
@@ -167,11 +172,20 @@ namespace TiefseeFilterApp
 
         private static Dictionary<string, string> LoadQqMapForKeys(string folder, HashSet<string> wantKeys)
         {
+            return LoadQqMapForKeys(string.IsNullOrEmpty(folder) ? Array.Empty<string>() : new[] { folder }, wantKeys);
+        }
+
+        private static Dictionary<string, string> LoadQqMapForKeys(IReadOnlyList<string> roots, HashSet<string> wantKeys)
+        {
             if (wantKeys != null && wantKeys.Count == 0)
                 return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
             var raw = new List<string> { Path.Combine(DataDir, "qq_map.json") };
-            if (!string.IsNullOrEmpty(folder)) raw.Add(Path.Combine(folder, "qq_map.json"));
+            if (roots != null)
+            {
+                foreach (string root in roots)
+                    if (!string.IsNullOrEmpty(root) && Path.IsPathRooted(root)) raw.Add(Path.Combine(root, "qq_map.json"));
+            }
             if (!string.IsNullOrEmpty(_config.qq_map_path)) raw.Add(_config.qq_map_path);
 
             // 同一文件常被列两次（默认路径 = 配置路径）：只保留最后一次出现的位置，保持原先「后者覆盖前者」的合并顺序

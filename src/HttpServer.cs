@@ -203,7 +203,7 @@ namespace TiefseeFilterApp
                         { "platform", "macos" },
 #endif
                         { "page_size", ClampPageSize(_config.page_size) }, { "grid_cols", ClampGridCols(_config.grid_cols) },
-                        { "last_folder", _config.last_folder ?? "" }, { "qq_map_path", _config.qq_map_path ?? "" },
+                        { "last_folder", _config.last_folder ?? "" }, { "last_roots", _config.last_roots ?? new List<string>() }, { "qq_map_path", _config.qq_map_path ?? "" },
                         { "qce_export_dir", _config.qce_export_dir ?? DefaultQceExportsDir }, { "qce_launcher_path", _config.qce_launcher_path ?? "" }, { "qce_dir", _config.qce_dir ?? "" }, { "qce_include_friends", _config.qce_include_friends },
                         { "auto_sync_qce", _config.auto_sync_qce }, { "auto_watch_images", _config.auto_watch_images },
                         { "fast_alpha_only", _config.fast_alpha_only }, { "dedupe_ori_thumb", _config.dedupe_ori_thumb }, { "ai_only", _config.ai_only },
@@ -271,12 +271,15 @@ namespace TiefseeFilterApp
                     Dictionary<string, object> payload;
                     lock (_stateLock)
                     {
+                        var rootsSnap = _currentRoots.Count > 0 ? new List<string>(_currentRoots) : (string.IsNullOrEmpty(_currentFolder) || !Path.IsPathRooted(_currentFolder) ? new List<string>() : new List<string> { _currentFolder });
+                        var acctsSnap = _currentAccounts.Select(a => (object)new Dictionary<string, object> { { "id", a.Id }, { "label", a.Label }, { "root", a.Root } }).ToList();
                         payload = new Dictionary<string, object>
                         {
                             { "scanning", _scanning }, { "reconciling", _reconciling }, { "total", _total }, { "done", _done },
                             { "deduped", _dedupedCount }, { "stats", _stats }, { "version", _dataVersion }, { "sync_notice", _lastSyncNotice }, { "notice_seq", _syncNoticeSeq },
                             // 前端据此判断后台是否已有该目录的数据（有则打开网页时不重扫），并同步复选框
-                            { "folder", _currentFolder ?? "" }, { "recursive", _currentRecursive }, { "stealth", _currentStealth },
+                            { "folder", _currentFolder ?? "" }, { "roots", rootsSnap }, { "library_kind", _currentLibraryKind ?? "" }, { "accounts", acctsSnap },
+                            { "recursive", _currentRecursive }, { "stealth", _currentStealth },
                             { "fast_alpha", _currentFastAlpha }, { "dedupe", _currentDedupe }, { "ai_only", _currentAiOnly },
                             { "scan_error", _scanError ?? "" },
                             { "qq_library", _isQqLibrary },   // 不是 QQ 缓存图库时网页隐藏 QQ 专属功能
@@ -369,7 +372,7 @@ namespace TiefseeFilterApp
                     SendJson(ns, DescribeQqMonths(pic));
                     return;
                 }
-                if (path == "/api/folder_favs/add") { SendJson(ns, AddFolderFav(GetBodyStr(body, "path", ""))); return; }
+                if (path == "/api/folder_favs/add") { SendJson(ns, AddFolderFav(GetBodyStr(body, "path", ""), GetBodyStrList(body, "roots"), GetBodyStr(body, "name", ""), GetBodyStr(body, "kind", ""))); return; }
                 if (path == "/api/folder_favs") { SendJson(ns, SaveFolderFavs(JGet(body, "folder_favs"))); return; }
                 if (path == "/api/library_delete_preview") { SendJson(ns, PreviewLibraryDelete(GetBodyStr(body, "path", ""))); return; }
                 if (path == "/api/library_delete") { SendJson(ns, DeleteLibrary(GetBodyStr(body, "path", ""))); return; }
@@ -486,7 +489,17 @@ namespace TiefseeFilterApp
                     if (body.ContainsKey("page_size")) _config.page_size = ClampPageSize(GetBodyInt(body, "page_size", 100));
                     if (body.ContainsKey("grid_cols")) _config.grid_cols = ClampGridCols(GetBodyInt(body, "grid_cols", 0));
                     if (body.ContainsKey("auto_sync_qce")) _config.auto_sync_qce = GetBodyBool(body, "auto_sync_qce", true);
-                    if (body.ContainsKey("auto_watch_images")) { _config.auto_watch_images = GetBodyBool(body, "auto_watch_images", true); UpdateImageWatcher(_currentFolder, _currentRecursive, _config.auto_watch_images); }
+                    if (body.ContainsKey("auto_watch_images"))
+                    {
+                        _config.auto_watch_images = GetBodyBool(body, "auto_watch_images", true);
+                        List<string> watchRoots; bool watchRec;
+                        lock (_stateLock)
+                        {
+                            watchRoots = _currentRoots.Count > 0 ? new List<string>(_currentRoots) : (string.IsNullOrEmpty(_currentFolder) || !Path.IsPathRooted(_currentFolder) ? new List<string>() : new List<string> { _currentFolder });
+                            watchRec = _currentRecursive;
+                        }
+                        UpdateImageWatchers(watchRoots, watchRec, _config.auto_watch_images);
+                    }
                     if (body.ContainsKey("fast_alpha_only")) _config.fast_alpha_only = GetBodyBool(body, "fast_alpha_only", true);
                     if (body.ContainsKey("dedupe_ori_thumb")) _config.dedupe_ori_thumb = GetBodyBool(body, "dedupe_ori_thumb", true);
                     if (body.ContainsKey("ai_only")) _config.ai_only = GetBodyBool(body, "ai_only", false);
@@ -537,25 +550,67 @@ namespace TiefseeFilterApp
                 if (path == "/api/scan")
                 {
                     string folder = GetBodyStr(body, "folder", "").Trim();
+                    string libKind = GetBodyStr(body, "kind", "").Trim();
+                    var rawRoots = GetBodyStrList(body, "roots");
+                    bool isMulti = rawRoots.Count > 0 || string.Equals(libKind, "qq_all", StringComparison.OrdinalIgnoreCase) || string.Equals(folder, AllQqAccountsKey, StringComparison.Ordinal);
+                    bool fastAlpha = GetBodyBool(body, "fast_alpha", _config.fast_alpha_only), dedupe = GetBodyBool(body, "dedupe", _config.dedupe_ori_thumb);
+                    bool aiOnly = GetBodyBool(body, "ai_only", _config.ai_only);
+                    bool recursive = GetBodyBool(body, "recursive", true), stealth = GetBodyBool(body, "stealth", true);
+                    if (isMulti)
+                    {
+                        var normRoots = NormalizeDistinctRoots(rawRoots);
+                        if (normRoots.Count == 0)
+                        {
+                            var fav = FolderFavsSnapshot().FirstOrDefault(f => IsMultiRootFav(f) && (string.IsNullOrEmpty(folder) || string.Equals(f.path, folder, PathComparison) || string.Equals(f.kind, "qq_all", StringComparison.OrdinalIgnoreCase)));
+                            var merged = new List<string>();
+                            if (fav != null) merged.AddRange(FolderFavRoots(fav));
+                            if (string.Equals(libKind, "qq_all", StringComparison.OrdinalIgnoreCase) || string.Equals(folder, AllQqAccountsKey, StringComparison.Ordinal) || merged.Count == 0)
+                                merged.AddRange(DiscoverAllQqAccountPicRoots());
+                            normRoots = NormalizeDistinctRoots(merged);
+                        }
+                        if (normRoots.Count == 0 || !normRoots.Any(Directory.Exists))
+                        {
+                            SendJson(ns, new Dictionary<string, object> { { "error", "未找到可用的 QQ 账号图片目录" } });
+                            return;
+                        }
+                        if (normRoots.Any(IsLibraryBeingDeleted))
+                        {
+                            SendJson(ns, new Dictionary<string, object> { { "error", "这个图库正在删除，等删除完成再打开。" } });
+                            return;
+                        }
+                        if (string.IsNullOrEmpty(folder)) folder = AllQqAccountsKey;
+                        if (string.IsNullOrEmpty(libKind)) libKind = "qq_all";
+                        _config.last_folder = folder; _config.last_roots = new List<string>(normRoots);
+                        _config.fast_alpha_only = fastAlpha; _config.dedupe_ori_thumb = dedupe; _config.ai_only = aiOnly;
+                        _config.last_recursive = recursive; _config.last_stealth = stealth;
+                        SaveConfig();
+#if MACOS
+                        bool waitScanMulti = GetBodyBool(body, "wait", false);
+                        StartScan(folder, recursive, stealth, fastAlpha, dedupe, aiOnly, !waitScanMulti, normRoots, libKind);
+#else
+                        StartScan(folder, recursive, stealth, fastAlpha, dedupe, aiOnly);
+#endif
+                        AutoAddMultiRootLibrary(folder, normRoots, libKind);
+                        SendJson(ns, new Dictionary<string, object> { { "ok", true }, { "folder", folder }, { "roots", normRoots }, { "library_kind", libKind }, { "folder_favs", FolderFavsSnapshot() } });
+                        return;
+                    }
                     if (string.IsNullOrEmpty(folder) || !Directory.Exists(folder)) { SendJson(ns, new Dictionary<string, object> { { "error", "目录不存在" } }); return; }
 #if MACOS
                     folder = NormDir(folder);
 #endif
                     if (IsLibraryBeingDeleted(folder)) { SendJson(ns, new Dictionary<string, object> { { "error", "这个图库正在删除，等删除完成再打开。" } }); return; }
-                    bool fastAlpha = GetBodyBool(body, "fast_alpha", _config.fast_alpha_only), dedupe = GetBodyBool(body, "dedupe", _config.dedupe_ori_thumb);
-                    bool aiOnly = GetBodyBool(body, "ai_only", _config.ai_only);
-                    bool recursive = GetBodyBool(body, "recursive", true), stealth = GetBodyBool(body, "stealth", true);
-                    _config.last_folder = folder; _config.fast_alpha_only = fastAlpha; _config.dedupe_ori_thumb = dedupe; _config.ai_only = aiOnly;
+                    _config.last_folder = folder; _config.last_roots = new List<string>();
+                    _config.fast_alpha_only = fastAlpha; _config.dedupe_ori_thumb = dedupe; _config.ai_only = aiOnly;
                     _config.last_recursive = recursive; _config.last_stealth = stealth;
                     SaveConfig();
 #if MACOS
                     bool waitScan = GetBodyBool(body, "wait", false);
-                    StartScan(folder, recursive, stealth, fastAlpha, dedupe, aiOnly, !waitScan);
+                    StartScan(folder, recursive, stealth, fastAlpha, dedupe, aiOnly, !waitScan, new List<string> { folder }, "");
 #else
                     StartScan(folder, recursive, stealth, fastAlpha, dedupe, aiOnly);
 #endif
                     AutoAddLibrary(folder); // 扫描过的图库自动加入「已有图库」（v2.4）
-                    SendJson(ns, new Dictionary<string, object> { { "ok", true }, { "folder", folder }, { "folder_favs", FolderFavsSnapshot() } });
+                    SendJson(ns, new Dictionary<string, object> { { "ok", true }, { "folder", folder }, { "roots", new List<string> { folder } }, { "library_kind", "" }, { "folder_favs", FolderFavsSnapshot() } });
                     return;
                 }
                 if (path == "/api/query") { SendJson(ns, QueryRecords(ParseFilterSpec(body), GetBodyInt(body, "page", 1), GetBodyInt(body, "page_size", _config.page_size), GetBodyStr(body, "jump_date", "").Trim(), GetBodyInt(body, "jump_id", -1))); return; }
@@ -615,6 +670,18 @@ namespace TiefseeFilterApp
             catch { return new Dictionary<string, object>(); }
         }
         private static string GetBodyStr(Dictionary<string, object> d, string k, string def) { object v; return (d.TryGetValue(k, out v) && v != null) ? v.ToString() : def; }
+        private static List<string> GetBodyStrList(Dictionary<string, object> d, string k)
+        {
+            var res = new List<string>();
+            if (d == null || !d.TryGetValue(k, out object v) || v == null || v is string) return res;
+            if (v is IEnumerable arr)
+                foreach (object o in arr)
+                {
+                    string s = o?.ToString()?.Trim();
+                    if (!string.IsNullOrEmpty(s)) res.Add(s);
+                }
+            return res;
+        }
         private static bool GetBodyBool(Dictionary<string, object> d, string k, bool def) { object v; if (!d.TryGetValue(k, out v) || v == null) return def; if (v is bool) return (bool)v; bool b; return bool.TryParse(v.ToString(), out b) ? b : def; }
         private static int GetBodyInt(Dictionary<string, object> d, string k, int def) { object v; if (!d.TryGetValue(k, out v) || v == null) return def; int n; return int.TryParse(v.ToString(), out n) ? n : def; }
         private static int ParseQueryInt(string query, string key, int def)

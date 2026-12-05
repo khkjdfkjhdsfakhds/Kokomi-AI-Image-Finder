@@ -67,7 +67,8 @@ namespace TiefseeFilterApp
         // 「QQ 号码」后面可以跟空格 / 标点；括号里的号码必须紧接着右括号（以前「（1755658 字节」这种大小也被当成 QQ 号打了码）
         private static readonly Regex LogQqWordRe = new Regex(@"(QQ ?)\d{5,12}(?=[）\)\s·:：,，]|$)|(?<=[（\(])\d{5,12}(?=[）\)])", RegexOptions.Compiled);
         private static readonly Regex LogMacUserRe = new Regex(@"/Users/[^/\\\r\n]+(?=/)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
-        private static readonly Regex LogMacAccountRe = new Regex(@"(/[1-9]\d{4,11})(?=/nt_qq(?:/|_))|(?<=/nt_qq_)[A-Za-z0-9_-]+(?=/)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex LogMacAccountRe = new Regex(@"(/[1-9]\d{4,11})(?=/nt_qq(?:/|_|$|[\s""';,，\)）\]]))|(?<=/nt_qq_)[A-Za-z0-9_-]+(?=/|$|[\s""';,，\)）\]])|\bnt_qq_[A-Za-z0-9_-]{4,}", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex LogMacContainerLabelRe = new Regex(@"QQ 容器账号 · [A-Za-z0-9_-]+", RegexOptions.Compiled);
         private static string QceLogFile(string path)
         {
 #if MACOS
@@ -100,7 +101,8 @@ namespace TiefseeFilterApp
                     while ((i = msg.IndexOf(_logProfile, StringComparison.OrdinalIgnoreCase)) >= 0) msg = msg.Substring(0, i) + "%USERPROFILE%" + msg.Substring(i + _logProfile.Length);
                 }
                 msg = LogMacUserRe.Replace(msg, "/Users/[user]");
-                msg = LogMacAccountRe.Replace(msg, match => match.Value.StartsWith("/") ? "/[QQ号]" : "[账号]");
+                msg = LogMacAccountRe.Replace(msg, match => match.Value.StartsWith("/") ? "/[QQ号]" : (match.Value.StartsWith("nt_qq_", StringComparison.OrdinalIgnoreCase) ? "nt_qq_[账号]" : "[账号]"));
+                msg = LogMacContainerLabelRe.Replace(msg, "QQ 容器账号 · [账号]");
                 msg = LogExportNameRe.Replace(msg, "$1_[已打码]_$2");
                 msg = LogTencentQqRe.Replace(msg, "$1[QQ号]");
                 msg = LogNapcatQqRe.Replace(msg, "$1[QQ号]");

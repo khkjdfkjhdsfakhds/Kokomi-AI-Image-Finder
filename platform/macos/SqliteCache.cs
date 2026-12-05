@@ -428,11 +428,36 @@ internal static partial class Program
         };
     }
 
+    private static bool HasAnyCacheEntryInBoundsLocked(IntPtr db, string prefix, string upper, bool recursive)
+    {
+        string checkSql = recursive
+            ? "SELECT 1 FROM cache_entries WHERE path >= ?1 AND path < ?2 LIMIT 1;"
+            : "SELECT path FROM cache_entries WHERE path >= ?1 AND path < ?2;";
+        IntPtr checkStmt = SqliteNative.PrepareOrThrow(db, checkSql);
+        try
+        {
+            SqliteNative.BindText(checkStmt, 1, prefix);
+            SqliteNative.BindText(checkStmt, 2, upper);
+            while (SqliteNative.Step(checkStmt) == SqliteNative.Row)
+            {
+                if (recursive || IsDirectChild(SqliteNative.ColText(checkStmt, 0), prefix))
+                    return true;
+            }
+            return false;
+        }
+        finally { SqliteNative.Finalize(checkStmt); }
+    }
+
     private static List<CacheEntry> SqliteQueryEntriesForFolder(string folder, bool recursive, bool aiOnly)
     {
+        return string.IsNullOrEmpty(folder) ? new List<CacheEntry>() : SqliteQueryEntriesForRoots(new[] { folder }, recursive, aiOnly);
+    }
+
+    private static List<CacheEntry> SqliteQueryEntriesForRoots(IReadOnlyList<string> roots, bool recursive, bool aiOnly)
+    {
         var list = new List<CacheEntry>();
-        if (string.IsNullOrEmpty(folder)) return list;
-        PrefixBounds(folder, out string prefix, out string upper);
+        if (roots == null || roots.Count == 0) return list;
+        var seenPaths = roots.Count > 1 ? new HashSet<string>(PathComparer) : null;
         lock (_cacheFileLock)
         {
             IntPtr db = EnsureCacheDbOpenedLocked();
@@ -442,12 +467,22 @@ internal static partial class Program
             IntPtr stmt = SqliteNative.PrepareOrThrow(db, sql);
             try
             {
-                SqliteNative.BindText(stmt, 1, prefix);
-                SqliteNative.BindText(stmt, 2, upper);
-                while (SqliteNative.Step(stmt) == SqliteNative.Row)
+                for (int i = 0; i < roots.Count; i++)
                 {
-                    if (!recursive && !IsDirectChild(SqliteNative.ColText(stmt, 0), prefix)) continue;
-                    list.Add(ReadCacheEntryRow(stmt));
+                    string root = roots[i];
+                    if (string.IsNullOrEmpty(root)) continue;
+                    PrefixBounds(root, out string prefix, out string upper);
+                    SqliteNative.Reset(stmt);
+                    SqliteNative.ClearBindings(stmt);
+                    SqliteNative.BindText(stmt, 1, prefix);
+                    SqliteNative.BindText(stmt, 2, upper);
+                    while (SqliteNative.Step(stmt) == SqliteNative.Row)
+                    {
+                        string p = SqliteNative.ColText(stmt, 0);
+                        if (!recursive && !IsDirectChild(p, prefix)) continue;
+                        if (seenPaths != null && !seenPaths.Add(p)) continue;
+                        list.Add(ReadCacheEntryRow(stmt));
+                    }
                 }
             }
             finally { SqliteNative.Finalize(stmt); }
@@ -459,47 +494,116 @@ internal static partial class Program
     {
         entries = new List<CacheEntry>();
         if (string.IsNullOrEmpty(folder)) return false;
-        PrefixBounds(folder, out string prefix, out string upper);
+        return SqliteTryLoadSnapshotForRoots(new[] { folder }, recursive, aiOnly, out entries);
+    }
+
+    private static bool SqliteTryLoadSnapshotForRoots(IReadOnlyList<string> roots, bool recursive, bool aiOnly, out List<CacheEntry> entries)
+    {
+        entries = new List<CacheEntry>();
+        if (roots == null || roots.Count == 0) return false;
+        var normRoots = NormalizeDistinctRoots(roots);
+        if (normRoots.Count == 0) return false;
+
         lock (_cacheFileLock)
         {
             IntPtr db = EnsureCacheDbOpenedLocked();
-            bool hasAny = false;
-            string checkSql = recursive
-                ? "SELECT 1 FROM cache_entries WHERE path >= ?1 AND path < ?2 LIMIT 1;"
-                : "SELECT path FROM cache_entries WHERE path >= ?1 AND path < ?2;";
-            IntPtr checkStmt = SqliteNative.PrepareOrThrow(db, checkSql);
-            try
+            for (int i = 0; i < normRoots.Count; i++)
             {
-                SqliteNative.BindText(checkStmt, 1, prefix);
-                SqliteNative.BindText(checkStmt, 2, upper);
-                while (SqliteNative.Step(checkStmt) == SqliteNative.Row)
-                {
-                    if (recursive || IsDirectChild(SqliteNative.ColText(checkStmt, 0), prefix))
-                    {
-                        hasAny = true;
-                        break;
-                    }
-                }
+                string nr = normRoots[i];
+                PrefixBounds(nr, out string prefix, out string upper);
+                bool knownRoot = HasMetaFlagLocked(db, "root_scanned:" + nr) || HasAnyCacheEntryInBoundsLocked(db, prefix, upper, recursive);
+                if (!knownRoot) return false;
             }
-            finally { SqliteNative.Finalize(checkStmt); }
-            if (!hasAny) return false;
 
+            var seenPaths = normRoots.Count > 1 ? new HashSet<string>(PathComparer) : null;
             string sql = aiOnly
                 ? "SELECT path, mtime, size, cache_ver, model_ver, source, model, prompt, sender_qq FROM cache_entries WHERE source != 'none' AND path >= ?1 AND path < ?2;"
                 : "SELECT path, mtime, size, cache_ver, model_ver, source, model, prompt, sender_qq FROM cache_entries WHERE path >= ?1 AND path < ?2;";
             IntPtr stmt = SqliteNative.PrepareOrThrow(db, sql);
             try
             {
-                SqliteNative.BindText(stmt, 1, prefix);
-                SqliteNative.BindText(stmt, 2, upper);
-                while (SqliteNative.Step(stmt) == SqliteNative.Row)
+                for (int i = 0; i < normRoots.Count; i++)
                 {
-                    if (!recursive && !IsDirectChild(SqliteNative.ColText(stmt, 0), prefix)) continue;
-                    entries.Add(ReadCacheEntryRow(stmt));
+                    PrefixBounds(normRoots[i], out string prefix, out string upper);
+                    SqliteNative.Reset(stmt);
+                    SqliteNative.ClearBindings(stmt);
+                    SqliteNative.BindText(stmt, 1, prefix);
+                    SqliteNative.BindText(stmt, 2, upper);
+                    while (SqliteNative.Step(stmt) == SqliteNative.Row)
+                    {
+                        string p = SqliteNative.ColText(stmt, 0);
+                        if (!recursive && !IsDirectChild(p, prefix)) continue;
+                        if (seenPaths != null && !seenPaths.Add(p)) continue;
+                        entries.Add(ReadCacheEntryRow(stmt));
+                    }
                 }
             }
             finally { SqliteNative.Finalize(stmt); }
             return true;
+        }
+    }
+
+    private static void SqliteMarkRootsScanned(IEnumerable<string> roots)
+    {
+        var list = NormalizeDistinctRoots(roots);
+        if (list.Count == 0) return;
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+            bool committed = false;
+            IntPtr stmt = IntPtr.Zero;
+            try
+            {
+                stmt = SqliteNative.PrepareOrThrow(db, "INSERT OR REPLACE INTO cache_meta(key, value) VALUES (?1, '1');");
+                foreach (string nr in list)
+                {
+                    SqliteNative.Reset(stmt);
+                    SqliteNative.ClearBindings(stmt);
+                    SqliteNative.BindText(stmt, 1, "root_scanned:" + nr);
+                    SqliteNative.StepDoneOrThrow(db, stmt);
+                }
+                SqliteNative.ExecOrThrow(db, "COMMIT;");
+                committed = true;
+            }
+            catch (Exception ex) { LogError("写入 SQLite 根目录标记失败", ex); }
+            finally
+            {
+                if (stmt != IntPtr.Zero) SqliteNative.Finalize(stmt);
+                if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
+            }
+        }
+    }
+
+    private static void SqliteClearRootScanned(IEnumerable<string> roots)
+    {
+        var list = NormalizeDistinctRoots(roots);
+        if (list.Count == 0) return;
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+            bool committed = false;
+            IntPtr stmt = IntPtr.Zero;
+            try
+            {
+                stmt = SqliteNative.PrepareOrThrow(db, "DELETE FROM cache_meta WHERE key = ?1;");
+                foreach (string nr in list)
+                {
+                    SqliteNative.Reset(stmt);
+                    SqliteNative.ClearBindings(stmt);
+                    SqliteNative.BindText(stmt, 1, "root_scanned:" + nr);
+                    SqliteNative.StepDoneOrThrow(db, stmt);
+                }
+                SqliteNative.ExecOrThrow(db, "COMMIT;");
+                committed = true;
+            }
+            catch (Exception ex) { LogError("清理 SQLite 根目录标记失败", ex); }
+            finally
+            {
+                if (stmt != IntPtr.Zero) SqliteNative.Finalize(stmt);
+                if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
+            }
         }
     }
 
@@ -817,14 +921,26 @@ internal static partial class Program
 
     private static List<string> SqliteFindPathsByMd5UnderFolder(string folder, bool recursive, IEnumerable<string> md5s)
     {
+        return string.IsNullOrEmpty(folder) ? new List<string>() : SqliteFindPathsByMd5UnderRoots(new[] { folder }, recursive, md5s);
+    }
+
+    private static List<string> SqliteFindPathsByMd5UnderRoots(IReadOnlyList<string> roots, bool recursive, IEnumerable<string> md5s)
+    {
         var results = new List<string>();
-        if (string.IsNullOrEmpty(folder) || md5s == null) return results;
-        PrefixBounds(folder, out string prefix, out string upper);
+        if (roots == null || roots.Count == 0 || md5s == null) return results;
+        var normRoots = NormalizeDistinctRoots(roots);
+        if (normRoots.Count == 0) return results;
+        var bounds = new List<(string Prefix, string Upper)>(normRoots.Count);
+        foreach (string r in normRoots)
+        {
+            PrefixBounds(r, out string prefix, out string upper);
+            bounds.Add((prefix, upper));
+        }
+        var seen = new HashSet<string>(PathComparer);
         lock (_cacheFileLock)
         {
             IntPtr db = EnsureCacheDbOpenedLocked();
-            IntPtr stmt = SqliteNative.PrepareOrThrow(db,
-                "SELECT path FROM cache_entries WHERE md5 = ?1 AND path >= ?2 AND path < ?3;");
+            IntPtr stmt = SqliteNative.PrepareOrThrow(db, "SELECT path FROM cache_entries WHERE md5 = ?1 AND md5 != '';");
             try
             {
                 foreach (string m in md5s)
@@ -833,19 +949,69 @@ internal static partial class Program
                     SqliteNative.Reset(stmt);
                     SqliteNative.ClearBindings(stmt);
                     SqliteNative.BindText(stmt, 1, m.ToLowerInvariant());
-                    SqliteNative.BindText(stmt, 2, prefix);
-                    SqliteNative.BindText(stmt, 3, upper);
                     while (SqliteNative.Step(stmt) == SqliteNative.Row)
                     {
                         string p = SqliteNative.ColText(stmt, 0);
-                        if (!recursive && !IsDirectChild(p, prefix)) continue;
-                        results.Add(p);
+                        for (int i = 0; i < bounds.Count; i++)
+                        {
+                            string prefix = bounds[i].Prefix;
+                            if (p.StartsWith(prefix, PathComparison) && (recursive || IsDirectChild(p, prefix)))
+                            {
+                                if (seen.Add(p)) results.Add(p);
+                                break;
+                            }
+                        }
                     }
                 }
             }
             finally { SqliteNative.Finalize(stmt); }
         }
         return results;
+    }
+
+    private static void SqlitePopulateCrossAccountTagsMac(List<ImageRecord> records, IReadOnlyList<AccountDescriptor> accounts, bool recursive)
+    {
+        if (records == null || records.Count == 0 || accounts == null || accounts.Count <= 1) return;
+        var byMd5 = new Dictionary<string, List<ImageRecord>>(StringComparer.Ordinal);
+        for (int i = 0; i < records.Count; i++)
+        {
+            var r = records[i];
+            if (r == null || string.IsNullOrEmpty(r.md5)) continue;
+            string key = r.md5.ToLowerInvariant();
+            if (!byMd5.TryGetValue(key, out var list)) byMd5[key] = list = new List<ImageRecord>(1);
+            list.Add(r);
+        }
+        if (byMd5.Count == 0) return;
+
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            IntPtr stmt = SqliteNative.PrepareOrThrow(db, "SELECT path FROM cache_entries WHERE md5 = ?1 AND md5 != '';");
+            try
+            {
+                foreach (var kv in byMd5)
+                {
+                    SqliteNative.Reset(stmt);
+                    SqliteNative.ClearBindings(stmt);
+                    SqliteNative.BindText(stmt, 1, kv.Key);
+                    while (SqliteNative.Step(stmt) == SqliteNative.Row)
+                    {
+                        string p = SqliteNative.ColText(stmt, 0);
+                        for (int i = 0; i < accounts.Count; i++)
+                        {
+                            var a = accounts[i];
+                            if (a == null || string.IsNullOrEmpty(a.Prefix)) continue;
+                            if (p.StartsWith(a.Prefix, PathComparison) && (recursive || IsDirectChild(p, a.Prefix)))
+                            {
+                                foreach (var rec in kv.Value) MergeRecordAccountId(rec, a.Id);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            finally { SqliteNative.Finalize(stmt); }
+        }
     }
 
     private static Dictionary<string, int> SqliteCountByImmediateSubdir(string baseDir)
@@ -878,9 +1044,13 @@ internal static partial class Program
 
     private static Dictionary<string, KeyValuePair<string, long>> SqliteSmallestPathByMd5(string folder, bool recursive, HashSet<string> wantMd5s)
     {
+        return string.IsNullOrEmpty(folder) ? new Dictionary<string, KeyValuePair<string, long>>(StringComparer.Ordinal) : SqliteSmallestPathByMd5(new[] { folder }, recursive, wantMd5s);
+    }
+
+    private static Dictionary<string, KeyValuePair<string, long>> SqliteSmallestPathByMd5(IReadOnlyList<string> roots, bool recursive, HashSet<string> wantMd5s)
+    {
         var smallest = new Dictionary<string, KeyValuePair<string, long>>(StringComparer.Ordinal);
-        if (string.IsNullOrEmpty(folder) || wantMd5s == null || wantMd5s.Count == 0) return smallest;
-        PrefixBounds(folder, out string prefix, out string upper);
+        if (roots == null || roots.Count == 0 || wantMd5s == null || wantMd5s.Count == 0) return smallest;
         lock (_cacheFileLock)
         {
             IntPtr db = EnsureCacheDbOpenedLocked();
@@ -888,17 +1058,25 @@ internal static partial class Program
                 "SELECT path, size, md5 FROM cache_entries WHERE md5 != '' AND path >= ?1 AND path < ?2;");
             try
             {
-                SqliteNative.BindText(stmt, 1, prefix);
-                SqliteNative.BindText(stmt, 2, upper);
-                while (SqliteNative.Step(stmt) == SqliteNative.Row)
+                for (int i = 0; i < roots.Count; i++)
                 {
-                    string m = SqliteNative.ColText(stmt, 2);
-                    if (!wantMd5s.Contains(m)) continue;
-                    string p = SqliteNative.ColText(stmt, 0);
-                    if (!recursive && !IsDirectChild(p, prefix)) continue;
-                    long sz = SqliteNative.ColumnInt64(stmt, 1);
-                    if (!smallest.TryGetValue(m, out var cur) || sz < cur.Value)
-                        smallest[m] = new KeyValuePair<string, long>(p, sz);
+                    string root = roots[i];
+                    if (string.IsNullOrEmpty(root)) continue;
+                    PrefixBounds(root, out string prefix, out string upper);
+                    SqliteNative.Reset(stmt);
+                    SqliteNative.ClearBindings(stmt);
+                    SqliteNative.BindText(stmt, 1, prefix);
+                    SqliteNative.BindText(stmt, 2, upper);
+                    while (SqliteNative.Step(stmt) == SqliteNative.Row)
+                    {
+                        string m = SqliteNative.ColText(stmt, 2);
+                        if (!wantMd5s.Contains(m)) continue;
+                        string p = SqliteNative.ColText(stmt, 0);
+                        if (!recursive && !IsDirectChild(p, prefix)) continue;
+                        long sz = SqliteNative.ColumnInt64(stmt, 1);
+                        if (!smallest.TryGetValue(m, out var cur) || sz < cur.Value)
+                            smallest[m] = new KeyValuePair<string, long>(p, sz);
+                    }
                 }
             }
             finally { SqliteNative.Finalize(stmt); }
@@ -929,12 +1107,13 @@ internal static partial class Program
     }
 
     private static void SqlitePlanPurge(
-        string targetFolder, List<KeyValuePair<string, string>> others,
+        List<string> targetRoots, List<KeyValuePair<string, string>> others,
         List<CacheEntry> outEntries, HashSet<string> outPurgePaths,
         HashSet<string> outPurgeMd5s, HashSet<string> outSharedNames,
         ref int totalUnder, ref int sharedCount)
     {
-        PrefixBounds(targetFolder, out string prefix, out string upper);
+        if (targetRoots == null || targetRoots.Count == 0) return;
+        var seenCandidate = new HashSet<string>(PathComparer);
         lock (_cacheFileLock)
         {
             IntPtr db = EnsureCacheDbOpenedLocked();
@@ -942,35 +1121,43 @@ internal static partial class Program
                 "SELECT path, mtime, size, md5 FROM cache_entries WHERE path >= ?1 AND path < ?2;");
             try
             {
-                SqliteNative.BindText(stmt, 1, prefix);
-                SqliteNative.BindText(stmt, 2, upper);
-                while (SqliteNative.Step(stmt) == SqliteNative.Row)
+                foreach (string targetFolder in targetRoots)
                 {
-                    string path = SqliteNative.ColText(stmt, 0);
-                    totalUnder++;
-                    bool shared = false;
-                    foreach (var o in others)
+                    if (string.IsNullOrEmpty(targetFolder)) continue;
+                    PrefixBounds(targetFolder, out string prefix, out string upper);
+                    SqliteNative.Reset(stmt);
+                    SqliteNative.ClearBindings(stmt);
+                    SqliteNative.BindText(stmt, 1, prefix);
+                    SqliteNative.BindText(stmt, 2, upper);
+                    while (SqliteNative.Step(stmt) == SqliteNative.Row)
                     {
-                        if (PathUnder(path, o.Key))
+                        string path = SqliteNative.ColText(stmt, 0);
+                        if (!seenCandidate.Add(path)) continue;
+                        totalUnder++;
+                        bool shared = false;
+                        foreach (var o in others)
                         {
-                            shared = true;
-                            outSharedNames.Add(o.Value);
+                            if (PathUnder(path, o.Key))
+                            {
+                                shared = true;
+                                outSharedNames.Add(o.Value);
+                            }
                         }
+                        if (shared)
+                        {
+                            sharedCount++;
+                            continue;
+                        }
+                        outEntries.Add(new CacheEntry
+                        {
+                            p = path,
+                            t = SqliteNative.ColumnInt64(stmt, 1),
+                            s = SqliteNative.ColumnInt64(stmt, 2)
+                        });
+                        outPurgePaths.Add(path);
+                        string m = SqliteNative.ColText(stmt, 3);
+                        if (m.Length > 0) outPurgeMd5s.Add(m);
                     }
-                    if (shared)
-                    {
-                        sharedCount++;
-                        continue;
-                    }
-                    outEntries.Add(new CacheEntry
-                    {
-                        p = path,
-                        t = SqliteNative.ColumnInt64(stmt, 1),
-                        s = SqliteNative.ColumnInt64(stmt, 2)
-                    });
-                    outPurgePaths.Add(path);
-                    string m = SqliteNative.ColText(stmt, 3);
-                    if (m.Length > 0) outPurgeMd5s.Add(m);
                 }
             }
             finally { SqliteNative.Finalize(stmt); }
@@ -978,7 +1165,7 @@ internal static partial class Program
             if (outPurgeMd5s.Count > 0)
             {
                 var keepMd5s = new List<string>();
-                IntPtr md5Stmt = SqliteNative.PrepareOrThrow(db, "SELECT path FROM cache_entries WHERE md5 = ?1;");
+                IntPtr md5Stmt = SqliteNative.PrepareOrThrow(db, "SELECT path FROM cache_entries WHERE md5 = ?1 AND md5 != '';");
                 try
                 {
                     foreach (string m in outPurgeMd5s)

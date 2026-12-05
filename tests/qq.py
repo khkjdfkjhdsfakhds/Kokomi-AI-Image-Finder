@@ -442,9 +442,184 @@ def test_timeline_and_watcher_guard(binary):
             print("PASS SQLite snapshot + display_time + unmatched_ai_count + ImageWatcher cross-feature seam")
 
 
+def test_multi_account_unified_library(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-qq-multi-") as temp:
+        home = Path(temp).resolve()
+        qq_base = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ"
+        acct_a = "nt_qq_aaaa111122223333"
+        acct_b = "nt_qq_bbbb444455556666"
+        pic_a = qq_base / acct_a / "nt_data/Pic"
+        pic_b = qq_base / acct_b / "nt_data/Pic"
+
+        (pic_a / "2026-08/Ori").mkdir(parents=True)
+        (pic_a / "2026-08/Thumb").mkdir(parents=True)
+        (pic_b / "2026-09/Ori").mkdir(parents=True)
+        (pic_b / "2026-09/Thumb").mkdir(parents=True)
+
+        unique_a_md5 = "a1111111111111111111111111111111"
+        unique_b_md5 = "b2222222222222222222222222222222"
+        shared_md5 = "c3333333333333333333333333333333"
+        plain_a_md5 = "d4444444444444444444444444444444"
+
+        unique_a = pic_a / "2026-08/Ori" / f"{unique_a_md5}.png"
+        unique_b = pic_b / "2026-09/Ori" / f"{unique_b_md5}.png"
+        shared_thumb_a = pic_a / "2026-08/Thumb" / f"{shared_md5}_720.png"
+        shared_ori_b = pic_b / "2026-09/Ori" / f"{shared_md5}.png"
+        plain_a = pic_a / "2026-08/Ori" / f"{plain_a_md5}.png"
+
+        png(unique_a, {"Software": "NovelAI", "Description": "account a unique"})
+        png(unique_b, {"Software": "NovelAI", "Description": "account b unique"})
+        png(shared_thumb_a, {})  # Stripped Thumb on Account A
+        png(shared_ori_b, {"Software": "NovelAI", "Description": "shared cross-account prompt"})
+        png(plain_a, {})
+
+        # Force unique_b's mtime to 2026-10 so 2026-09 QQ YYYY-MM resolution is exercised (unique_a has chat_time 2026-09-05).
+        oct_ts = datetime(2026, 10, 15, 11, 20, 0).timestamp()
+        os.utime(unique_b, (oct_ts, oct_ts))
+
+        data = home / "Users" / USER / "state"
+        data.mkdir(parents=True)
+        # Pre-seed friendly saved library labels for the two container hashes + SourceArchive.
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False,
+            "auto_sync_qce": False,
+            "ai_only": True,
+            "folder_favs": [
+                {"path": str(pic_a), "name": f"QQ {ACCOUNT} · 全部月份", "kind": "qq", "qq": acct_a},
+                {"path": str(pic_b), "name": f"QQ {FIRST} · 全部月份", "kind": "qq", "qq": acct_b},
+            ],
+        }, ensure_ascii=False))
+        chat_ts = int(datetime(2026, 9, 5, 14, 0, 0).timestamp())
+        (data / "image_sources.tsv").write_text("\n".join([
+            "#md5\tqq\tgroup\ttime\tkind\tactor\tmsg_id",
+            f"{unique_a_md5}\t{FIRST}\t{GROUPS[0]}\t{chat_ts}\td\t0\tmsg-ua",
+            f"{shared_md5}\t{SECOND}\t{GROUPS[1]}\t{chat_ts}\td\t0\tmsg-sh",
+        ]) + "\n", encoding="utf-8")
+        (data / "qq_groups.json").write_text(json.dumps({
+            "version": 1,
+            "groups": {GROUPS[0]: {"name": NAMES[0], "last": chat_ts}, GROUPS[1]: {"name": NAMES[1], "last": chat_ts}},
+        }, ensure_ascii=False))
+        (data / "qq_people.json").write_text(json.dumps({
+            "version": 1,
+            "people": {
+                FIRST: {"nick": "甲发图", "cards": {}, "first": chat_ts, "last": chat_ts},
+                SECOND: {"nick": "乙发图", "cards": {}, "first": chat_ts, "last": chat_ts},
+            },
+        }, ensure_ascii=False))
+
+        with backend(binary, home, data) as (_, url, runtime):
+            detected = request(url, "/api/qq_detect")
+            assert detected["ok"], detected
+            unified = detected.get("unified")
+            assert unified and unified.get("kind") == "qq_all" and unified.get("name") == "全部 QQ 账号", detected
+            assert {Path(r).resolve() for r in unified.get("roots", [])} == {pic_a.resolve(), pic_b.resolve()}, unified
+
+            # Scan unified multi-root library in ai_only=True mode.
+            scan_res = request(url, "/api/scan", {
+                "folder": "全部 QQ 账号",
+                "kind": "qq_all",
+                "roots": [str(pic_a), str(pic_b)],
+                "recursive": True,
+                "ai_only": True,
+                "dedupe": True,
+            })
+            assert scan_res.get("ok"), scan_res
+            wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
+
+            st = request(url, "/api/scan_status")
+            assert st["qq_library"] is True, st
+            assert st["library_kind"] == "qq_all", st
+            assert st["folder"] == "全部 QQ 账号", st
+            assert {Path(r).resolve() for r in st.get("roots", [])} == {pic_a.resolve(), pic_b.resolve()}, st
+            assert st["unmatched_ai_count"] == 1, st  # unique_b_md5 only
+            assert st["stats"]["none"] == 0, st
+
+            all_items = query(url)
+            assert set(all_items) == {unique_a.name, unique_b.name, shared_ori_b.name}, all_items
+            shared_item = all_items[shared_ori_b.name]
+            assert shared_item["source"] == "novelai" and shared_item["origin_tag"] == "ori", shared_item
+            assert "shared cross-account prompt" in shared_item["prompt"], shared_item
+            assert shared_item["sender_qq"] == SECOND and shared_item["group_name"] == NAMES[1], shared_item
+            assert set(shared_item.get("accounts", [])) == {acct_a, acct_b}, shared_item
+            assert all_items[unique_a.name]["date"].startswith("2026-09-05"), all_items[unique_a.name]
+            assert all_items[unique_b.name]["date"].startswith("2026-09-15"), all_items[unique_b.name]
+
+            facets = request(url, "/api/facets")
+            acct_facets = {x["id"]: x for x in facets.get("accounts", {}).get("items", [])}
+            assert set(acct_facets) == {acct_a, acct_b}, facets
+            assert acct_facets[acct_a]["count"] == 2 and acct_facets[acct_b]["count"] == 2, acct_facets
+            assert f"QQ {ACCOUNT}" in acct_facets[acct_a]["label"], acct_facets[acct_a]
+            assert f"QQ {FIRST}" in acct_facets[acct_b]["label"], acct_facets[acct_b]
+
+            only_a = query(url, account=acct_a)
+            assert set(only_a) == {unique_a.name, shared_ori_b.name}, only_a
+            only_b = query(url, account=acct_b)
+            assert set(only_b) == {unique_b.name, shared_ori_b.name}, only_b
+
+            cfg = request(url, "/api/config")
+            assert cfg["last_folder"] == "全部 QQ 账号", cfg
+            assert {Path(r).resolve() for r in cfg.get("last_roots", [])} == {pic_a.resolve(), pic_b.resolve()}, cfg
+            qq_all_favs = [f for f in cfg["folder_favs"] if f.get("kind") == "qq_all"]
+            assert len(qq_all_favs) == 1 and qq_all_favs[0]["name"] == "全部 QQ 账号", cfg["folder_favs"]
+            print("PASS unified multi-account scan, cross-account Ori/Thumb dedupe, accounts facet & filtering")
+
+        # Warm SQLite snapshot cold restart with delayed reconcile: both accounts load immediately,
+        # reconcile does not delete sibling account rows, and live ImageWatcher watches both roots.
+        with backend(binary, home, data, env={"KOKOMI_TEST_RECONCILE_DELAY_MS": "900"}) as (_, url, runtime):
+            snap_st = wait_for(lambda: (s if (s := request(url, "/api/scan_status")).get("folder") and not s["scanning"] else None))
+            assert snap_st.get("reconciling") is True, snap_st
+            assert snap_st["library_kind"] == "qq_all" and snap_st["unmatched_ai_count"] == 1, snap_st
+            snap_items = query(url)
+            assert set(snap_items) == {unique_a.name, unique_b.name, shared_ori_b.name}, snap_items
+            assert set(query(url, account=acct_a)) == {unique_a.name, shared_ori_b.name}
+            assert set(query(url, account=acct_b)) == {unique_b.name, shared_ori_b.name}
+
+            done_st = wait_for(lambda: (s if not (s := request(url, "/api/scan_status")).get("reconciling") else None))
+            assert done_st["unmatched_ai_count"] == 1, done_st
+            after_reconcile = query(url)
+            assert set(after_reconcile) == {unique_a.name, unique_b.name, shared_ori_b.name}, after_reconcile
+
+            # Simultaneous live ImageWatcher drops into BOTH accounts + cross-account stripped Thumb dedupe.
+            live_a_md5 = "e5555555555555555555555555555555"
+            live_b_md5 = "f6666666666666666666666666666666"
+            live_a = pic_a / "2026-08/Ori" / f"{live_a_md5}.png"
+            live_b = pic_b / "2026-09/Ori" / f"{live_b_md5}.png"
+            live_b_dup_thumb_on_a = pic_a / "2026-08/Thumb" / f"{live_b_md5}_720.png"
+            png(live_a, {"Software": "NovelAI", "Description": "live watch a"})
+            png(live_b, {"Software": "NovelAI", "Description": "live watch b"})
+            wait_for(lambda: {live_a.name, live_b.name} <= set(query(url)))
+            png(live_b_dup_thumb_on_a, {})  # Stripped Thumb arriving on Acct A for Acct B's Ori
+            wait_for(lambda: acct_a in query(url)[live_b.name].get("accounts", []))
+            assert len(query(url)) == 5, query(url)
+            assert request(url, "/api/scan_status")["unmatched_ai_count"] == 3
+            assert live_a.name in query(url, account=acct_a) and live_a.name not in query(url, account=acct_b)
+            assert live_b.name in query(url, account=acct_b) and live_b.name in query(url, account=acct_a)
+            print("PASS warm SQLite multi-account snapshot + dual-root simultaneous ImageWatcher")
+
+            # Deleting single-account fav while unified library is open must keep shared entries.
+            preview_a = request(url, "/api/library_delete_preview", {"path": str(pic_a)})
+            assert preview_a["ok"] and preview_a["index"] == 0 and preview_a["shared"] >= 1, preview_a
+
+            # Permission-denied isolation: chmod 000 Acct B does NOT break watching Acct A or wipe Acct B records.
+            live_a2_md5 = "12121212121212121212121212121212"
+            live_a2 = pic_a / "2026-08/Ori" / f"{live_a2_md5}.png"
+            with unreadable_qq_directory(home, pic_b):
+                png(live_a2, {"Software": "NovelAI", "Description": "live watch a while b denied"})
+                wait_for(lambda: live_a2.name in query(url))
+                cur_after_deny = query(url)
+                assert {unique_a.name, unique_b.name, shared_ori_b.name, live_a.name, live_b.name, live_a2.name} == set(cur_after_deny), cur_after_deny
+
+            log_text = (runtime / "运行日志.log").read_text(encoding="utf-8")
+            assert "[ERROR]" not in log_text, log_text
+            for secret in (USER, ACCOUNT, FIRST, SECOND, *GROUPS, *NAMES, acct_a, acct_b):
+                assert secret not in log_text, secret
+            print("PASS per-root permission-denied ImageWatcher isolation and log redaction")
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     test_discovery(binary)
     if sys.argv[2:] != ["--discovery-only"]:
         test(binary)
         test_timeline_and_watcher_guard(binary)
+        test_multi_account_unified_library(binary)

@@ -31,6 +31,7 @@ namespace TiefseeFilterApp
                 date_from = GetBodyStr(body, "date_from", "").Trim(),
                 date_to = GetBodyStr(body, "date_to", "").Trim(),
                 group = GetBodyStr(body, "group", "").Trim(),
+                account = GetBodyStr(body, "account", "").Trim(),
                 subdir = GetBodyStr(body, "subdir", "").Trim().Trim(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
             };
             spec.similar_to = GetBodyInt(body, "similar_to", -1);
@@ -192,15 +193,23 @@ namespace TiefseeFilterApp
             string familyPrefix = family.Length > 1 && family.EndsWith("*") ? family.Substring(0, family.Length - 1) : null;
             // 子文件夹筛选（v2.2）：相对当前图库目录
             string subdir = (spec.subdir ?? "").Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar), subRoot = null;
-            if (subdir.Length > 0) { string cur; lock (_stateLock) { cur = _currentFolder ?? ""; } if (cur.Length > 0) subRoot = DirectoryPrefix(cur); }
+            if (subdir.Length > 0) { string cur; int rootCount; lock (_stateLock) { cur = _currentFolder ?? ""; rootCount = _currentRoots.Count; } if (rootCount <= 1 && cur.Length > 0 && Path.IsPathRooted(cur)) subRoot = DirectoryPrefix(cur); }
             var qqTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var favSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             List<QqFavorite> favSnap;
             List<ImageRecord> snapshot;
+            List<AccountDescriptor> accountSnap;
             lock (_stateLock)
             {
                 favSnap = _config.fav_qqs != null ? new List<QqFavorite>(_config.fav_qqs) : new List<QqFavorite>();
                 snapshot = new List<ImageRecord>(_records);
+                accountSnap = new List<AccountDescriptor>(_currentAccounts);
+            }
+            string accountFilterId = spec.account ?? "";
+            if (accountFilterId.Length > 0 && !accountSnap.Any(a => string.Equals(a.Id, accountFilterId, StringComparison.OrdinalIgnoreCase)))
+            {
+                var byLabel = accountSnap.FirstOrDefault(a => string.Equals(a.Label, accountFilterId, StringComparison.OrdinalIgnoreCase));
+                if (byLabel != null) accountFilterId = byLabel.Id;
             }
             foreach (var f in favSnap) if (f != null && !string.IsNullOrEmpty(f.qq)) favSet.Add(f.qq);
 
@@ -263,6 +272,7 @@ namespace TiefseeFilterApp
                 if (origin == "ori" && r.origin_tag != "ori") continue;
                 if (origin == "thumb" && r.origin_tag != "thumb") continue;
                 if (origin == "other" && !string.IsNullOrEmpty(r.origin_tag)) continue;
+                if (accountFilterId.Length > 0 && !RecordHasAccount(r, accountFilterId)) continue;
                 if (subRoot != null && !InSubdir(r.path, subRoot, subdir)) continue;
                 if (model.Length > 0)
                 {
@@ -445,13 +455,19 @@ namespace TiefseeFilterApp
             var starSnap = GetStarKeysSnapshot();
             var starTimes = spec.sort == "star_new" || spec.sort == "star_old" ? GetStarTimesSnapshot(true) : null; // 按星标排序时带上加星标的日期（网格按它分组）
             var epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            Dictionary<string, string> acctLabels;
+            lock (_stateLock)
+            {
+                acctLabels = new Dictionary<string, string>(_currentAccounts.Count, StringComparer.OrdinalIgnoreCase);
+                foreach (var a in _currentAccounts) if (!string.IsNullOrEmpty(a.Id) && !acctLabels.ContainsKey(a.Id)) acctLabels[a.Id] = a.Label;
+            }
             lock (_srcLock)
             {
                 EnsureDirectoriesLoadedLocked();
                 for (int i = start; i < end; i++)
                 {
                     var r = matched[i];
-                    var item = ItemJsonLocked(r, starSnap);
+                    var item = ItemJsonLocked(r, starSnap, acctLabels);
                     int sd;
                     if (simDist != null && simDist.TryGetValue(r, out sd))
                     {
@@ -484,24 +500,34 @@ namespace TiefseeFilterApp
         }
 
         /// <summary>列表里一张图的 JSON（调用方需持有 _srcLock 并已 EnsureSourcesLoadedLocked）。拖入查看的临时记录也用它。</summary>
-        private static Dictionary<string, object> ItemJsonLocked(ImageRecord r, HashSet<string> starSnap)
+        private static Dictionary<string, object> ItemJsonLocked(ImageRecord r, HashSet<string> starSnap, Dictionary<string, string> acctLabels = null)
         {
-            var d = ItemJsonCoreLocked(r, starSnap);
+            var d = ItemJsonCoreLocked(r, starSnap, acctLabels);
             if (r.source == "none" && IsTomatoRecord(r)) d["tomato"] = true; // 小番茄混淆图（显示还原后的样子）
             if (IsAnimRecord(r)) d["anim"] = r.anim == 'w' ? "webp" : "gif"; // 动图：卡片上标「动图」
             return d;
         }
 
-        private static Dictionary<string, object> ItemJsonCoreLocked(ImageRecord r, HashSet<string> starSnap)
+        private static Dictionary<string, object> ItemJsonCoreLocked(ImageRecord r, HashSet<string> starSnap, Dictionary<string, string> acctLabels = null)
         {
             long displayTicks = DisplayTimeOf(r);
             long safeDisplayTicks = ClampUtcTicks(displayTicks);
+            var accts = RecordAccountIds(r);
+            var labels = new List<string>(accts.Count);
+            foreach (string aid in accts)
+            {
+                if (acctLabels != null && acctLabels.TryGetValue(aid, out string lbl) && !string.IsNullOrEmpty(lbl)) labels.Add(lbl);
+                else labels.Add(aid);
+            }
+            string primaryLabel = labels.Count > 0 ? labels[0] : "";
             return new Dictionary<string, object>
             {
                 { "id", r.id }, { "name", r.name }, { "path", r.path },
                 { "source", r.source }, { "model", r.model }, { "family", ModelFamilyOf(r) }, { "sender_qq", r.sender_qq },
                 { "sender_name", r.sender_name ?? "" }, { "source_kind", r.source_kind ?? "" },
                 { "group_name", r.group_id != -1 ? GroupNameLocked(r.group_id) : "" },
+                { "account", r.account ?? "" }, { "account_label", primaryLabel },
+                { "accounts", accts }, { "account_labels", labels },
                 // 列表只带提示词开头一小段（悬停提示 / 有无判断用），完整文本由 /api/prompt_detail 按需取（审查 P6：每页 500 张时以前要传好几 MB）
                 { "origin_tag", r.origin_tag }, { "prompt", PromptPreview(r.prompt) }, { "prompt_len", (r.prompt ?? "").Length },
                 { "mtime", r.mtime.ToString() }, { "file_mtime", r.mtime.ToString() }, { "display_time", displayTicks.ToString() }, { "size", r.size },
@@ -533,9 +559,9 @@ namespace TiefseeFilterApp
         /// </summary>
         private static Dictionary<string, object> GetSubdirFacets(List<ImageRecord> snapshot)
         {
-            string cur; bool isQq;
-            lock (_stateLock) { cur = _currentFolder ?? ""; isQq = _isQqLibrary; }
-            if (isQq || cur.Length == 0) return null;
+            string cur; bool isQq; int rootCount0;
+            lock (_stateLock) { cur = _currentFolder ?? ""; isQq = _isQqLibrary; rootCount0 = _currentRoots.Count; }
+            if (isQq || rootCount0 > 1 || cur.Length == 0 || !Path.IsPathRooted(cur)) return null;
             string rootPrefix = DirectoryPrefix(cur);
             var direct = new Dictionary<string, int>(PathComparer);
             int rootCount = 0, total = 0;
@@ -641,9 +667,59 @@ namespace TiefseeFilterApp
             {
                 { "models", models }, { "families", families }, { "unknown_model", unknown }, { "starred", starred },
                 { "groups", GetGroupFacets(snapshot) },
+                { "accounts", GetAccountFacets(snapshot) },
                 { "subdirs", GetSubdirFacets(snapshot) },
                 { "origins", new Dictionary<string, object> { { "ori", ori }, { "thumb", thumb }, { "other", other } } }
             };
+        }
+
+        private static Dictionary<string, object> GetAccountFacets(List<ImageRecord> snapshot)
+        {
+            List<AccountDescriptor> acctSnap;
+            lock (_stateLock) { acctSnap = new List<AccountDescriptor>(_currentAccounts); }
+            var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var order = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var labels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var roots = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < acctSnap.Count; i++)
+            {
+                var a = acctSnap[i];
+                if (a == null || string.IsNullOrEmpty(a.Id)) continue;
+                if (!order.ContainsKey(a.Id))
+                {
+                    order[a.Id] = i;
+                    counts[a.Id] = 0;
+                    labels[a.Id] = string.IsNullOrEmpty(a.Label) ? a.Id : a.Label;
+                    roots[a.Id] = a.Root ?? "";
+                }
+            }
+            var seenInRec = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in snapshot)
+            {
+                if (r == null) continue;
+                seenInRec.Clear();
+                ForEachRecordAccount(r, aid =>
+                {
+                    if (!seenInRec.Add(aid)) return;
+                    counts.TryGetValue(aid, out int c);
+                    counts[aid] = c + 1;
+                    if (!labels.ContainsKey(aid))
+                    {
+                        order[aid] = order.Count;
+                        labels[aid] = aid;
+                        roots[aid] = "";
+                    }
+                });
+            }
+            var items = counts.Keys
+                .OrderByDescending(k => counts[k])
+                .ThenBy(k => order[k])
+                .Select(k => (object)new Dictionary<string, object>
+                {
+                    { "id", k }, { "label", labels[k] }, { "root", roots[k] }, { "count", counts[k] }
+                })
+                .ToList();
+            return new Dictionary<string, object> { { "items", items } };
         }
 
         /// <summary>按群统计当前图片（一张图在几个群出现过就各算一次），另附「来源未知」数。</summary>

@@ -24,7 +24,7 @@ namespace TiefseeFilterApp
     {
         // === 扫描、无损去重与筛选 ===
 #if MACOS
-        private static void StartScan(string folder, bool recursive, bool enableStealth, bool fastAlphaOnly, bool dedupeOriThumb, bool aiOnly = false, bool allowSnapshot = false)
+        private static void StartScan(string folder, bool recursive, bool enableStealth, bool fastAlphaOnly, bool dedupeOriThumb, bool aiOnly = false, bool allowSnapshot = false, List<string> roots = null, string libraryKind = "")
 #else
         private static void StartScan(string folder, bool recursive, bool enableStealth, bool fastAlphaOnly, bool dedupeOriThumb, bool aiOnly = false)
 #endif
@@ -34,16 +34,38 @@ namespace TiefseeFilterApp
             WarmLibrary restore = null, stashed = null;
             CancelSimIndex(); CancelAnimIndex(); // 先让后台的相似图索引 / 动图识别停下，扫完再接着做
             _animCount = 0; _animDone = 0; _animTotal = 0; Interlocked.Increment(ref _animVersion); // 换图库：动图张数等识别完再显示
+#if MACOS
+            var effectiveRoots = NormalizeDistinctRoots(roots);
+            if (effectiveRoots.Count == 0 && !string.IsNullOrEmpty(folder) && Path.IsPathRooted(folder))
+                effectiveRoots.Add(NormDir(folder));
+            string effectiveKind = (libraryKind ?? "").Trim();
+            if (effectiveKind.Length == 0 && (string.Equals(folder, AllQqAccountsKey, StringComparison.Ordinal) || effectiveRoots.Count > 1))
+                effectiveKind = "qq_all";
+            string effectiveFolder = (effectiveRoots.Count == 1 && !string.Equals(effectiveKind, "qq_all", StringComparison.OrdinalIgnoreCase))
+                ? effectiveRoots[0]
+                : (string.IsNullOrWhiteSpace(folder) ? AllQqAccountsKey : folder.Trim());
+            var effectiveAccounts = effectiveRoots.Select(ResolveAccountDescriptorForRoot).ToList();
+            folder = effectiveFolder;
+#endif
             lock (_stateLock)
             {
                 _scanToken++; token = _scanToken;
                 sameFolder = !string.IsNullOrEmpty(_currentFolder) && !string.IsNullOrEmpty(folder) &&
-                    string.Equals(TrimDirectoryEnd(_currentFolder.Trim()), TrimDirectoryEnd(folder.Trim()), PathComparison);
+                    string.Equals(TrimDirectoryEnd(_currentFolder.Trim()), TrimDirectoryEnd(folder.Trim()), PathComparison)
+#if MACOS
+                    && SameRoots(_currentRoots, effectiveRoots)
+#endif
+                    ;
                 // v3.4：切换图库时把刚才那个图库整理好的结果留在内存里 10 分钟；切回来直接显示，再在后台和文件夹对账
-                bool sameAsCurrent = SameLibrarySettings(_currentFolder, _currentRecursive, _currentStealth, _currentFastAlpha, _currentDedupe, _currentAiOnly, folder, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly);
+                bool sameAsCurrent = SameLibrarySettings(_currentFolder, _currentRecursive, _currentStealth, _currentFastAlpha, _currentDedupe, _currentAiOnly, folder, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly)
+#if MACOS
+                    && SameRoots(_currentRoots, effectiveRoots) && string.Equals(_currentLibraryKind, effectiveKind, StringComparison.OrdinalIgnoreCase)
+#endif
+                    ;
                 var w = _warm;
 #if MACOS
-                if (!sameFolder && !sameAsCurrent && w != null && SameLibrarySettings(w.Folder, w.Recursive, w.Stealth, w.FastAlpha, w.Dedupe, w.AiOnly, folder, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly)) restore = w;
+                if (!sameFolder && !sameAsCurrent && w != null && SameLibrarySettings(w.Folder, w.Recursive, w.Stealth, w.FastAlpha, w.Dedupe, w.AiOnly, folder, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly)
+                    && SameRoots(w.Roots, effectiveRoots) && string.Equals(w.Kind, effectiveKind, StringComparison.OrdinalIgnoreCase)) restore = w;
 #else
                 if (!sameAsCurrent && w != null && SameLibrarySettings(w.Folder, w.Recursive, w.Stealth, w.FastAlpha, w.Dedupe, w.AiOnly, folder, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly)) restore = w;
 #endif
@@ -58,6 +80,9 @@ namespace TiefseeFilterApp
                         stashed = new WarmLibrary
                         {
                             Folder = _currentFolder, Recursive = _currentRecursive, Stealth = _currentStealth, FastAlpha = _currentFastAlpha, Dedupe = _currentDedupe, AiOnly = _currentAiOnly,
+#if MACOS
+                            Roots = new List<string>(_currentRoots), Kind = _currentLibraryKind, Accounts = new List<AccountDescriptor>(_currentAccounts),
+#endif
                             Records = _records, ById = _recordsById, Known = _knownPaths, ByPath = _recByPath, ByMd5 = _recByMd5, Deduped = _dedupedCount, TotalFiles = _total, SavedAt = DateTime.UtcNow
                         };
                         _warm = stashed;
@@ -65,6 +90,11 @@ namespace TiefseeFilterApp
                     else if (restore != null) _warm = null;
                 }
                 _currentFolder = folder; _currentRecursive = recursive;
+#if MACOS
+                _currentRoots = effectiveRoots;
+                _currentLibraryKind = effectiveKind;
+                _currentAccounts = effectiveAccounts;
+#endif
                 _currentStealth = enableStealth; _currentFastAlpha = fastAlphaOnly; _currentDedupe = dedupeOriThumb; _currentAiOnly = aiOnly;
                 _total = 0; _done = 0; _scanError = "";
                 ResetRecordIndexLocked();
@@ -103,7 +133,7 @@ namespace TiefseeFilterApp
                 ScheduleSimIndex(15000);
                 ScheduleAnimIndex(3000);
 #if MACOS
-                ThreadPool.QueueUserWorkItem(delegate { VerifyRestoredLibraryMac(token, folder, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly); });
+                ThreadPool.QueueUserWorkItem(delegate { VerifyRestoredLibraryMac(token, folder, effectiveRoots, effectiveAccounts, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly); });
 #else
                 ThreadPool.QueueUserWorkItem(delegate { VerifyRestoredLibrary(token, folder, recursive); });
 #endif
@@ -111,13 +141,13 @@ namespace TiefseeFilterApp
 #if MACOS
             else if (allowSnapshot && !sameFolder)
             {
-                new Thread(() => RunSnapshotOrScanMac(token, folder, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly))
+                new Thread(() => RunSnapshotOrScanMac(token, folder, effectiveRoots, effectiveAccounts, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly))
                 {
                     IsBackground = true,
                     Name = "SnapshotScan"
                 }.Start();
             }
-            else ThreadPool.QueueUserWorkItem(delegate { RunScanMac(token, folder, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly); });
+            else ThreadPool.QueueUserWorkItem(delegate { RunScanMac(token, folder, effectiveRoots, effectiveAccounts, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly); });
 #else
             else ThreadPool.QueueUserWorkItem(delegate { RunScan(token, folder, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly); });
 #endif
@@ -127,6 +157,9 @@ namespace TiefseeFilterApp
         private sealed class WarmLibrary
         {
             public string Folder; public bool Recursive, Stealth, FastAlpha, Dedupe, AiOnly;
+#if MACOS
+            public List<string> Roots; public string Kind; public List<AccountDescriptor> Accounts;
+#endif
             public List<ImageRecord> Records; public Dictionary<int, ImageRecord> ById; public HashSet<string> Known;
             public Dictionary<string, ImageRecord> ByPath, ByMd5; public int Deduped, TotalFiles; public DateTime SavedAt;
         }
@@ -134,6 +167,15 @@ namespace TiefseeFilterApp
         private static System.Threading.Timer _warmTimer;
         private const int WarmKeepMinutes = 10;
         private static int _warmKeepSecondsOverride = 0; // 测试用：--warm-seconds=N
+
+        private static bool SameRoots(IReadOnlyList<string> r1, IReadOnlyList<string> r2)
+        {
+            int c1 = r1?.Count ?? 0, c2 = r2?.Count ?? 0;
+            if (c1 != c2) return false;
+            for (int i = 0; i < c1; i++)
+                if (!string.Equals(TrimDirectoryEnd(r1[i]), TrimDirectoryEnd(r2[i]), PathComparison)) return false;
+            return true;
+        }
 
         private static bool SameLibrarySettings(string f1, bool r1, bool s1, bool a1, bool d1, bool ai1, string f2, bool r2, bool s2, bool a2, bool d2, bool ai2)
         {
@@ -161,8 +203,16 @@ namespace TiefseeFilterApp
             {
                 var w = _warm;
                 if (w == null) return;
-                string a = DirectoryPrefix(w.Folder.Trim()), b = DirectoryPrefix((folder ?? "").Trim());
-                if (a.StartsWith(b, PathComparison) || b.StartsWith(a, PathComparison)) _warm = null;
+                string b = DirectoryPrefix((folder ?? "").Trim());
+                string a = DirectoryPrefix((w.Folder ?? "").Trim());
+                if (a.StartsWith(b, PathComparison) || b.StartsWith(a, PathComparison)) { _warm = null; return; }
+#if MACOS
+                if (w.Roots != null && w.Roots.Any(r =>
+                {
+                    string rp = DirectoryPrefix((r ?? "").Trim());
+                    return rp.StartsWith(b, PathComparison) || b.StartsWith(rp, PathComparison);
+                })) _warm = null;
+#endif
             }
         }
 
@@ -171,7 +221,7 @@ namespace TiefseeFilterApp
         /// 顺便按最新的来源档案刷新发送者（不在这个图库时可能导入过新的聊天记录）。
         /// </summary>
 #if MACOS
-        private static void VerifyRestoredLibraryMac(int token, string folder, bool recursive, bool enableStealth, bool fastAlphaOnly, bool dedupeOriThumb, bool aiOnly)
+        private static void VerifyRestoredLibraryMac(int token, string folder, List<string> roots, List<AccountDescriptor> accounts, bool recursive, bool enableStealth, bool fastAlphaOnly, bool dedupeOriThumb, bool aiOnly)
         {
             try
             {
@@ -179,8 +229,8 @@ namespace TiefseeFilterApp
                 lock (_stateLock) { if (token != _scanToken) return; snapshot = new List<ImageRecord>(_records); }
                 ApplySourceArchive(snapshot, true);
                 lock (_stateLock) { if (token != _scanToken) return; RecountStatsLocked(); _dataVersion++; }
-                UpdateImageWatcher(folder, recursive, _config.auto_watch_images);
-                ReconcileFolderFilesMac(token, folder, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly, false);
+                UpdateImageWatchers(roots, recursive, _config.auto_watch_images);
+                ReconcileRootsMac(token, folder, roots, accounts, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly, false);
             }
             catch (Exception ex)
             {
@@ -706,7 +756,8 @@ namespace TiefseeFilterApp
 
         private static List<ImageRecord> BuildFinalRecordsMac(
             List<CacheEntry> entries, List<ImageRecord> extraTransient,
-            string folder, bool dedupeOriThumb, bool aiOnly, out int deduped)
+            List<string> roots, List<AccountDescriptor> accounts,
+            bool dedupeOriThumb, bool aiOnly, bool recursive, out int deduped)
         {
             int entryCount = entries != null ? entries.Count : 0;
             int extraCount = extraTransient != null ? extraTransient.Count : 0;
@@ -716,16 +767,28 @@ namespace TiefseeFilterApp
                 Parallel.ForEach(Partitioner.Create(0, entryCount, 256), range =>
                 {
                     for (int i = range.Item1; i < range.Item2; i++)
-                        raw[i] = NewRecordFromCacheEntry(entries[i]);
+                    {
+                        var rec = NewRecordFromCacheEntry(entries[i]);
+                        InitRecordAccount(rec, accounts);
+                        raw[i] = rec;
+                    }
                 });
             }
             else
             {
                 for (int i = 0; i < entryCount; i++)
-                    raw[i] = NewRecordFromCacheEntry(entries[i]);
+                {
+                    var rec = NewRecordFromCacheEntry(entries[i]);
+                    InitRecordAccount(rec, accounts);
+                    raw[i] = rec;
+                }
             }
             for (int i = 0; i < extraCount; i++)
-                raw[entryCount + i] = extraTransient[i];
+            {
+                var rec = extraTransient[i];
+                InitRecordAccount(rec, accounts);
+                raw[entryCount + i] = rec;
+            }
 
             deduped = 0;
             List<ImageRecord> finalList;
@@ -737,7 +800,9 @@ namespace TiefseeFilterApp
             }
             if (aiOnly)
                 finalList = finalList.Where(r => r != null && !string.Equals(r.source, "none", StringComparison.Ordinal)).ToList();
-            ApplyQqMapSubset(folder, finalList);
+            if (aiOnly && dedupeOriThumb && accounts != null && accounts.Count > 1)
+                SqlitePopulateCrossAccountTagsMac(finalList, accounts, recursive);
+            ApplyQqMapSubset(roots, finalList);
             ApplySourceArchive(finalList, true);
             return finalList;
         }
@@ -772,19 +837,19 @@ namespace TiefseeFilterApp
             }
         }
 
-        private static void RunSnapshotOrScanMac(int token, string folder, bool recursive, bool enableStealth, bool fastAlphaOnly, bool dedupeOriThumb, bool aiOnly)
+        private static void RunSnapshotOrScanMac(int token, string folder, List<string> roots, List<AccountDescriptor> accounts, bool recursive, bool enableStealth, bool fastAlphaOnly, bool dedupeOriThumb, bool aiOnly)
         {
             try
             {
                 var sw = Stopwatch.StartNew();
-                if (!SqliteTryLoadSnapshotForFolder(folder, recursive, aiOnly, out var entries))
+                if (!SqliteTryLoadSnapshotForRoots(roots, recursive, aiOnly, out var entries))
                 {
-                    RunScanMac(token, folder, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly);
+                    RunScanMac(token, folder, roots, accounts, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly);
                     return;
                 }
                 if (token != _scanToken) return;
 
-                var finalList = BuildFinalRecordsMac(entries, null, folder, dedupeOriThumb, aiOnly, out int deduped);
+                var finalList = BuildFinalRecordsMac(entries, null, roots, accounts, dedupeOriThumb, aiOnly, recursive, out int deduped);
                 var byId = new Dictionary<int, ImageRecord>(finalList.Count);
                 lock (_stateLock)
                 {
@@ -799,8 +864,8 @@ namespace TiefseeFilterApp
                 entries = null;
                 LogInfo(string.Format("快速载入缓存快照 {0}：结果 {1} 张，耗时 {2} ms，开始后台对账",
                     folder, finalList.Count, sw.ElapsedMilliseconds));
-                UpdateImageWatcher(folder, recursive, _config.auto_watch_images);
-                ReconcileFolderFilesMac(token, folder, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly, false);
+                UpdateImageWatchers(roots, recursive, _config.auto_watch_images);
+                ReconcileRootsMac(token, folder, roots, accounts, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly, false);
             }
             catch (Exception ex)
             {
@@ -816,14 +881,14 @@ namespace TiefseeFilterApp
             }
         }
 
-        private static void RunScanMac(int token, string folder, bool recursive, bool enableStealth, bool fastAlphaOnly, bool dedupeOriThumb, bool aiOnly)
+        private static void RunScanMac(int token, string folder, List<string> roots, List<AccountDescriptor> accounts, bool recursive, bool enableStealth, bool fastAlphaOnly, bool dedupeOriThumb, bool aiOnly)
         {
             if (token == _scanToken && _running)
-                UpdateImageWatcher(folder, recursive, _config.auto_watch_images);
-            ReconcileFolderFilesMac(token, folder, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly, true);
+                UpdateImageWatchers(roots, recursive, _config.auto_watch_images);
+            ReconcileRootsMac(token, folder, roots, accounts, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly, true);
         }
 
-        private static void ReconcileFolderFilesMac(int token, string folder, bool recursive, bool enableStealth, bool fastAlphaOnly, bool dedupeOriThumb, bool aiOnly, bool isInitialScan)
+        private static void ReconcileRootsMac(int token, string folder, List<string> roots, List<AccountDescriptor> accounts, bool recursive, bool enableStealth, bool fastAlphaOnly, bool dedupeOriThumb, bool aiOnly, bool isInitialScan)
         {
             var scanWatch = Stopwatch.StartNew();
             try
@@ -844,28 +909,15 @@ namespace TiefseeFilterApp
                     }
                 }
 
-                bool enumPermissionDenied;
-                var dirs = EnumerateDirsMac(folder, recursive, out enumPermissionDenied);
-                if (token != _scanToken) return;
-
-                var existingDirs = new HashSet<string>(dirs.Count, PathComparer);
-                var nonLeafDirs = new HashSet<string>(PathComparer);
-                foreach (var d in dirs)
-                {
-                    string norm = NormalizeTrimmedDirMac(d.FullPath);
-                    existingDirs.Add(norm);
-                    if (!d.IsLeaf) nonLeafDirs.Add(norm);
-                }
-
                 int targetCacheVer = GetTargetCacheVer(enableStealth, fastAlphaOnly);
                 var toParse = new List<DiskFileEntry>();
                 var oldAiHits = new Dictionary<int, CacheEntry>();
                 var deletedPaths = new List<string>();
-                var nonLeafSeen = new HashSet<string>(PathComparer);
+                var scannedRoots = new List<string>();
                 bool anyVisibleDelta = false;
                 int cacheHits = 0;
                 int totalFiles = 0;
-                int fileDenied = 0;
+                int deniedRoots = 0;
 
                 var opts = new EnumerationOptions
                 {
@@ -878,33 +930,70 @@ namespace TiefseeFilterApp
                 var enumPo = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(4, Math.Max(2, Environment.ProcessorCount)) };
                 var batchResults = new List<(string DirPath, bool IsLeaf, List<DiskFileEntry> Files)>(dirBatchSize);
 
-                for (int start = 0; start < dirs.Count; start += dirBatchSize)
+                foreach (string root in roots)
                 {
                     if (token != _scanToken) return;
-                    int count = Math.Min(dirBatchSize, dirs.Count - start);
-                    var enumerated = new List<DiskFileEntry>[count];
-                    Parallel.For(0, count, enumPo, j =>
+                    if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) continue;
+
+                    bool enumPermissionDenied;
+                    var dirs = EnumerateDirsMac(root, recursive, out enumPermissionDenied);
+                    if (token != _scanToken) return;
+
+                    var existingDirs = new HashSet<string>(dirs.Count, PathComparer);
+                    var nonLeafDirs = new HashSet<string>(PathComparer);
+                    foreach (var d in dirs)
                     {
-                        enumerated[j] = EnumerateSingleDirMac(dirs[start + j].FullPath, opts, ref fileDenied);
-                    });
-                    batchResults.Clear();
-                    for (int j = 0; j < count; j++)
-                    {
-                        var list = enumerated[j];
-                        totalFiles += list.Count;
-                        batchResults.Add((dirs[start + j].FullPath, dirs[start + j].IsLeaf, list));
+                        string norm = NormalizeTrimmedDirMac(d.FullPath);
+                        existingDirs.Add(norm);
+                        if (!d.IsLeaf) nonLeafDirs.Add(norm);
                     }
-                    SqliteDiffDirectoryBatch(recursive, batchResults, targetCacheVer, CurrentModelVer, aiOnly,
-                        toParse, oldAiHits, deletedPaths, nonLeafSeen, ref anyVisibleDelta, ref cacheHits);
+
+                    var nonLeafSeen = new HashSet<string>(PathComparer);
+                    int rootFiles = 0;
+                    int fileDenied = 0;
+
+                    for (int start = 0; start < dirs.Count; start += dirBatchSize)
+                    {
+                        if (token != _scanToken) return;
+                        int count = Math.Min(dirBatchSize, dirs.Count - start);
+                        var enumerated = new List<DiskFileEntry>[count];
+                        Parallel.For(0, count, enumPo, j =>
+                        {
+                            enumerated[j] = EnumerateSingleDirMac(dirs[start + j].FullPath, opts, ref fileDenied);
+                        });
+                        batchResults.Clear();
+                        for (int j = 0; j < count; j++)
+                        {
+                            var list = enumerated[j];
+                            rootFiles += list.Count;
+                            totalFiles += list.Count;
+                            batchResults.Add((dirs[start + j].FullPath, dirs[start + j].IsLeaf, list));
+                        }
+                        SqliteDiffDirectoryBatch(recursive, batchResults, targetCacheVer, CurrentModelVer, aiOnly,
+                            toParse, oldAiHits, deletedPaths, nonLeafSeen, ref anyVisibleDelta, ref cacheHits);
+                    }
+                    batchResults.Clear();
+                    if (fileDenied > 0) enumPermissionDenied = true;
+                    if (token != _scanToken) return;
+
+                    if (rootFiles == 0 && enumPermissionDenied)
+                    {
+                        HandleWatchPermissionDenied(root, "目录枚举无权限");
+                        deniedRoots++;
+                    }
+                    else
+                    {
+                        if (recursive && !enumPermissionDenied)
+                            SqliteCollectDeletedRecursivePaths(root, existingDirs, nonLeafDirs, nonLeafSeen, aiOnly, deletedPaths, ref anyVisibleDelta);
+                        if (!enumPermissionDenied)
+                            scannedRoots.Add(root);
+                    }
                 }
-                batchResults.Clear();
-                if (fileDenied > 0) enumPermissionDenied = true;
                 long enumMs = scanWatch.ElapsedMilliseconds;
                 if (token != _scanToken) return;
 
-                if (totalFiles == 0 && enumPermissionDenied)
+                if (totalFiles == 0 && deniedRoots > 0 && deniedRoots == roots.Count)
                 {
-                    HandleWatchPermissionDenied(folder, "目录枚举无权限");
                     lock (_stateLock)
                     {
                         if (token != _scanToken) return;
@@ -915,10 +1004,6 @@ namespace TiefseeFilterApp
                     return;
                 }
 
-                if (recursive && !enumPermissionDenied)
-                    SqliteCollectDeletedRecursivePaths(folder, existingDirs, nonLeafDirs, nonLeafSeen, aiOnly, deletedPaths, ref anyVisibleDelta);
-
-                dirs = null; existingDirs = null; nonLeafDirs = null; nonLeafSeen = null;
                 if (isInitialScan)
                 {
                     lock (_stateLock) { if (token != _scanToken) return; _total = totalFiles; }
@@ -929,7 +1014,7 @@ namespace TiefseeFilterApp
 
                 if (isInitialScan && cacheHits > 0) Interlocked.Add(ref _done, cacheHits);
                 int deletedCount = 0;
-                if (!enumPermissionDenied && deletedPaths.Count > 0) deletedCount = SqliteDeletePaths(deletedPaths);
+                if (deletedPaths.Count > 0) deletedCount = SqliteDeletePaths(deletedPaths);
                 deletedPaths = null;
 
                 var pendingCheckpoint = new List<CacheEntry>();
@@ -999,14 +1084,15 @@ namespace TiefseeFilterApp
                 if (leftover != null) SqliteUpsertEntries(leftover);
                 if (token != _scanToken) return;
                 toParse = null; oldAiHits = null;
+                if (scannedRoots.Count > 0) SqliteMarkRootsScanned(scannedRoots);
 
-                bool needRebuild = isInitialScan || anyVisibleDelta || parsedVisibleCount > 0 || !transientReadFailed.IsEmpty;
+                bool needRebuild = isInitialScan || anyVisibleDelta || parsedVisibleCount > 0 || !transientReadFailed.IsEmpty || deletedCount > 0;
                 int resultCount;
                 int deduped = 0;
                 if (needRebuild)
                 {
-                    var entries = SqliteQueryEntriesForFolder(folder, recursive, aiOnly);
-                    var finalList = BuildFinalRecordsMac(entries, transientReadFailed.IsEmpty ? null : transientReadFailed.ToList(), folder, dedupeOriThumb, aiOnly, out deduped);
+                    var entries = SqliteQueryEntriesForRoots(roots, recursive, aiOnly);
+                    var finalList = BuildFinalRecordsMac(entries, transientReadFailed.IsEmpty ? null : transientReadFailed.ToList(), roots, accounts, dedupeOriThumb, aiOnly, recursive, out deduped);
                     var byId = new Dictionary<int, ImageRecord>(finalList.Count);
                     lock (_stateLock)
                     {
@@ -1312,7 +1398,10 @@ namespace TiefseeFilterApp
                 if (IsUnmatchedAiRecord(r)) unmatched++;
             }
             _stats = stats; _qqCounts = qqCounts; _unmatchedAiCount = unmatched;
-            _isQqLibrary = IsQqLibraryFolder(_currentFolder) || (_records.Count > 0 && ntqq * 10 >= _records.Count * 3);
+            _isQqLibrary = string.Equals(_currentLibraryKind, "qq_all", StringComparison.OrdinalIgnoreCase)
+                || _currentRoots.Any(IsQqLibraryFolder)
+                || IsQqLibraryFolder(_currentFolder)
+                || (_records.Count > 0 && ntqq * 10 >= _records.Count * 3);
         }
 
         // 当前图库是不是 QQ 缓存图（2026-12-03）：路径在 QQ 的 nt_qq 目录下，或三成以上的图在 Ori / Thumb 目录里、文件名是 QQ 的 32 位编码。

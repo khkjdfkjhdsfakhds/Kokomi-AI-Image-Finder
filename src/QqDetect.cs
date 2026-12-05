@@ -128,13 +128,24 @@ namespace TiefseeFilterApp
 #endif
             // ④ 上次用过的图库在 QQ 目录里
             if (!string.IsNullOrEmpty(_config.last_folder)) AddCandidate(_config.last_folder, "上次用过的图库");
-            foreach (var fav in FolderFavsSnapshot()) AddCandidate(fav.path, "收藏的图库");
+            if (_config.last_roots != null)
+                foreach (string r in _config.last_roots)
+                    if (!string.IsNullOrEmpty(r)) AddCandidate(r, "上次用过的图库");
+            foreach (var fav in FolderFavsSnapshot())
+            {
+                AddCandidate(fav.path, "收藏的图库");
+                if (fav.roots != null)
+                    foreach (string r in fav.roots)
+                        if (!string.IsNullOrEmpty(r)) AddCandidate(r, "收藏的图库");
+            }
 #if !MACOS
             // ⑤ 都没找到：各个本地磁盘浅层搜索「Tencent Files」（最多 3 层、最多 5 秒）
             if (roots.Count == 0) SearchDrivesForTencentFiles(AddCandidate, 5000);
 #endif
 
             var list = new List<object>();
+            var allAccounts = new List<object>();
+            var unifiedRoots = new List<string>();
 #if MACOS
             var seenRealPics = new HashSet<string>(PathComparer);
             foreach (var kv in roots)
@@ -146,22 +157,70 @@ namespace TiefseeFilterApp
                     string realPic = pic;
                     try { if (Directory.Exists(pic)) realPic = TrimDirectoryEnd(NativeMethods.ResolveExistingPath(pic)); }
                     catch { realPic = TrimDirectoryEnd(pic); }
-                    if (realPic.Length == 0 || seenRealPics.Add(realPic)) accounts.Add(account);
+                    if (realPic.Length == 0 || seenRealPics.Add(realPic))
+                    {
+                        accounts.Add(account);
+                        allAccounts.Add(account);
+                        if (!string.IsNullOrEmpty(pic)) unifiedRoots.Add(NormDir(pic));
+                    }
                 }
                 if (accounts.Count > 0)
                     list.Add(new Dictionary<string, object> { { "root", kv.Key }, { "how", kv.Value }, { "accounts", accounts } });
             }
 #else
-            foreach (var kv in roots) list.Add(new Dictionary<string, object> { { "root", kv.Key }, { "how", kv.Value }, { "accounts", DescribeQqAccounts(kv.Key) } });
+            foreach (var kv in roots)
+            {
+                var accs = DescribeQqAccounts(kv.Key);
+                list.Add(new Dictionary<string, object> { { "root", kv.Key }, { "how", kv.Value }, { "accounts", accs } });
+                foreach (Dictionary<string, object> account in accs)
+                {
+                    allAccounts.Add(account);
+                    string pic = account["pic"] as string ?? "";
+                    if (!string.IsNullOrEmpty(pic)) unifiedRoots.Add(pic);
+                }
+            }
 #endif
             LogInfo("查找 QQ 数据文件夹：找到 " + roots.Count + " 个，耗时 " + sw.ElapsedMilliseconds + " ms");
-            return new Dictionary<string, object>
+            var res = new Dictionary<string, object>
             {
-                { "ok", true }, { "roots", list },
+                { "ok", true }, { "roots", list }, { "all_accounts", allAccounts },
 #if MACOS
                 { "permission_denied", permissionDenied }
 #endif
             };
+            if (unifiedRoots.Count >= 2)
+            {
+                res["unified"] = new Dictionary<string, object>
+                {
+                    { "name", AllQqAccountsKey },
+                    { "path", AllQqAccountsKey },
+                    { "kind", "qq_all" },
+                    { "roots", unifiedRoots },
+                    { "accounts", allAccounts }
+                };
+            }
+            return res;
+        }
+
+        private const string AllQqAccountsKey = "全部 QQ 账号";
+
+        private static List<string> DiscoverAllQqAccountPicRoots()
+        {
+            var detected = DetectQqData();
+            var list = new List<string>();
+            var seen = new HashSet<string>(PathComparer);
+            if (detected.TryGetValue("all_accounts", out var raw) && raw is List<object> accounts)
+            {
+                foreach (var item in accounts)
+                {
+                    if (item is IDictionary<string, object> d && d.TryGetValue("pic", out var pObj) && pObj != null)
+                    {
+                        string pic = NormDir(pObj.ToString());
+                        if (pic.Length > 0 && seen.Add(pic)) list.Add(pic);
+                    }
+                }
+            }
+            return list;
         }
 
 #if !MACOS
@@ -216,7 +275,7 @@ namespace TiefseeFilterApp
                 res.Add(new Dictionary<string, object>
                 {
                     #if MACOS
-                    { "account_label", MacQqAccountLabel(qq, nick) },
+                    { "account_label", FriendlyQqAccountLabel(qq, pic, nick) },
 #endif
                     { "qq", qq }, { "nick", nick }, { "pic", pic }, { "month_count", months.Count },
                     { "first_month", months.Count > 0 ? months[0] : "" }, { "latest_month", months.Count > 0 ? months[months.Count - 1] : "" },
@@ -341,24 +400,84 @@ namespace TiefseeFilterApp
             return new FolderFav { path = p, kind = "folder", name = name };
         }
 
+        private static List<string> NormalizeDistinctRoots(IEnumerable<string> rawRoots)
+        {
+            var res = new List<string>();
+            var seen = new HashSet<string>(PathComparer);
+            if (rawRoots == null) return res;
+            foreach (string r in rawRoots)
+            {
+                string n = NormDir(r);
+                if (n.Length > 0 && seen.Add(n)) res.Add(n);
+            }
+            return res;
+        }
+
+        private static List<string> FolderFavRoots(FolderFav fav)
+        {
+            if (fav == null) return new List<string>();
+            if (fav.roots != null && fav.roots.Count > 0) return NormalizeDistinctRoots(fav.roots);
+            if (!string.IsNullOrEmpty(fav.path) && Path.IsPathRooted(fav.path))
+                return NormalizeDistinctRoots(new[] { fav.path });
+            return new List<string>();
+        }
+
+        private static bool IsMultiRootFav(FolderFav fav)
+        {
+            return fav != null && (string.Equals(fav.kind, "qq_all", StringComparison.OrdinalIgnoreCase)
+                || (fav.roots != null && fav.roots.Count > 1)
+                || string.Equals(fav.path, AllQqAccountsKey, StringComparison.Ordinal));
+        }
+
         private static List<FolderFav> FolderFavsSnapshot()
         {
-            lock (_stateLock) { return _config.folder_favs != null ? _config.folder_favs.Where(f => f != null && !string.IsNullOrEmpty(f.path)).ToList() : new List<FolderFav>(); }
+            lock (_stateLock) { return FolderFavsSnapshotLocked(); }
         }
 
         /// <summary>新增一个收藏（同一路径已存在时不重复加）；返回新的列表。</summary>
-        private static Dictionary<string, object> AddFolderFav(string path)
+        private static Dictionary<string, object> AddFolderFav(string path, List<string> roots = null, string name = "", string kind = "")
         {
+            List<string> normRoots = NormalizeDistinctRoots(roots);
+            bool multi = string.Equals(kind, "qq_all", StringComparison.OrdinalIgnoreCase)
+                || string.Equals((path ?? "").Trim(), AllQqAccountsKey, StringComparison.Ordinal)
+                || normRoots.Count > 1;
+            if (multi)
+            {
+                if (normRoots.Count == 0) normRoots = DiscoverAllQqAccountPicRoots();
+                if (normRoots.Count == 0 || !normRoots.Any(Directory.Exists))
+                    return new Dictionary<string, object> { { "error", "未找到可用的 QQ 账号图片目录" } };
+                string favKind = string.IsNullOrEmpty(kind) ? "qq_all" : kind.Trim();
+                string favPath = string.IsNullOrWhiteSpace(path) ? AllQqAccountsKey : path.Trim();
+                string favName = string.IsNullOrWhiteSpace(name) ? AllQqAccountsKey : name.Trim();
+                if (favName.Length > 60) favName = favName.Substring(0, 60);
+                var multiFav = new FolderFav { path = favPath, name = favName, kind = favKind, qq = "", roots = normRoots };
+                lock (_stateLock)
+                {
+                    if (_config.folder_favs == null) _config.folder_favs = new List<FolderFav>();
+                    var existing = _config.folder_favs.FirstOrDefault(f => f != null &&
+                        (string.Equals(f.kind, favKind, StringComparison.OrdinalIgnoreCase) && string.Equals(f.path, favPath, PathComparison)));
+                    if (existing != null)
+                        return new Dictionary<string, object> { { "ok", true }, { "exists", true }, { "folder_favs", FolderFavsSnapshotLocked() } };
+                    if (_config.folder_favs.Count >= 100)
+                        return new Dictionary<string, object> { { "error", "已有图库最多 100 个，请先删掉一些。" } };
+                    _config.folder_favs.Add(multiFav);
+                }
+                SaveConfig();
+                return new Dictionary<string, object> { { "ok", true }, { "added", multiFav }, { "folder_favs", FolderFavsSnapshot() } };
+            }
+
             string p = (path ?? "").Trim();
+            if (p.Length == 0 && normRoots.Count == 1) p = normRoots[0];
             if (p.Length == 0 || !Path.IsPathRooted(p) || p.StartsWith("\\\\") || !Directory.Exists(p))
                 return new Dictionary<string, object> { { "error", "这个文件夹不存在：" + p } };
             var fav = BuildFolderFav(p);
+            if (!string.IsNullOrWhiteSpace(name)) fav.name = name.Trim().Length > 60 ? name.Trim().Substring(0, 60) : name.Trim();
             List<FolderFav> list;
             lock (_stateLock)
             {
                 if (_config.folder_favs == null) _config.folder_favs = new List<FolderFav>();
                 list = _config.folder_favs;
-                var same = list.FirstOrDefault(f => f != null && string.Equals((f.path ?? "").TrimEnd('\\'), fav.path.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase));
+                var same = list.FirstOrDefault(f => f != null && string.Equals((f.path ?? "").TrimEnd('\\', '/'), fav.path.TrimEnd('\\', '/'), PathComparison));
                 if (same != null) return new Dictionary<string, object> { { "ok", true }, { "exists", true }, { "folder_favs", FolderFavsSnapshotLocked() } };
                 if (list.Count >= 100) return new Dictionary<string, object> { { "error", "已有图库最多 100 个，请先删掉一些。" } };
                 list.Add(fav);
@@ -369,7 +488,18 @@ namespace TiefseeFilterApp
 
         private static List<FolderFav> FolderFavsSnapshotLocked()
         {
-            return _config.folder_favs != null ? _config.folder_favs.Where(f => f != null && !string.IsNullOrEmpty(f.path)).ToList() : new List<FolderFav>();
+            if (_config.folder_favs == null) return new List<FolderFav>();
+            return _config.folder_favs
+                .Where(f => f != null && (!string.IsNullOrEmpty(f.path) || (f.roots != null && f.roots.Count > 0)))
+                .Select(f => new FolderFav
+                {
+                    path = f.path ?? "",
+                    name = f.name ?? "",
+                    kind = string.IsNullOrEmpty(f.kind) ? "folder" : f.kind,
+                    qq = f.qq ?? "",
+                    roots = f.roots != null ? new List<string>(f.roots) : new List<string>()
+                })
+                .ToList();
         }
 
         /// <summary>保存整个收藏列表（改名 / 删除 / 排序）：只接受列表里已有的路径，名字最长 60 字。</summary>
@@ -381,18 +511,18 @@ namespace TiefseeFilterApp
             {
                 var old = FolderFavsSnapshotLocked();
                 var next = new List<FolderFav>();
-                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var seen = new HashSet<string>(PathComparer);
                 foreach (object item in arr)
                 {
                     var d = item as IDictionary<string, object>;
                     if (d == null) continue;
                     string path = d.ContainsKey("path") && d["path"] != null ? d["path"].ToString() : "";
-                    var src = old.FirstOrDefault(f => string.Equals(f.path, path, StringComparison.OrdinalIgnoreCase));
+                    var src = old.FirstOrDefault(f => string.Equals(f.path, path, PathComparison));
                     if (src == null || !seen.Add(src.path)) continue;
                     string name = d.ContainsKey("name") && d["name"] != null ? d["name"].ToString().Trim() : "";
                     if (name.Length == 0) name = src.name;
                     if (name.Length > 60) name = name.Substring(0, 60);
-                    next.Add(new FolderFav { path = src.path, kind = src.kind, qq = src.qq, name = name });
+                    next.Add(new FolderFav { path = src.path, kind = src.kind, qq = src.qq, name = name, roots = src.roots != null ? new List<string>(src.roots) : new List<string>() });
                 }
                 _config.folder_favs = next;
             }
@@ -403,9 +533,13 @@ namespace TiefseeFilterApp
         /// <summary>首次打开：没有用过任何图库（没有上次的图库、没有收藏、后台也没在看任何目录）。</summary>
         private static bool IsFirstRun()
         {
-            string cur;
-            lock (_stateLock) { cur = _currentFolder; }
-            return string.IsNullOrEmpty(_config.last_folder) && string.IsNullOrEmpty(cur) && FolderFavsSnapshot().Count == 0;
+            string cur; int rootCount;
+            lock (_stateLock) { cur = _currentFolder; rootCount = _currentRoots.Count; }
+            return string.IsNullOrEmpty(_config.last_folder)
+                && (_config.last_roots == null || _config.last_roots.Count == 0)
+                && string.IsNullOrEmpty(cur)
+                && rootCount == 0
+                && FolderFavsSnapshot().Count == 0;
         }
     }
 }

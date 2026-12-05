@@ -161,6 +161,15 @@ namespace TiefseeFilterApp
                                 if (!files.Exists(x => string.Equals(x, f, PathComparison))) files.Add(f);
                         }
                     }
+#if MACOS
+                    List<string> activeRoots;
+                    lock (_stateLock) { activeRoots = new List<string>(_currentRoots); }
+                    if (activeRoots.Count > 1)
+                    {
+                        foreach (string f in SqliteFindPathsByMd5UnderRoots(activeRoots, true, new[] { md5 }))
+                            if (!files.Exists(x => string.Equals(x, f, PathComparison))) files.Add(f);
+                    }
+#endif
                 }
                 catch (Exception) { } // 列不了同一张图的其它几份：只用自己的
             }

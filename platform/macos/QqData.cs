@@ -155,6 +155,59 @@ internal static partial class Program
     private static string MacQqAccountLabel(string account, string nickname)
     {
         if (QqAccountDirRe.IsMatch(account)) return nickname.Length > 0 ? nickname + "（" + account + "）" : "QQ " + account;
-        return "QQ 容器账号 · " + (account.Length > 15 ? account.Substring(7, 8) : account);
+        if (account != null && account.StartsWith("nt_qq_", StringComparison.OrdinalIgnoreCase))
+            return "QQ 容器账号 · " + (account.Length >= 14 ? account.Substring(6, 8) : account);
+        return account ?? "";
+    }
+
+    private static readonly Regex FavAccountSuffixRe = new(@"\s*·\s*(?:全部月份|\d{4}-\d{2})$", RegexOptions.Compiled);
+
+    private static string FriendlyQqAccountLabel(string account, string picPath, string nickname)
+    {
+        string normPic = NormDir(picPath);
+        string fallback = MacQqAccountLabel(account, nickname);
+        var favs = FolderFavsSnapshot();
+        string secondaryCandidate = "";
+        foreach (var fav in favs)
+        {
+            if (fav == null || string.IsNullOrEmpty(fav.name) || string.Equals(fav.kind, "qq_all", StringComparison.OrdinalIgnoreCase)) continue;
+            string cleaned = FavAccountSuffixRe.Replace(fav.name.Trim(), "").Trim();
+            if (cleaned.Length == 0 || cleaned.StartsWith("QQ 容器账号 · ", StringComparison.Ordinal)) continue;
+            if (!string.IsNullOrEmpty(normPic) && string.Equals(NormDir(fav.path), normPic, PathComparison))
+                return cleaned;
+            if (secondaryCandidate.Length == 0 && !string.IsNullOrEmpty(account))
+            {
+                if (string.Equals(fav.qq, account, StringComparison.OrdinalIgnoreCase))
+                    secondaryCandidate = cleaned;
+                else if (ParseMacQqPicPath(fav.path, out string favAcc, out _) && string.Equals(favAcc, account, StringComparison.OrdinalIgnoreCase))
+                    secondaryCandidate = cleaned;
+            }
+        }
+        return secondaryCandidate.Length > 0 ? secondaryCandidate : fallback;
+    }
+
+    private static AccountDescriptor ResolveAccountDescriptorForRoot(string root)
+    {
+        string norm = NormDir(root);
+        if (ParseQqPicPath(norm, out string qq, out _))
+        {
+            string nick = QqNickOf(qq);
+            return new AccountDescriptor
+            {
+                Id = qq,
+                Label = FriendlyQqAccountLabel(qq, norm, nick),
+                Root = norm,
+                Prefix = DirectoryPrefix(norm)
+            };
+        }
+        string name = Path.GetFileName(norm);
+        if (string.IsNullOrEmpty(name)) name = norm;
+        return new AccountDescriptor
+        {
+            Id = norm,
+            Label = name,
+            Root = norm,
+            Prefix = DirectoryPrefix(norm)
+        };
     }
 }

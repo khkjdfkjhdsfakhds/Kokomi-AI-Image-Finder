@@ -339,13 +339,13 @@ namespace TiefseeFilterApp
                 if (my != _simToken || (_config != null && _config.sim_index == false)) return;
                 List<ImageRecord> recs;
 #if MACOS
-                string curFolder;
+                List<string> curRoots;
                 bool curRecursive;
                 lock (_stateLock)
                 {
-                    if (_scanning || _reconciling || string.IsNullOrEmpty(_currentFolder)) return;
+                    if (_scanning || _reconciling || (_currentRoots.Count == 0 && string.IsNullOrEmpty(_currentFolder))) return;
                     recs = new List<ImageRecord>(_records);
-                    curFolder = _currentFolder;
+                    curRoots = _currentRoots.Count > 0 ? new List<string>(_currentRoots) : new List<string> { _currentFolder };
                     curRecursive = _currentRecursive;
                 }
                 var sw = Stopwatch.StartNew();
@@ -355,7 +355,7 @@ namespace TiefseeFilterApp
                     string m = !string.IsNullOrEmpty(r.md5) ? r.md5 : ExtractNtqqMd5Key(r.path);
                     if (!string.IsNullOrEmpty(m)) wantMd5s.Add(m.ToLowerInvariant());
                 }
-                var smallest = SqliteSmallestPathByMd5(curFolder, curRecursive, wantMd5s);
+                var smallest = SqliteSmallestPathByMd5(curRoots, curRecursive, wantMd5s);
 #else
                 List<string> known;
                 lock (_stateLock)

@@ -20,7 +20,7 @@ namespace TiefseeFilterApp
         //  · 列表索引增量更新（以前每来一张图都在全局锁里把 33 万条索引重建一遍）；图片升级为更优副本时保留原 id，勾选不会失效。
         private static readonly ConcurrentDictionary<string, DateTime> _pendingDeletes = new ConcurrentDictionary<string, DateTime>(PathComparer);
         private static readonly ConcurrentDictionary<string, int> _watchRetries = new ConcurrentDictionary<string, int>(PathComparer);
-        private static int _watcherOverflow = 0;
+        private static readonly ConcurrentDictionary<string, int> _watcherOverflows = new ConcurrentDictionary<string, int>(PathComparer);
         private static readonly Dictionary<string, int> _reuseIdByMd5 = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase); // 在 _stateLock 内访问
         private static int _watchVersion = 0;      // 监控造成的数据变化次数（前端据此显示「有 N 张新图」而不是直接重排）
         private static int _watchAddedTotal = 0;   // 监控累计新增的图片数
@@ -56,13 +56,21 @@ namespace TiefseeFilterApp
             string prefix = DirectoryPrefix(folder);
             string trimmed = TrimDirectoryEnd(folder);
             DateTime dummy;
+            int dummyOv;
             foreach (var k in _pendingImages.Keys.ToList())
                 if (k.StartsWith(prefix, PathComparison) || string.Equals(TrimDirectoryEnd(k), trimmed, PathComparison))
                     _pendingImages.TryRemove(k, out dummy);
             foreach (var k in _pendingDeletes.Keys.ToList())
                 if (k.StartsWith(prefix, PathComparison) || string.Equals(TrimDirectoryEnd(k), trimmed, PathComparison))
                     _pendingDeletes.TryRemove(k, out dummy);
-            Interlocked.Exchange(ref _watcherOverflow, 0);
+            _watcherOverflows.TryRemove(trimmed, out dummyOv);
+        }
+
+        private static bool IsActiveRootLocked(string norm)
+        {
+            if (string.IsNullOrEmpty(norm)) return false;
+            if (string.Equals(TrimDirectoryEnd(_currentFolder), norm, PathComparison)) return true;
+            return _currentRoots.Any(r => string.Equals(TrimDirectoryEnd(r), norm, PathComparison));
         }
 
         private static void HandleWatchPermissionDenied(string folder, string detail)
@@ -74,12 +82,15 @@ namespace TiefseeFilterApp
             ClearPendingWatchForFolder(folder);
             lock (_watcherLock)
             {
-                if (_imgWatcher != null && string.Equals(TrimDirectoryEnd(_imgWatcher.Path), norm, PathComparison))
-                    StopImageWatcherInternal();
+                if (_imgWatchers.TryGetValue(norm, out var w))
+                {
+                    try { w.EnableRaisingEvents = false; w.Dispose(); } catch { }
+                    _imgWatchers.Remove(norm);
+                }
             }
             lock (_stateLock)
             {
-                if (string.Equals(TrimDirectoryEnd(_currentFolder), norm, PathComparison) && string.IsNullOrEmpty(_scanError))
+                if (IsActiveRootLocked(norm) && string.IsNullOrEmpty(_scanError))
                 {
                     _scanError = PermissionDeniedGuidance();
                     _dataVersion++;
@@ -89,51 +100,71 @@ namespace TiefseeFilterApp
                 LogWarn("监控目录无权限，已暂停监控 " + folder + (string.IsNullOrEmpty(detail) ? "" : "：" + detail));
         }
 
+        private static void StartRootWatcherLocked(string folder, bool recursive)
+        {
+            string norm = TrimDirectoryEnd(folder);
+            if (_imgWatchers.TryGetValue(norm, out var prev))
+            {
+                try { prev.EnableRaisingEvents = false; prev.Dispose(); } catch { }
+                _imgWatchers.Remove(norm);
+            }
+            try
+            {
+                var w = new FileSystemWatcher(folder);
+                w.IncludeSubdirectories = recursive;
+                w.InternalBufferSize = 64 * 1024;
+                w.NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size;
+#if MACOS
+                if (recursive) w.NotifyFilter |= NotifyFilters.DirectoryName;
+#endif
+                w.Created += OnImageFileEvent;
+                w.Changed += OnImageFileEvent;
+                w.Renamed += OnImageFileRenamed;
+                w.Deleted += OnImageFileDeleted;
+                w.Error += OnImageWatcherError;
+                w.EnableRaisingEvents = true;
+                _imgWatchers[norm] = w;
+            }
+            catch (UnauthorizedAccessException ex) { HandleWatchPermissionDenied(folder, ex.Message); }
+            catch (Exception ex) { LogError("启动新图监控失败 " + folder, ex); }
+        }
+
         private static void UpdateImageWatcher(string folder, bool recursive, bool enabled)
         {
-            DateTime dummy;
-            if (!string.IsNullOrEmpty(folder)) _watchDeniedRoots.TryRemove(TrimDirectoryEnd(folder), out dummy);
-            if (!enabled || string.IsNullOrEmpty(folder) || !Directory.Exists(folder))
+            UpdateImageWatchers(string.IsNullOrEmpty(folder) ? Array.Empty<string>() : new[] { folder }, recursive, enabled);
+        }
+
+        private static void UpdateImageWatchers(IReadOnlyList<string> roots, bool recursive, bool enabled)
+        {
+            var normRoots = NormalizeDistinctRoots(roots);
+            foreach (string r in normRoots) _watchDeniedRoots.TryRemove(TrimDirectoryEnd(r), out _);
+            if (!enabled || normRoots.Count == 0)
             {
                 StopImageWatcher();
                 return;
             }
-            string denial;
-            if (!CanReadDirectory(folder, out denial))
+            StopImageWatcher();
+            foreach (string folder in normRoots)
             {
-                StopImageWatcher();
-                HandleWatchPermissionDenied(folder, denial);
-                return;
-            }
-            lock (_watcherLock)
-            {
-                StopImageWatcherInternal();
-                try
+                if (!Directory.Exists(folder)) continue;
+                string denial;
+                if (!CanReadDirectory(folder, out denial))
                 {
-                    var w = new FileSystemWatcher(folder);
-                    w.IncludeSubdirectories = recursive;
-                    w.InternalBufferSize = 64 * 1024;
-                    w.NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size;
-#if MACOS
-                    if (recursive) w.NotifyFilter |= NotifyFilters.DirectoryName;
-#endif
-                    w.Created += OnImageFileEvent;
-                    w.Changed += OnImageFileEvent;
-                    w.Renamed += OnImageFileRenamed;
-                    w.Deleted += OnImageFileDeleted;
-                    w.Error += OnImageWatcherError;
-                    w.EnableRaisingEvents = true;
-                    _imgWatcher = w;
+                    HandleWatchPermissionDenied(folder, denial);
+                    continue;
                 }
-                catch (UnauthorizedAccessException ex) { StopImageWatcherInternal(); HandleWatchPermissionDenied(folder, ex.Message); }
-                catch (Exception ex) { LogError("启动新图监控失败 " + folder, ex); }
+                lock (_watcherLock) { StartRootWatcherLocked(folder, recursive); }
             }
         }
 
         private static void StopImageWatcher() { lock (_watcherLock) { StopImageWatcherInternal(); } }
         private static void StopImageWatcherInternal()
         {
-            if (_imgWatcher != null) { try { _imgWatcher.EnableRaisingEvents = false; _imgWatcher.Dispose(); } catch { } _imgWatcher = null; }
+            foreach (var w in _imgWatchers.Values)
+            {
+                try { w.EnableRaisingEvents = false; w.Dispose(); } catch { }
+            }
+            _imgWatchers.Clear();
         }
         private static void OnImageFileEvent(object sender, FileSystemEventArgs e)
         {
@@ -146,7 +177,7 @@ namespace TiefseeFilterApp
                 if (!CanReadDirectory(e.FullPath, out denial))
                 {
                     string watchRoot = (sender as FileSystemWatcher)?.Path;
-                    if (string.IsNullOrEmpty(watchRoot)) lock (_stateLock) { watchRoot = _currentFolder; }
+                    if (string.IsNullOrEmpty(watchRoot)) lock (_stateLock) { watchRoot = _currentRoots.FirstOrDefault() ?? _currentFolder; }
                     HandleWatchPermissionDenied(watchRoot, denial);
                 }
             }
@@ -177,7 +208,10 @@ namespace TiefseeFilterApp
                 path.IndexOf(ViewDirName, StringComparison.OrdinalIgnoreCase) < 0 &&
                 !IsAppleDouble(Path.GetFileName(path)) &&
                 (deleted ? !IsWatchableImagePath(path) : Directory.Exists(path)))
-                Interlocked.Exchange(ref _watcherOverflow, 1);
+            {
+                string normRoot = TrimDirectoryEnd(watcher.Path);
+                if (normRoot.Length > 0) _watcherOverflows[normRoot] = 1;
+            }
         }
 #endif
 
@@ -185,7 +219,7 @@ namespace TiefseeFilterApp
         {
             Exception ex = e.GetException();
             string watchRoot = (sender as FileSystemWatcher)?.Path;
-            if (string.IsNullOrEmpty(watchRoot)) lock (_stateLock) { watchRoot = _currentFolder; }
+            if (string.IsNullOrEmpty(watchRoot)) lock (_stateLock) { watchRoot = _currentRoots.FirstOrDefault() ?? _currentFolder; }
             string denial;
             if (ex is UnauthorizedAccessException || (!string.IsNullOrEmpty(watchRoot) && !CanReadDirectory(watchRoot, out denial)))
             {
@@ -193,7 +227,7 @@ namespace TiefseeFilterApp
                 return;
             }
             LogWarn("新图监控事件溢出或出错，稍后对整个目录做一次核对：" + (ex != null ? ex.Message : ""));
-            Interlocked.Exchange(ref _watcherOverflow, 1);
+            if (!string.IsNullOrEmpty(watchRoot)) _watcherOverflows[TrimDirectoryEnd(watchRoot)] = 1;
         }
 
         private static bool IsWatchableImagePath(string fullPath)
@@ -218,20 +252,33 @@ namespace TiefseeFilterApp
 
         private static bool HasPendingWatchWork()
         {
-            if (!_pendingImages.IsEmpty || !_pendingDeletes.IsEmpty || Volatile.Read(ref _watcherOverflow) == 1) return true;
-            string folder; bool scanning;
-            lock (_stateLock) { folder = _currentFolder; scanning = _scanning; }
-            if (scanning || string.IsNullOrEmpty(folder)) return false;
-            string norm = TrimDirectoryEnd(folder);
-            DateTime resumeAt;
-            if (_watchDeniedRoots.TryGetValue(norm, out resumeAt))
-                return DateTime.UtcNow >= resumeAt;
-            bool hasWatcher;
-            lock (_watcherLock) { hasWatcher = _imgWatcher != null; }
-            if (hasWatcher)
+            if (!_pendingImages.IsEmpty || !_pendingDeletes.IsEmpty || !_watcherOverflows.IsEmpty) return true;
+            List<string> roots; bool scanning;
+            lock (_stateLock)
             {
-                string denial;
-                if (!CanReadDirectory(folder, out denial)) return true;
+                scanning = _scanning;
+                roots = _currentRoots.Count > 0
+                    ? new List<string>(_currentRoots)
+                    : (string.IsNullOrEmpty(_currentFolder) ? new List<string>() : new List<string> { _currentFolder });
+            }
+            if (scanning || roots.Count == 0) return false;
+            foreach (string root in roots)
+            {
+                if (string.IsNullOrEmpty(root) || !Path.IsPathRooted(root)) continue;
+                string norm = TrimDirectoryEnd(root);
+                DateTime resumeAt;
+                if (_watchDeniedRoots.TryGetValue(norm, out resumeAt))
+                {
+                    if (DateTime.UtcNow >= resumeAt) return true;
+                    continue;
+                }
+                bool hasWatcher;
+                lock (_watcherLock) { hasWatcher = _imgWatchers.ContainsKey(norm); }
+                if (hasWatcher)
+                {
+                    string denial;
+                    if (!CanReadDirectory(root, out denial)) return true;
+                }
             }
             return false;
         }
@@ -279,53 +326,103 @@ namespace TiefseeFilterApp
             public bool CacheHit;
         }
 
+        private static string FindOwningRoot(string fullPath, IReadOnlyList<string> roots)
+        {
+            if (string.IsNullOrEmpty(fullPath) || roots == null) return null;
+            for (int i = 0; i < roots.Count; i++)
+            {
+                string r = roots[i];
+                if (!string.IsNullOrEmpty(r) && fullPath.StartsWith(DirectoryPrefix(r), PathComparison))
+                    return r;
+            }
+            return null;
+        }
+
         private static void FlushPendingImagesCore(bool immediate)
         {
             bool isScanningNow, isReconcilingNow, enableStealth, fastAlpha, dedupe, recursive, aiOnly;
+            int activeToken;
             string folder;
-            lock (_stateLock) { isScanningNow = _scanning; isReconcilingNow = _reconciling; folder = _currentFolder; enableStealth = _currentStealth; fastAlpha = _currentFastAlpha; dedupe = _currentDedupe; recursive = _currentRecursive; aiOnly = _currentAiOnly; }
-            if (isScanningNow || (!immediate && isReconcilingNow) || string.IsNullOrEmpty(folder)) return;
-
-            string normFolder = TrimDirectoryEnd(folder);
-            DateTime resumeAt;
-            if (_watchDeniedRoots.TryGetValue(normFolder, out resumeAt))
+            List<string> roots;
+            List<AccountDescriptor> accounts;
+            lock (_stateLock)
             {
-                if (DateTime.UtcNow < resumeAt) { ClearPendingWatchForFolder(folder); return; }
-                string retryDenial;
-                if (!CanReadDirectory(folder, out retryDenial))
+                isScanningNow = _scanning; isReconcilingNow = _reconciling;
+                activeToken = _scanToken;
+                folder = _currentFolder;
+                roots = _currentRoots.Count > 0 ? new List<string>(_currentRoots) : (string.IsNullOrEmpty(folder) || !Path.IsPathRooted(folder) ? new List<string>() : new List<string> { folder });
+                accounts = new List<AccountDescriptor>(_currentAccounts);
+                enableStealth = _currentStealth; fastAlpha = _currentFastAlpha; dedupe = _currentDedupe; recursive = _currentRecursive; aiOnly = _currentAiOnly;
+            }
+            if (isScanningNow || (!immediate && isReconcilingNow) || roots.Count == 0) return;
+
+            var readableRoots = new List<string>();
+            bool anyActiveDenied = false;
+            foreach (string root in roots)
+            {
+                if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) continue;
+                string normRoot = TrimDirectoryEnd(root);
+                DateTime resumeAt;
+                if (_watchDeniedRoots.TryGetValue(normRoot, out resumeAt))
                 {
-                    _watchDeniedRoots[normFolder] = DateTime.UtcNow.Add(WatchDeniedCooldown);
-                    ClearPendingWatchForFolder(folder);
-                    return;
+                    if (DateTime.UtcNow < resumeAt)
+                    {
+                        ClearPendingWatchForFolder(root);
+                        anyActiveDenied = true;
+                        continue;
+                    }
+                    string retryDenial;
+                    if (!CanReadDirectory(root, out retryDenial))
+                    {
+                        _watchDeniedRoots[normRoot] = DateTime.UtcNow.Add(WatchDeniedCooldown);
+                        ClearPendingWatchForFolder(root);
+                        anyActiveDenied = true;
+                        continue;
+                    }
+                    _watchDeniedRoots.TryRemove(normRoot, out resumeAt);
+                    if (_config.auto_watch_images)
+                        lock (_watcherLock) { StartRootWatcherLocked(root, recursive); }
+                    _watcherOverflows[normRoot] = 1;
                 }
-                _watchDeniedRoots.TryRemove(normFolder, out resumeAt);
+                else
+                {
+                    string rootDenial;
+                    if (!CanReadDirectory(root, out rootDenial))
+                    {
+                        HandleWatchPermissionDenied(root, rootDenial);
+                        anyActiveDenied = true;
+                        continue;
+                    }
+                }
+                readableRoots.Add(root);
+            }
+            if (!anyActiveDenied)
+            {
                 lock (_stateLock)
                 {
-                    if (string.Equals(TrimDirectoryEnd(_currentFolder), normFolder, PathComparison) && _scanError == PermissionDeniedGuidance())
+                    if (_scanToken == activeToken && _scanError == PermissionDeniedGuidance())
                     {
                         _scanError = "";
                         _dataVersion++;
                     }
                 }
-                UpdateImageWatcher(folder, recursive, _config.auto_watch_images);
-                Interlocked.Exchange(ref _watcherOverflow, 1);
             }
+            if (readableRoots.Count == 0) return;
 
-            string rootDenial;
-            if (!CanReadDirectory(folder, out rootDenial))
+            for (int i = readableRoots.Count - 1; i >= 0; i--)
             {
-                HandleWatchPermissionDenied(folder, rootDenial);
-                return;
+                string root = readableRoots[i];
+                string normRoot = TrimDirectoryEnd(root);
+                if (_watcherOverflows.TryRemove(normRoot, out _))
+                {
+                    bool reconciled = false;
+                    try { reconciled = ReconcileWatchedFolder(root, recursive); }
+                    catch (UnauthorizedAccessException ex) { HandleWatchPermissionDenied(root, ex.Message); readableRoots.RemoveAt(i); continue; }
+                    catch (Exception ex) { LogError("新图监控核对目录失败", ex); continue; }
+                    if (!reconciled) readableRoots.RemoveAt(i);
+                }
             }
-
-            if (Interlocked.Exchange(ref _watcherOverflow, 0) == 1)
-            {
-                bool reconciled = false;
-                try { reconciled = ReconcileWatchedFolder(folder, recursive); }
-                catch (UnauthorizedAccessException ex) { HandleWatchPermissionDenied(folder, ex.Message); return; }
-                catch (Exception ex) { LogError("新图监控核对目录失败", ex); return; }
-                if (!reconciled) return;
-            }
+            if (readableRoots.Count == 0) return;
 
             DateTime cutoff = DateTime.UtcNow.AddSeconds(-1.8);
             var ready = new List<string>();
@@ -342,9 +439,12 @@ namespace TiefseeFilterApp
             if (ready.Count == 0 && deletes.Count == 0) return;
 
             var readyInfos = new List<FileInfo>();
+            var deniedDuringReady = new HashSet<string>(PathComparer);
             foreach (string fp in ready)
             {
-                if (!fp.StartsWith(DirectoryPrefix(folder), PathComparison)) continue; // 旧目录残留的事件
+                string ownerRoot = FindOwningRoot(fp, readableRoots);
+                if (ownerRoot == null) continue; // 旧目录或无权限目录的事件
+                if (deniedDuringReady.Contains(ownerRoot)) continue;
                 try
                 {
                     var fi = new FileInfo(fp);
@@ -354,8 +454,9 @@ namespace TiefseeFilterApp
                         string parentDenial;
                         if (!string.IsNullOrEmpty(parent) && Directory.Exists(parent) && !CanReadDirectory(parent, out parentDenial))
                         {
-                            HandleWatchPermissionDenied(folder, parentDenial);
-                            return;
+                            HandleWatchPermissionDenied(ownerRoot, parentDenial);
+                            deniedDuringReady.Add(ownerRoot);
+                            continue;
                         }
                         deletes.Add(fp);
                         continue;
@@ -365,20 +466,28 @@ namespace TiefseeFilterApp
 #endif
                     if (fi.Length > 0) readyInfos.Add(fi);
                 }
-                catch (UnauthorizedAccessException ex) { HandleWatchPermissionDenied(folder, ex.Message); return; }
+                catch (UnauthorizedAccessException ex) { HandleWatchPermissionDenied(ownerRoot, ex.Message); deniedDuringReady.Add(ownerRoot); }
                 catch { }
+            }
+            if (deniedDuringReady.Count > 0)
+            {
+                readableRoots.RemoveAll(r => deniedDuringReady.Contains(r));
+                readyInfos.RemoveAll(fi => { var o = FindOwningRoot(fi.FullName, deniedDuringReady.ToList()); return o != null; });
             }
 
             for (int i = deletes.Count - 1; i >= 0; i--)
             {
                 string dp = deletes[i];
+                string ownerRoot = FindOwningRoot(dp, readableRoots);
+                if (ownerRoot == null) { deletes.RemoveAt(i); continue; }
                 if (File.Exists(dp)) continue;
                 string parent = Path.GetDirectoryName(dp);
                 string parentDenial;
                 if (!string.IsNullOrEmpty(parent) && Directory.Exists(parent) && !CanReadDirectory(parent, out parentDenial))
                 {
-                    HandleWatchPermissionDenied(folder, parentDenial);
-                    return;
+                    HandleWatchPermissionDenied(ownerRoot, parentDenial);
+                    readableRoots.Remove(ownerRoot);
+                    deletes.RemoveAt(i);
                 }
             }
 
@@ -432,28 +541,37 @@ namespace TiefseeFilterApp
             }
 
             if (resolved.Count == 0 && deletes.Count == 0) return;
-            var qqMap = resolved.Count > 0 ? LoadQqMapForKeys(folder, BuildWantKeysForPaths(resolved.Select(x => x.Fi.FullName))) : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var qqMap = resolved.Count > 0 ? LoadQqMapForKeys(readableRoots, BuildWantKeysForPaths(resolved.Select(x => x.Fi.FullName))) : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var newRecs = new List<ImageRecord>();
             var newCache = new List<CacheEntry>();
             foreach (var item in resolved)
             {
                 var fi = item.Fi;
+                ImageRecord nr;
                 if (item.CacheHit)
                 {
                     string q = item.OldCache.qq ?? "";
                     if (qqMap.Count > 0) { string mapped = ResolveSenderQq(fi.FullName, new Dictionary<string, string>(), qqMap); if (!string.IsNullOrEmpty(mapped)) q = mapped; }
-                    newRecs.Add(NewRecordFromCache(fi, item.OldCache, q));
-                    continue;
+                    nr = NewRecordFromCache(fi, item.OldCache, q);
                 }
-                var meta = item.Meta;
-                string qq = ResolveSenderQq(fi.FullName, meta.Chunks, qqMap);
-                newRecs.Add(NewRecordFromMeta(fi, meta, qq));
-                if (!meta.ReadFailed)
-                    newCache.Add(new CacheEntry { p = fi.FullName, t = fi.LastWriteTimeUtc.Ticks, s = fi.Length, v = cacheVer, mv = CurrentModelVer, src = meta.Source, mdl = meta.Model, pr = meta.Prompt, qq = qq });
+                else
+                {
+                    var meta = item.Meta;
+                    string qq = ResolveSenderQq(fi.FullName, meta.Chunks, qqMap);
+                    nr = NewRecordFromMeta(fi, meta, qq);
+                    if (!meta.ReadFailed)
+                        newCache.Add(new CacheEntry { p = fi.FullName, t = fi.LastWriteTimeUtc.Ticks, s = fi.Length, v = cacheVer, mv = CurrentModelVer, src = meta.Source, mdl = meta.Model, pr = meta.Prompt, qq = qq });
+                }
+                InitRecordAccount(nr, accounts);
+                newRecs.Add(nr);
             }
             if (newCache.Count > 0) AppendCacheEntries(newCache);
             var archiveTargets = aiOnly ? newRecs.Where(r => !string.Equals(r.source, "none", StringComparison.Ordinal)).ToList() : newRecs;
             if (archiveTargets.Count > 0) ApplySourceArchive(archiveTargets);
+#if MACOS
+            if (aiOnly && dedupe && accounts.Count > 1 && archiveTargets.Count > 0)
+                SqlitePopulateCrossAccountTagsMac(archiveTargets, accounts, recursive);
+#endif
             // Keep all paths here so the watcher can promote a hidden duplicate after deletion.
 
 #if MACOS
@@ -463,11 +581,31 @@ namespace TiefseeFilterApp
                 if (!File.Exists(p)) confirmedDeletes.Add(p);
             }
             if (confirmedDeletes.Count > 0) SqliteDeletePaths(confirmedDeletes);
+            var remainingSiblingsByMd5 = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            if (dedupe && accounts.Count > 1 && confirmedDeletes.Count > 0)
+            {
+                var deletedMd5s = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string p in confirmedDeletes)
+                {
+                    string m = ExtractNtqqMd5Key(p);
+                    if (!string.IsNullOrEmpty(m)) deletedMd5s.Add(m);
+                }
+                if (deletedMd5s.Count > 0)
+                {
+                    foreach (string sp in SqliteFindPathsByMd5UnderRoots(roots, recursive, deletedMd5s))
+                    {
+                        string sm = ExtractNtqqMd5Key(sp);
+                        if (string.IsNullOrEmpty(sm)) continue;
+                        if (!remainingSiblingsByMd5.TryGetValue(sm, out var sList)) remainingSiblingsByMd5[sm] = sList = new List<string>();
+                        sList.Add(sp);
+                    }
+                }
+            }
 #endif
             var reevaluate = new List<string>();
             lock (_stateLock)
             {
-                if (_scanning || !folder.Equals(_currentFolder, PathComparison)) return;
+                if (_scanning || activeToken != _scanToken) return;
                 int addedCount = 0, upgradedCount = 0, removedCount = 0;
 
                 // 1) 删除 / 改名走的旧路径
@@ -476,7 +614,28 @@ namespace TiefseeFilterApp
                     if (File.Exists(p)) continue; // 删除后又被写回来了，交给新增流程
                     _knownPaths.Remove(p);
                     ImageRecord rec;
-                    if (!_recByPath.TryGetValue(p, out rec)) continue;
+                    if (!_recByPath.TryGetValue(p, out rec))
+                    {
+#if MACOS
+                        string dm = ExtractNtqqMd5Key(p);
+                        if (dedupe && accounts.Count > 1 && !string.IsNullOrEmpty(dm) && _recByMd5.TryGetValue(dm, out var repRec))
+                        {
+                            remainingSiblingsByMd5.TryGetValue(dm, out var remPaths);
+                            var remAccts = new List<string>();
+                            if (remPaths != null)
+                            {
+                                foreach (string rp in remPaths)
+                                {
+                                    string ra = ResolveAccountIdForPath(rp, accounts);
+                                    if (!string.IsNullOrEmpty(ra)) remAccts.Add(ra);
+                                }
+                            }
+                            string priAcct = ResolveAccountIdForPath(repRec.path, accounts);
+                            if (ResetRecordAccounts(repRec, priAcct, remAccts)) upgradedCount++;
+                        }
+#endif
+                        continue;
+                    }
                     RemoveRecordLocked(rec);
                     removedCount++;
                     if (dedupe && !string.IsNullOrEmpty(rec.md5)) { reevaluate.Add(rec.md5); _reuseIdByMd5[rec.md5] = rec.id; } // 同一张图的其它副本顶上来时沿用这个 id
@@ -498,15 +657,21 @@ namespace TiefseeFilterApp
                             RemoveRecordLocked(old);
                             removedCount++;
                         }
+                        if (dedupe && !string.IsNullOrEmpty(nr.md5) && _recByMd5.TryGetValue(nr.md5, out var rep))
+                        {
+                            if (MergeRecordAccounts(rep, nr)) upgradedCount++;
+                        }
                         continue;
                     }
                     if (_recByPath.TryGetValue(nr.path, out old))
                     {
+                        MergeRecordAccounts(nr, old);
                         if (old.mtime == nr.mtime && old.size == nr.size &&
                             string.Equals(old.source, nr.source, StringComparison.Ordinal) &&
                             string.Equals(old.model, nr.model, StringComparison.Ordinal) &&
                             string.Equals(old.prompt, nr.prompt, StringComparison.Ordinal) &&
-                            string.Equals(old.sender_qq, nr.sender_qq, StringComparison.Ordinal))
+                            string.Equals(old.sender_qq, nr.sender_qq, StringComparison.Ordinal) &&
+                            RecordAccountIds(old).SequenceEqual(RecordAccountIds(nr), StringComparer.OrdinalIgnoreCase))
                         {
                             continue;
                         }
@@ -521,11 +686,13 @@ namespace TiefseeFilterApp
                         {
                             if (string.IsNullOrEmpty(nr.sender_qq) && !string.IsNullOrEmpty(old.sender_qq)) { nr.sender_qq = old.sender_qq; nr.sender_name = old.sender_name; nr.group_id = old.group_id; nr.source_kind = old.source_kind; }
                             if (nr.chat_time == 0 && old.chat_time > 0) { nr.chat_time = old.chat_time; nr.display_time = ResolveDisplayTime(nr); }
+                            MergeRecordAccounts(nr, old);
                             ReplaceRecordLocked(old, nr);
                             upgradedCount++;
                         }
                         else
                         {
+                            if (MergeRecordAccounts(old, nr)) upgradedCount++;
                             if (string.IsNullOrEmpty(old.sender_qq) && !string.IsNullOrEmpty(nr.sender_qq))
                             {
                                 bool wasUnmatched = IsUnmatchedAiRecord(old);
@@ -565,7 +732,7 @@ namespace TiefseeFilterApp
             if (reevaluate.Count > 0)
             {
 #if MACOS
-                foreach (string p in SqliteFindPathsByMd5UnderFolder(folder, recursive, reevaluate))
+                foreach (string p in SqliteFindPathsByMd5UnderRoots(readableRoots, recursive, reevaluate))
                     _pendingImages[p] = DateTime.UtcNow.AddSeconds(-10);
 #else
                 var want = new HashSet<string>(reevaluate, PathComparer);

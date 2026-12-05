@@ -23,7 +23,7 @@ internal static partial class Program
     {
         if (matched.Count == 0) return new() { { "error", "当前筛选结果为空，没有可打开的图片。" } };
         string folder;
-        lock (_stateLock) { folder = _currentFolder; }
+        lock (_stateLock) { folder = _currentRoots.FirstOrDefault(Directory.Exists) ?? _currentFolder; }
         lock (ViewerQueueLock)
         {
             if (!_running) return new() { { "error", "程序正在退出" } };
@@ -31,7 +31,7 @@ internal static partial class Program
             try
             {
                 string root;
-                try { root = CreateMacQueueRoot(ResolveDataDirectory(folder)); }
+                try { root = !string.IsNullOrEmpty(folder) && Path.IsPathRooted(folder) ? CreateMacQueueRoot(ResolveDataDirectory(folder)) : CreateMacQueueRoot(DataDir); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
                 { root = CreateMacQueueRoot(DataDir); }
 
