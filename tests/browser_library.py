@@ -270,6 +270,45 @@ def test_option_a_ui(binary):
                             url, str(home), "--option-a-ui"], timeout=60, check=True)
 
 
+def test_t4_multi_qq_ui(binary):
+    if os.environ.get("KOKOMI_SKIP_BROWSER") == "1":
+        print("SKIP Slice 3 custom multi-QQ Chrome UI check (no local Chromium executable)")
+        return
+    with tempfile.TemporaryDirectory(prefix="kokomi-t4-multi-ui-") as temp:
+        home = Path(temp).resolve()
+        qq_base = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ"
+        acct_a = "nt_qq_ui_aaaa1111"
+        acct_b = "nt_qq_ui_bbbb2222"
+        acct_c = "nt_qq_ui_cccc3333"
+        pic_a = qq_base / acct_a / "nt_data/Pic"
+        file_a = qq_base / acct_a / "nt_data/File"
+        pic_b = qq_base / acct_b / "nt_data/Pic"
+        pic_c = qq_base / acct_c / "nt_data/Pic"
+
+        (pic_a / "2026-08/Ori").mkdir(parents=True)
+        (file_a / "Ori/11111111-1111-1111-1111-111111111111").mkdir(parents=True)
+        (pic_b / "2026-08/Ori").mkdir(parents=True)
+        (pic_c / "2026-08/Ori").mkdir(parents=True)
+
+        png(pic_a / "2026-08/Ori/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png", {"Software": "NovelAI", "Description": "alpha pic common"})
+        png(file_a / "Ori/11111111-1111-1111-1111-111111111111/a_doc.png", {"Software": "NovelAI", "Description": "alpha file common"})
+        png(pic_b / "2026-08/Ori/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png", {"Software": "NovelAI", "Description": "bravo pic common"})
+        png(pic_c / "2026-08/Ori/cccccccccccccccccccccccccccccccc.png", {"Software": "NovelAI", "Description": "charlie leaked"})
+
+        data = home / "state"
+        data.mkdir()
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "ai_only": False,
+            "last_folder": str(pic_a), "last_library_kind": "qq_single", "last_recursive": True,
+        }))
+
+        with backend(binary, home, data) as (_, url, _):
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and st.get("folder") and not st["scanning"])
+            subprocess.run(["node", str(Path(__file__).with_name("library-browser.mjs")),
+                            url, str(home), "--t4-multi-ui", acct_a, acct_b, acct_c],
+                           timeout=75, check=True)
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     if sys.argv[2:] == ["--qq-privacy"]:
@@ -280,6 +319,8 @@ if __name__ == "__main__":
         test_return_position(binary)
     elif sys.argv[2:] == ["--option-a-ui"]:
         test_option_a_ui(binary)
+    elif sys.argv[2:] == ["--t4-multi-ui"]:
+        test_t4_multi_qq_ui(binary)
     else:
         if os.environ.get("KOKOMI_SKIP_BROWSER") != "1":
             test_qq_privacy(binary)
@@ -287,4 +328,5 @@ if __name__ == "__main__":
             test_per_library_filters(binary)
             test_return_position(binary)
             test_option_a_ui(binary)
+            test_t4_multi_qq_ui(binary)
         test(binary)

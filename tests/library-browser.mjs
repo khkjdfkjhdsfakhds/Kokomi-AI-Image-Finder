@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { withChrome } from './chrome.mjs';
 
 const [url, home, scrollLibOrSlice, newImageSrc, extraArg, arg5, arg6] = process.argv.slice(2);
-const slice = (scrollLibOrSlice === '--qq-privacy' || scrollLibOrSlice === '--multi-account' || scrollLibOrSlice === '--per-library-filters' || scrollLibOrSlice === '--return-position' || scrollLibOrSlice === '--option-a-ui') ? scrollLibOrSlice : '';
+const slice = (scrollLibOrSlice === '--qq-privacy' || scrollLibOrSlice === '--multi-account' || scrollLibOrSlice === '--per-library-filters' || scrollLibOrSlice === '--return-position' || scrollLibOrSlice === '--option-a-ui' || scrollLibOrSlice === '--t4-multi-ui') ? scrollLibOrSlice : '';
 const scrollLib = slice ? '' : scrollLibOrSlice;
 const singleFolderArg = slice === '--multi-account' ? newImageSrc : '';
 const libBArg = slice === '--per-library-filters' ? extraArg : '';
@@ -409,6 +409,50 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
     await wait('selectedItem && selectedItem.tomato && document.querySelector("#sideMeta").textContent.includes("512 × 512")', 'toggleManualTomato keeps/refreshes _dims');
 
     console.log('PASS Chrome Option A sourceFilter ai/tomato/all, zero-rescan ai_only toggle, anim_count sync, and Tomato _dims refresh');
+    return;
+  }
+  if (slice === '--t4-multi-ui') {
+    const acctA = newImageSrc, acctB = extraArg, acctC = arg5;
+    await wait('currentItems.length === 2 && !isScanning && currentLibKind === "qq_single"', 'initial qq_single (Pic+File, 2 roots) loaded');
+    assert.equal(await evaluate('getComputedStyle(document.querySelector("#accountFilter")).display'), 'none', 'qq_single with 2 roots must hide #accountFilter');
+    // Check guide modal also exposes custom multi-QQ button
+    await evaluate('openGuide("qq")');
+    await wait('!!document.querySelector("#btnGuideQqMulti")', 'guide exposes custom multi-QQ button');
+    await click('#guideModal .x');
+    // Open custom multi-QQ picker from saved-library dropdown
+    await click('#ffTrigger');
+    await wait('!!document.querySelector("#btnFfQqMulti")', 'dropdown exposes custom multi-QQ button');
+    await click('#btnFfQqMulti');
+    await wait('document.querySelectorAll("input[data-multi-acct]").length === 3', 'custom multi-QQ picker lists all 3 local accounts');
+    // Selecting 1 account leaves submit disabled
+    await click(`input[data-multi-acct=${JSON.stringify(acctA)}]`);
+    assert.equal(await evaluate('document.querySelector("#btnGuideCreateMultiQq").disabled'), true, 'must require >= 2 selected accounts');
+    // Select Account B (leave C unchecked) and enter custom name
+    await click(`input[data-multi-acct=${JSON.stringify(acctB)}]`);
+    await wait('document.querySelector("#btnGuideCreateMultiQq").disabled === false', 'submit enabled when 2 accounts checked');
+    await evaluate(`(() => { const i = document.querySelector('#multiQqNameInput'); i.value = '测试双号精选'; i.dispatchEvent(new Event('input')); })()`);
+    await click('#btnGuideCreateMultiQq');
+    await wait('currentLibKind === "qq_multi" && !isScanning && currentItems.length === 3', 'custom qq_multi opens with A+B only (no C)');
+    assert.ok(await evaluate('currentItems.every(it => !it.path.includes("cccc3333"))'), 'Account C must not leak into A+B qq_multi');
+    await wait('getComputedStyle(document.querySelector("#accountFilter")).display !== "none"', 'accountFilter visible for qq_multi');
+    const optVals = await evaluate('Array.from(document.querySelectorAll("#accountFilter option")).map(o => o.value).filter(Boolean)');
+    assert.deepEqual(optVals.sort(), [acctA, acctB].sort(), 'accountFilter shows only selected A & B');
+    // Apply per-library filter on qq_multi
+    await evaluate(`(() => { const s = document.querySelector('#accountFilter'); s.value = ${JSON.stringify(acctB)}; s.dispatchEvent(new Event('change')); })()`);
+    await wait('currentItems.length === 1 && currentItems[0].account === ' + JSON.stringify(acctB), 'accountFilter isolates Account B');
+    await evaluate(`(() => { const i = document.querySelector('#promptInput'); i.value = 'bravo'; i.dispatchEvent(new Event('input')); })()`);
+    await wait('currentItems.length === 1 && currentItems[0].name === "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png"', 'qq_multi filter applied');
+    // Switch to qq_single A via real dropdown click -> filters must NOT leak; switch back to qq_multi -> restores filter & Account B!
+    await click('#ffTrigger');
+    await click('.ff-item[data-lib-kind="qq_single"]');
+    await wait('currentLibKind === "qq_single" && !isScanning && currentItems.length === 2', 'switched back to qq_single');
+    assert.equal(await evaluate('document.querySelector("#promptInput").value'), '', 'qq_multi prompt filter isolated from qq_single');
+    await click('#ffTrigger');
+    await click('.ff-item[data-lib-kind="qq_multi"]');
+    await wait('currentLibKind === "qq_multi" && !isScanning && document.querySelector("#promptInput").value === "bravo" && document.querySelector("#accountFilter").value === ' + JSON.stringify(acctB), 'qq_multi restores isolated filter state by library_id');
+    await send('Page.reload');
+    await wait('currentLibKind === "qq_multi" && !isScanning && document.querySelector("#promptInput")?.value === "bravo" && currentItems.length === 1', 'reload restores qq_multi and isolated filter');
+    console.log('PASS Chrome native custom qq_multi picker (guide & dropdown), >=2 guard, zero 3rd-account leakage, and per-library_id filter isolation');
     return;
   }
   if (slice === '--qq-privacy') {

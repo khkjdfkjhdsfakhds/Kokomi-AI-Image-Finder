@@ -182,7 +182,7 @@ def test(binary):
             records = scan(url, pic / "2026-11")
             assert len(records) == 4 and records[name]["source"] == "novelai", records
             assert request(url, "/api/scan_status")["qq_library"]
-            assert request(url, "/api/config")["folder_favs"][0]["kind"] == "qq"
+            assert request(url, "/api/config")["folder_favs"][0]["kind"] == "qq_single"
             months = request(url, "/api/qq_months", {"pic": str(pic)})
             assert next(m for m in months["months"] if m["name"] == "2026-11")["indexed"] == 5, months
             print("PASS metadata-first Ori/Thumb deduplication and month cache counts")
@@ -786,12 +786,460 @@ def test_nested_chmod_000_no_purge(binary):
         print("PASS nested chmod 000 watcher and partial-reconcile SQLite preservation")
 
 
+def test_file_dataline_identifiers_and_uuid_guard(binary):
+    import hashlib
+    import sqlite3
+    with tempfile.TemporaryDirectory(prefix="kokomi-qq-t4-s1-") as temp:
+        home = Path(temp).resolve()
+        # 1) Ordinary non-QQ folder with YYYY-MM/Ori/foo.png and UUID stem must NOT get origin_tag='ori', month fallback, or fake qq_media_key.
+        ordinary = home / "my_folder"
+        ordinary_ori = ordinary / "2026-01" / "Ori"
+        ordinary_ori.mkdir(parents=True)
+        ordinary_foo = ordinary_ori / "foo.png"
+        ordinary_uuid = ordinary_ori / "550e8400-e29b-41d4-a716-446655440000.png"
+        png(ordinary_foo, {"Software": "NovelAI", "Description": "ordinary folder ori"})
+        png(ordinary_uuid, {"Software": "NovelAI", "Description": "ordinary uuid"})
+        sep_ts = datetime(2026, 9, 12, 12, 0, 0).timestamp()
+        os.utime(ordinary_foo, (sep_ts, sep_ts))
+        os.utime(ordinary_uuid, (sep_ts, sep_ts))
+
+        # 2) Real QQ structure: Pic (continuous + braced 32-hex), File (UUID dir + UUID stem Ori/Thumb), dataline (+ .thumb).
+        qq_acct = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_t4slice1"
+        nt_data = qq_acct / "nt_data"
+        pic_dir = nt_data / "Pic"
+        file_dir = nt_data / "File"
+        dataline_dir = nt_data / "dataline"
+        (pic_dir / "2026-06/Ori").mkdir(parents=True)
+        (pic_dir / "2026-06/Thumb").mkdir(parents=True)
+        (file_dir / "Ori/550e8400-e29b-41d4-a716-446655440000").mkdir(parents=True)
+        (file_dir / "Ori/770e8400-e29b-41d4-a716-446655440000").mkdir(parents=True)
+        (file_dir / "Thumb").mkdir(parents=True)
+        (dataline_dir / ".thumb").mkdir(parents=True)
+
+        pic_md5 = "12121212121212121212121212121212"
+        braced_md5 = "34343434343434343434343434343434"
+        pic_ori = pic_dir / "2026-06/Ori" / f"{pic_md5}.png"
+        pic_braced = pic_dir / "2026-06/Thumb" / f"{{{braced_md5}}}_720.png"
+        png(pic_ori, {"Software": "NovelAI", "Description": "pic ori"})
+        png(pic_braced, {"Software": "NovelAI", "Description": "pic braced"})
+
+        file_550e = file_dir / "Ori/550e8400-e29b-41d4-a716-446655440000/image.png"
+        file_770e = file_dir / "Ori/770e8400-e29b-41d4-a716-446655440000/image.png"
+        file_uuid_ori = file_dir / "Ori/880e8400-e29b-41d4-a716-446655440000.png"
+        file_uuid_thumb = file_dir / "Thumb/880e8400-e29b-41d4-a716-446655440000.jpg"
+        png(file_550e, {"Software": "NovelAI", "Description": "file 550e unique"})
+        png(file_770e, {"Software": "NovelAI", "Description": "file 770e other", "Unused": "diff" * 8})
+        png(file_uuid_ori, {"Software": "NovelAI", "Description": "file uuid ori"})
+        from PIL import Image as PilImage
+        PilImage.new("RGB", (128, 128), (12, 120, 210)).save(file_uuid_thumb, format="JPEG")
+
+        dl_photo = dataline_dir / "dl_photo.jpg"
+        dl_thumb = dataline_dir / ".thumb/dl_thumb.jpg"
+        PilImage.new("RGB", (256, 256), (90, 180, 70)).save(dl_photo, format="JPEG", quality=92)
+        PilImage.new("RGB", (64, 64), (90, 180, 70)).save(dl_thumb, format="JPEG", quality=75)
+
+        md5_550e = hashlib.md5(file_550e.read_bytes()).hexdigest()
+        md5_770e = hashlib.md5(file_770e.read_bytes()).hexdigest()
+        md5_880e = hashlib.md5(file_uuid_ori.read_bytes()).hexdigest()
+        md5_dl = hashlib.md5(dl_photo.read_bytes()).hexdigest()
+        md5_dl_thumb = hashlib.md5(dl_thumb.read_bytes()).hexdigest()
+
+        data = home / "state"
+        data.mkdir()
+        exports = home / "exports"
+        exports.mkdir()
+        # Pre-seed legacy path-based star on file_770e before startup
+        (data / "image_stars.json").write_text(json.dumps({
+            "version": 1,
+            "stars": {"path:" + str(file_770e): 1770000000000},
+        }), encoding="utf-8")
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "qce_export_dir": str(exports),
+        }), encoding="utf-8")
+
+        with backend(binary, home, data) as (_, url, runtime):
+            ord_recs = scan(url, ordinary, ai_only=False)
+            assert ord_recs["foo.png"]["origin_tag"] == "", ord_recs["foo.png"]
+            assert ord_recs["foo.png"]["date"].startswith("2026-09-12"), ord_recs["foo.png"]
+            assert request(url, "/api/facets")["origins"]["ori"] == 0
+
+            # Scan Pic + File + dataline together (explicit roots for Slice 1 before Slice 2 resolver)
+            assert request(url, "/api/scan", {
+                "folder": str(pic_dir), "kind": "qq_single",
+                "roots": [str(pic_dir), str(file_dir), str(dataline_dir)],
+                "recursive": True, "ai_only": False, "dedupe": True, "wait": True,
+            })["ok"]
+            wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
+            items = request(url, "/api/query", {"source": "all"})["items"]
+            assert len(items) == 8, f"Expected all 8 distinct QQ files (no UUID dedupe merge!): {items}"
+            by_path = {it["path"]: it for it in items}
+            assert by_path[str(pic_ori)]["origin_tag"] == "ori"
+            assert by_path[str(pic_braced)]["origin_tag"] == "thumb"
+            assert by_path[str(file_550e)]["origin_tag"] == "ori"
+            assert by_path[str(file_uuid_ori)]["origin_tag"] == "ori"
+            assert by_path[str(file_uuid_thumb)]["origin_tag"] == "thumb"
+            assert by_path[str(dl_photo)]["origin_tag"] == ""
+            assert by_path[str(dl_thumb)]["origin_tag"] == "thumb"
+            assert by_path[str(file_770e)]["starred"] is True
+
+            # Star file_550e and dl_photo before QCE sync
+            assert request(url, "/api/star", {"ids": [by_path[str(file_550e)]["id"], by_path[str(dl_photo)]["id"]]})["ok"]
+
+            # Sync QCE export with valid file sightings and invalid/mismatched ones
+            chat_ts = int(datetime(2026, 7, 15, 10, 30, 0).timestamp())
+            export_file = exports / f"group_filetest_{GROUPS[0]}_20260715_103000.json"
+            export_file.write_text(json.dumps({
+                "chatInfo": {"type": "group", "peerUid": GROUPS[0], "name": NAMES[0]},
+                "messages": [
+                    {
+                        "id": "msg-file-valid", "timestamp": chat_ts,
+                        "sender": {"uin": FIRST, "nickname": "文件发送者"},
+                        "content": {"elements": [{"type": "file", "data": {
+                            "filename": "image.png", "md5": md5_550e, "fileSize": file_550e.stat().st_size,
+                        }}]},
+                    },
+                    {
+                        "id": "msg-dl-valid", "timestamp": chat_ts + 10,
+                        "sender": {"uin": SECOND, "nickname": "数据线发送者"},
+                        "content": {"elements": [{"type": "file", "data": {
+                            "filename": "dl_photo.jpg", "md5": md5_dl, "fileSize": dl_photo.stat().st_size,
+                        }}]},
+                    },
+                    {
+                        "id": "msg-file-no-md5", "timestamp": chat_ts + 20,
+                        "sender": {"uin": SECOND, "nickname": "无MD5"},
+                        "content": {"elements": [{"type": "file", "data": {
+                            "filename": "image.png", "fileSize": 123,
+                        }}]},
+                    },
+                    {
+                        "id": "msg-file-zip", "timestamp": chat_ts + 30,
+                        "sender": {"uin": SECOND, "nickname": "压缩包"},
+                        "content": {"elements": [{"type": "file", "data": {
+                            "filename": "archive.zip", "md5": md5_770e, "fileSize": file_770e.stat().st_size,
+                        }}]},
+                    },
+                    {
+                        "id": "msg-ext-mismatch", "timestamp": chat_ts + 40,
+                        "sender": {"uin": SECOND, "nickname": "扩展名不匹配"},
+                        "content": {"elements": [{"type": "file", "data": {
+                            "filename": "dl_thumb.png", "md5": md5_dl_thumb, "fileSize": dl_thumb.stat().st_size,
+                        }}]},
+                    },
+                    {
+                        "id": "msg-size-mismatch", "timestamp": chat_ts + 50,
+                        "sender": {"uin": SECOND, "nickname": "大小不匹配"},
+                        "content": {"elements": [{"type": "file", "data": {
+                            "filename": "880e8400-e29b-41d4-a716-446655440000.png", "md5": md5_880e, "fileSize": 999999,
+                        }}]},
+                    },
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+            os.utime(export_file, (chat_ts, chat_ts))
+            sync_res = request(url, "/api/sync_qce_now", {})
+            assert sync_res.get("ok") and sync_res.get("files") == 1, sync_res
+
+            after_items = request(url, "/api/query", {"source": "all"})["items"]
+            after_by_path = {it["path"]: it for it in after_items}
+            # Valid content_md5 matches
+            rec_550e = after_by_path[str(file_550e)]
+            assert rec_550e["sender_qq"] == FIRST and rec_550e["group_name"] == NAMES[0], rec_550e
+            assert rec_550e["date"].startswith("2026-07-15"), rec_550e
+            assert request(url, f"/api/image_sources?id={rec_550e['id']}")["found"] is True
+            rec_dl = after_by_path[str(dl_photo)]
+            assert rec_dl["sender_qq"] == SECOND and rec_dl["group_name"] == NAMES[0], rec_dl
+
+            # Non-matching / missing-MD5 / non-image / ext-mismatch / size-mismatch stay unmatched
+            assert after_by_path[str(file_770e)]["sender_qq"] == "", after_by_path[str(file_770e)]
+            assert after_by_path[str(dl_thumb)]["sender_qq"] == "", after_by_path[str(dl_thumb)]
+            assert after_by_path[str(file_uuid_ori)]["sender_qq"] == "", after_by_path[str(file_uuid_ori)]
+
+            # Stars preserved across content_md5 computation and QCE sync
+            assert rec_550e["starred"] is True
+            assert rec_dl["starred"] is True
+            assert after_by_path[str(file_770e)]["starred"] is True
+
+        sqlite_path = data / "tiefsee_filter_cache.sqlite"
+        with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+            rows = {row[0]: row[1:] for row in conn.execute("SELECT path, root_kind, qq_media_key, content_md5 FROM file")}
+        assert rows[str(ordinary_foo)] == ("folder", "", ""), rows[str(ordinary_foo)]
+        assert rows[str(ordinary_uuid)] == ("folder", "", ""), rows[str(ordinary_uuid)]
+        assert rows[str(pic_ori)] == ("pic", pic_md5, ""), rows[str(pic_ori)]
+        assert rows[str(pic_braced)] == ("pic", braced_md5, ""), rows[str(pic_braced)]
+        assert rows[str(file_550e)] == ("file", "", md5_550e), rows[str(file_550e)]
+        assert rows[str(file_uuid_ori)] == ("file", "", md5_880e), rows[str(file_uuid_ori)]
+        assert rows[str(dl_photo)] == ("dataline", "", md5_dl), rows[str(dl_photo)]
+        print("PASS Slice 1 identifier separation, UUID guard, non-QQ folder guard, content_md5 QCE file match, and star preservation")
+
+
+def test_whitelist_pic_file_dataline_and_watcher(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-qq-t4-s2-") as tmp:
+        home = Path(tmp).resolve()
+        qq_base = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ"
+        acct_id = "nt_qq_t4slice2"
+        nt_data = qq_base / acct_id / "nt_data"
+        pic_dir = nt_data / "Pic"
+        file_dir = nt_data / "File"
+        dl_dir = nt_data / "dataline"
+
+        (pic_dir / "2026-06/Ori").mkdir(parents=True)
+        (file_dir / "Ori/110e8400-e29b-41d4-a716-446655440000").mkdir(parents=True)
+        (file_dir / "Thumb").mkdir(parents=True)
+        (file_dir / "ThumbTemp").mkdir(parents=True)
+        (nt_data / "nt_db").mkdir(parents=True)
+        (nt_data / "Emoji").mkdir(parents=True)
+
+        pic_md5 = "1234567890abcdef1234567890abcdef"
+        pic_img = pic_dir / "2026-06/Ori" / f"{pic_md5}.png"
+        file_ori = file_dir / "Ori/110e8400-e29b-41d4-a716-446655440000/allowed_file.png"
+        file_thumb = file_dir / "Thumb/allowed_thumb.jpg"
+        file_thumbtemp = file_dir / "ThumbTemp/junk_thumbtemp.png"
+        file_outside = file_dir / "outside_direct.png"
+        file_nonimg = file_dir / "Ori/readme.txt"
+        nt_db_junk = nt_data / "nt_db/db_junk.png"
+        emoji_junk = nt_data / "Emoji/emoji_junk.png"
+
+        png(pic_img, {"Software": "NovelAI", "Description": "pic s2"})
+        png(file_ori, {"Software": "NovelAI", "Description": "file ori s2"})
+        png(file_thumb, {})
+        png(file_thumbtemp, {"Software": "NovelAI", "Description": "skip thumbtemp"})
+        png(file_outside, {"Software": "NovelAI", "Description": "skip direct file"})
+        file_nonimg.write_text("not an image", encoding="utf-8")
+        png(nt_db_junk, {"Software": "NovelAI", "Description": "skip nt_db"})
+        png(emoji_junk, {"Software": "NovelAI", "Description": "skip emoji"})
+
+        data = home / "state"
+        data.mkdir()
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "ai_only": False,
+        }))
+
+        with backend(binary, home, data) as (_, url, _):
+            detect = request(url, "/api/qq_detect")
+            assert detect["ok"] and len(detect["all_accounts"]) == 1, detect
+            assert "unified" not in detect, f"1 account with Pic+File must not trigger unified qq_all: {detect}"
+            acct = detect["all_accounts"][0]
+            assert acct["qq"] == acct_id, acct
+            assert set(acct.get("roots", [])) == {str(pic_dir), str(file_dir)}, acct
+
+            # Scan the account root / qq_single roots
+            res = request(url, "/api/scan", {
+                "folder": str(pic_dir), "kind": "qq_single",
+                "recursive": True, "ai_only": False, "wait": True,
+            })
+            assert res.get("ok"), res
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and not st["scanning"])
+            status = request(url, "/api/scan_status")
+            assert set(status.get("roots", [])) == {str(pic_dir), str(file_dir)}, status
+
+            items = request(url, "/api/query", {"source": "all"})["items"]
+            by_path = {it["path"]: it for it in items}
+            assert set(by_path) == {str(pic_img), str(file_ori), str(file_thumb)}, by_path
+            assert by_path[str(file_ori)]["account"] == acct_id, by_path[str(file_ori)]
+            assert by_path[str(file_thumb)]["account"] == acct_id, by_path[str(file_thumb)]
+
+            # Drop whitelisted and junk files under existing File root while ImageWatcher is active
+            live_file_ok = file_dir / "Ori/220e8400-e29b-41d4-a716-446655440000/live_file_ok.png"
+            live_file_ok.parent.mkdir(parents=True)
+            live_thumbtemp = file_dir / "ThumbTemp/live_thumbtemp.png"
+            live_outside = file_dir / "outside_live.png"
+            png(live_thumbtemp, {"Software": "NovelAI", "Description": "live skip thumbtemp"})
+            png(live_outside, {"Software": "NovelAI", "Description": "live skip direct"})
+            png(live_file_ok, {"Software": "NovelAI", "Description": "live file ok"})
+            wait_for(lambda: any(it["path"] == str(live_file_ok) for it in request(url, "/api/query", {"source": "all"})["items"]), seconds=15)
+
+            # Create nt_data/dataline live under the already-tracked account
+            (dl_dir / ".thumb").mkdir(parents=True)
+            (dl_dir / ".tmp").mkdir(parents=True)
+            (dl_dir / "temp").mkdir(parents=True)
+            dl_ok = dl_dir / "live_dl.png"
+            dl_thumb = dl_dir / ".thumb/live_dl_thumb.jpg"
+            dl_tmp_junk = dl_dir / ".tmp/junk_tmp.png"
+            dl_temp_junk = dl_dir / "temp/junk_temp.jpg"
+            png(dl_tmp_junk, {"Software": "NovelAI", "Description": "skip .tmp"})
+            png(dl_temp_junk, {"Software": "NovelAI", "Description": "skip temp"})
+            png(dl_ok, {"Software": "NovelAI", "Description": "live dataline ok"})
+            png(dl_thumb, {})
+
+            wait_for(
+                lambda: {str(dl_ok), str(dl_thumb)} <= {
+                    it["path"] for it in request(url, "/api/query", {"source": "all"})["items"]
+                },
+                seconds=18,
+            )
+            after_paths = {it["path"]: it for it in request(url, "/api/query", {"source": "all"})["items"]}
+            assert set(after_paths) == {
+                str(pic_img), str(file_ori), str(file_thumb), str(live_file_ok), str(dl_ok), str(dl_thumb),
+            }, after_paths
+            assert after_paths[str(dl_ok)]["account"] == acct_id, after_paths[str(dl_ok)]
+            assert after_paths[str(dl_thumb)]["origin_tag"] == "thumb", after_paths[str(dl_thumb)]
+
+        # Re-open cold to confirm Scanner and ImageWatcher share the exact same dataline/File whitelist rules
+        with backend(binary, home, data) as (_, url, _):
+            assert request(url, "/api/scan", {
+                "folder": str(pic_dir), "kind": "qq_single",
+                "recursive": True, "ai_only": False, "wait": True,
+            }).get("ok")
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and not st["scanning"])
+            cold_paths = {it["path"] for it in request(url, "/api/query", {"source": "all"})["items"]}
+            assert cold_paths == {
+                str(pic_img), str(file_ori), str(file_thumb), str(live_file_ok), str(dl_ok), str(dl_thumb),
+            }, cold_paths
+        print("PASS Slice 2 unified whitelist root resolver for Pic+File+dataline and live ImageWatcher discovery")
+
+
+def test_library_identity_dynamic_all_and_offline_roots(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-qq-t4-s3-") as tmp:
+        home = Path(tmp).resolve()
+        qq_base = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ"
+        acct_a = "nt_qq_acctalpha"
+        acct_b = "nt_qq_acctbravo"
+        acct_c = "nt_qq_acctcharlie"
+
+        pic_a = qq_base / acct_a / "nt_data/Pic"
+        file_a = qq_base / acct_a / "nt_data/File"
+        dl_a = qq_base / acct_a / "nt_data/dataline"
+        pic_b = qq_base / acct_b / "nt_data/Pic"
+        pic_c = qq_base / acct_c / "nt_data/Pic"
+
+        (pic_a / "2026-06/Ori").mkdir(parents=True)
+        (file_a / "Ori/11111111-1111-1111-1111-111111111111").mkdir(parents=True)
+        dl_a.mkdir(parents=True)
+        (pic_b / "2026-06/Ori").mkdir(parents=True)
+
+        img_a1 = pic_a / "2026-06/Ori/11111111111111111111111111111111.png"
+        img_a_file = file_a / "Ori/11111111-1111-1111-1111-111111111111/a_file.png"
+        img_a_dl = dl_a / "a_dl.png"
+        img_b1 = pic_b / "2026-06/Ori/22222222222222222222222222222222.png"
+        png(img_a1, {"Software": "NovelAI", "Description": "alpha pic"})
+        png(img_a_file, {"Software": "NovelAI", "Description": "alpha file"})
+        png(img_a_dl, {"Software": "NovelAI", "Description": "alpha dl"})
+        png(img_b1, {"Software": "NovelAI", "Description": "bravo pic"})
+
+        data = home / "state"
+        data.mkdir()
+        # 1) Legacy fav migration ("kind": "qq", no library_id) -> kind="qq_single" + deterministic library_id
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "ai_only": False,
+            "folder_favs": [
+                {"path": str(pic_a), "name": "Alpha Legacy", "kind": "qq", "qq": acct_a, "roots": []},
+            ],
+        }))
+
+        with backend(binary, home, data) as (_, url, _):
+            cfg = request(url, "/api/config")
+            fav_a = cfg["folder_favs"][0]
+            assert fav_a["kind"] == "qq_single", fav_a
+            assert fav_a.get("library_id"), f"Migrated legacy fav must have deterministic library_id: {fav_a}"
+            assert fav_a.get("account_ids") == [acct_a], fav_a
+
+            # 2) Opening single account with 3 sub-roots (Pic + File + dataline) stays kind == "qq_single"
+            r_single = request(url, "/api/scan", {
+                "folder": str(pic_a), "kind": "qq_single",
+                "library_id": fav_a["library_id"],
+                "recursive": True, "ai_only": False, "wait": True,
+            })
+            assert r_single.get("ok") and r_single.get("library_kind") == "qq_single", r_single
+            assert r_single.get("library_id") == fav_a["library_id"], r_single
+            st_single = request(url, "/api/scan_status")
+            assert st_single.get("library_kind") == "qq_single" and len(st_single.get("roots", [])) == 3, st_single
+            assert request(url, "/api/config")["last_library_kind"] == "qq_single"
+
+            # 3) Open dynamic qq_all with A + B (saves qq_all fav with library_id)
+            r_all = request(url, "/api/scan", {
+                "folder": "全部 QQ 账号", "kind": "qq_all",
+                "recursive": True, "ai_only": False, "wait": True,
+            })
+            assert r_all.get("ok") and r_all.get("library_kind") == "qq_all" and r_all.get("library_id"), r_all
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and not st["scanning"])
+            all_lib_id = r_all["library_id"]
+            assert len(request(url, "/api/query", {"source": "all"})["items"]) == 4
+            # Switch active library back to single A so restart below stays on A and UI/API open of qq_all runs fresh
+            assert request(url, "/api/scan", {
+                "folder": str(pic_a), "kind": "qq_single",
+                "library_id": fav_a["library_id"],
+                "recursive": True, "ai_only": False, "wait": True,
+            }).get("ok")
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and not st["scanning"])
+
+        # 4) Offline restart with NEW Account C added on disk -> dynamic qq_all serves cached snapshot immediately & reconciles C!
+        (pic_c / "2026-07/Ori").mkdir(parents=True)
+        img_c1 = pic_c / "2026-07/Ori/33333333333333333333333333333333.png"
+        png(img_c1, {"Software": "NovelAI", "Description": "charlie pic"})
+        with backend(binary, home, data, env={"KOKOMI_TEST_RECONCILE_PAUSE_BEFORE_PARSE_MS": "1200"}) as (_, url, _):
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and not st["scanning"] and not st.get("reconciling"), seconds=15)
+            # Re-open qq_all dynamically without passing roots
+            r_all2 = request(url, "/api/scan", {
+                "folder": "全部 QQ 账号", "kind": "qq_all", "library_id": all_lib_id,
+                "recursive": True, "ai_only": False,
+            })
+            assert r_all2.get("ok") and r_all2.get("library_id") == all_lib_id, r_all2
+            assert {str(pic_a), str(file_a), str(dl_a), str(pic_b), str(pic_c)} <= set(r_all2.get("roots", [])), r_all2
+            # Cached snapshot MUST become immediately queryable (scanning=False) while C is still paused in background reconcile
+            st_snap = wait_for(
+                lambda: (st := request(url, "/api/scan_status"))
+                and st.get("folder") == "全部 QQ 账号"
+                and st.get("scanning") is False
+                and st.get("reconciling") is True
+                and st,
+                seconds=5,
+            )
+            assert st_snap["reconciling"] is True, st_snap
+            snap_items = {it["path"] for it in request(url, "/api/query", {"source": "all"})["items"]}
+            assert snap_items == {str(img_a1), str(img_a_file), str(img_a_dl), str(img_b1)}, (
+                f"Expected immediate 4 cached items before Account C reconciles, got {snap_items}"
+            )
+            wait_for(lambda: {str(img_a1), str(img_a_file), str(img_a_dl), str(img_b1), str(img_c1)} == {
+                it["path"] for it in request(url, "/api/query", {"source": "all"})["items"]
+            }, seconds=15)
+
+        # 5) Temporary offline / permission-denied Account B preserves cached Bravo entries in qq_all
+        with unreadable_qq_directory(home, pic_b):
+            with backend(binary, home, data) as (_, url, _):
+                wait_for(lambda: (st := request(url, "/api/scan_status")) and st.get("folder") and not st["scanning"] and not st.get("reconciling"), seconds=15)
+                items_off = {it["path"] for it in request(url, "/api/query", {"source": "all"})["items"]}
+                assert str(img_b1) in items_off, f"Offline/chmod-000 Account B must not be pruned from qq_all: {items_off}"
+                assert {str(img_a1), str(img_c1)} <= items_off, items_off
+
+        # 6) Custom qq_multi subset [acct_a, acct_c] excludes acct_b completely
+        with backend(binary, home, data) as (_, url, _):
+            add_multi = request(url, "/api/folder_favs/add", {
+                "kind": "qq_multi", "name": "AC 双号合集", "account_ids": [acct_a, acct_c],
+            })
+            assert add_multi.get("ok") and add_multi.get("added"), add_multi
+            multi_fav = add_multi["added"]
+            assert multi_fav["kind"] == "qq_multi" and multi_fav["library_id"], multi_fav
+            assert set(multi_fav.get("account_ids", [])) == {acct_a, acct_c}, multi_fav
+            assert request(url, "/api/scan", {
+                "folder": multi_fav["path"], "kind": "qq_multi",
+                "library_id": multi_fav["library_id"], "account_ids": [acct_a, acct_c],
+                "recursive": True, "ai_only": False, "wait": True,
+            }).get("ok")
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and not st["scanning"])
+            multi_paths = {it["path"] for it in request(url, "/api/query", {"source": "all"})["items"]}
+            assert multi_paths == {str(img_a1), str(img_a_file), str(img_a_dl), str(img_c1)}, multi_paths
+            assert str(img_b1) not in multi_paths, multi_paths
+            multi_facets = {x["id"] for x in request(url, "/api/facets")["accounts"]["items"]}
+            assert multi_facets == {acct_a, acct_c}, multi_facets
+        print("PASS Slice 3 explicit library_id, qq->qq_single migration, 3-root qq_single, dynamic qq_all, partial snapshot, offline preservation, and qq_multi subset")
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
-    test_discovery(binary)
-    if sys.argv[2:] != ["--discovery-only"]:
-        test(binary)
-        test_timeline_and_watcher_guard(binary)
-        test_multi_account_unified_library(binary)
-        test_dedupe_off_distinct_ids_and_cross_account_move(binary)
-        test_nested_chmod_000_no_purge(binary)
+    if sys.argv[2:] == ["--t4-slice1"]:
+        test_file_dataline_identifiers_and_uuid_guard(binary)
+    elif sys.argv[2:] == ["--t4-slice2"]:
+        test_whitelist_pic_file_dataline_and_watcher(binary)
+    elif sys.argv[2:] == ["--t4-slice3"]:
+        test_library_identity_dynamic_all_and_offline_roots(binary)
+    else:
+        test_discovery(binary)
+        if sys.argv[2:] != ["--discovery-only"]:
+            test(binary)
+            test_timeline_and_watcher_guard(binary)
+            test_multi_account_unified_library(binary)
+            test_dedupe_off_distinct_ids_and_cross_account_move(binary)
+            test_nested_chmod_000_no_purge(binary)
+            test_file_dataline_identifiers_and_uuid_guard(binary)
+            test_whitelist_pic_file_dataline_and_watcher(binary)
+            test_library_identity_dynamic_all_and_offline_roots(binary)
