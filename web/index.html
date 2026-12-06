@@ -164,6 +164,33 @@
   .grid.dense-grid .tomato-badge { top: 22px; right: 4px; font-size: 9.5px; padding: 0 4px; }
   .tomato-box { font-size: 12.5px; line-height: 1.7; color: var(--orange); background: color-mix(in srgb, var(--orange) 9%, transparent); border-radius: var(--radius); padding: 7px 10px; }
   .tomato-box a { color: var(--accent); margin-left: 8px; cursor: pointer; white-space: nowrap; }
+  /* 过滤图（占位元数据）：右栏提示、规则编辑窗口 */
+  .ph-box { font-size: 12.5px; line-height: 1.7; color: var(--yellow); background: color-mix(in srgb, var(--yellow) 9%, transparent); border-radius: var(--radius); padding: 7px 10px; }
+  .ph-box.exc { color: var(--dim); background: var(--card); }
+  .ph-box a { color: var(--accent); margin-left: 8px; cursor: pointer; white-space: nowrap; }
+  .ph-intro { font-size: 12.5px; color: var(--muted); line-height: 1.7; }
+  .ph-intro b { color: var(--text); }
+  .ph-list { display: flex; flex-direction: column; gap: 6px; }
+  .ph-rule { display: flex; align-items: flex-start; gap: 10px; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 9px 11px; }
+  .ph-rule.off { opacity: 0.55; }
+  .ph-rule .ph-main { flex: 1; min-width: 0; }
+  .ph-rule .ph-name { font-weight: 600; font-size: 13px; }
+  .ph-rule .ph-sum { font-size: 12px; color: var(--faint); line-height: 1.6; word-break: break-all; }
+  .ph-rule .ph-count { font-size: 12px; color: var(--yellow); white-space: nowrap; font-variant-numeric: tabular-nums; padding-top: 1px; }
+  .ph-rule .ph-btns { display: flex; gap: 4px; flex: none; }
+  .ph-rule .ph-btns button { padding: 3px 9px; font-size: 12px; }
+  .ph-cond { display: grid; grid-template-columns: 130px 170px 1fr auto; gap: 6px; align-items: start; }
+  .ph-cond select, .ph-cond input, .ph-cond textarea { width: 100%; min-width: 0; }
+  .ph-cond textarea { min-height: 64px; resize: vertical; font-size: 12.5px; line-height: 1.5; }
+  .ph-cond .ph-novalue { font-size: 12px; color: var(--faint); padding: 5px 2px; }
+  .ph-cond button { padding: 4px 8px; }
+  .ph-tip { font-size: 11.5px; color: var(--faint); line-height: 1.6; }
+  .ph-preview { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 9px 11px; display: flex; flex-direction: column; gap: 8px; }
+  .ph-preview .ph-pcount { font-size: 13px; font-weight: 600; }
+  .ph-preview .ph-pcount.err { color: var(--red); }
+  .ph-thumbs { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; }
+  .ph-thumbs img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: var(--radius-sm); background: var(--card); display: block; }
+  .ph-paste { width: 100%; min-height: 220px; font-family: Consolas, monospace; font-size: 12px; }
   .qq-badge { position: absolute; bottom: 6px; right: 6px; font-size: 11px; font-weight: 600; line-height: 1.6; background: var(--badge-bg); color: var(--blue); padding: 0 6px; border-radius: var(--radius-sm); max-width: calc(100% - 64px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-flex; align-items: center; gap: 3px; }
   .qq-badge:hover { background: var(--card); color: var(--text); }
   .qq-badge.is-fav { color: var(--accent); }
@@ -634,6 +661,10 @@
       <div class='ff-head'>相似图</div>
       <label class='chk' title='图库建好以后，在后台用很低的优先级给每张图算一个「指纹」，「找相似图」靠它。扫描时会自动暂停，不影响正常使用。&#10;关掉以后只在你找相似图时当场算那一张，没算过的图就找不到'><input type='checkbox' id='chkSimIndex' checked onchange='onSimIndexChange()' /> 后台建立相似图索引</label>
       <div class='opt-note' id='simIndexStatus'></div>
+      <div class='ff-head'>过滤图</div>
+      <label class='chk' title='有人把原来的元数据删掉，再写上 👻👻👻、Cleaned、19irl, 5olo 这类占位内容。&#10;打开后，命中过滤规则的图归到来源「过滤图」，其它地方（全部来源、NovelAI、模型筛选、搜索）都不再出现'><input type='checkbox' id='chkPhFilter' onchange='onPhFilterChange()' /> 过滤占位元数据图</label>
+      <div class='opt-thumb'><button onclick='openPhModal()' title='自己设定什么样的元数据算占位（黑名单）'><svg class='i'><use href='#i-sliders'/></svg><span>编辑过滤规则…</span></button></div>
+      <div class='opt-note' id='phStatus'></div>
       <div class='ff-head'>缩略图缓存</div>
       <div class='opt-thumb'>
         <button id='btnThumbCache' onclick='clearThumbCache()' title='缩略图缓存占用（点击清空）'><svg class='i'><use href='#i-trash'/></svg><span class='t' id='thumbCacheText'>缩略图 …</span></button>
@@ -662,6 +693,7 @@
       <option value='other_ai'>其它AI</option>
       <option value='none'>无数据</option>
       <option value='anim'>动图（GIF / WebP）</option>
+      <option value='filtered'>过滤图</option>
     </select>
     <select id='modelFilter' onchange='resetPageAndQuery()' title='按模型系列筛选：只列出当前来源里出现过的系列（NovelAI 按大型号，其它按 Anima / Krea 2 / MOSS 等系列）'>
       <option value=''>全部模型</option>
@@ -833,6 +865,7 @@
       <span id='sideModelPill' class='model-pill' title='点击按此模型系列筛选' onclick='filterBySelectedModel()'></span>
     </div>
     <div id='sideTomato' class='tomato-box' style='display:none;'></div>
+    <div id='sidePh' class='ph-box' style='display:none;'></div>
     <div class='meta-line' id='sideMeta'>点击左侧图片查看详情，双击直接打开大图。</div>
     <div id='wfRow' class='row' style='display:none;'>
       <button id='btnExportWf' class='success' onclick='exportWorkflow()' title='导出后可直接拖进 ComfyUI 加载'><svg class='i'><use href='#i-download'/></svg>ComfyUI 工作流</button>
@@ -920,6 +953,13 @@
     <div id='updateBox' class='guide-tip' style='padding:0 16px 8px;'></div>
     <div class='guide-tip' style='padding:0 16px 10px;'>完整使用说明、下载新版本：<a href='https://github.com/kokomichanchan/Kokomi-AI-Image-Finder' target='_blank' rel='noopener'>github.com/kokomichanchan/Kokomi-AI-Image-Finder</a></div>
     <div class='modal-foot'><button class='primary' onclick='closeModal("helpModal")'>知道了</button></div>
+  </div>
+</div>
+<div id='phModal' class='modal-mask' style='display:none;' onmousedown='if (event.target === this) closePhModal()'>
+  <div class='modal'>
+    <div class='modal-head'><svg class='i'><use href='#i-sliders'/></svg><span id='phTitle'>过滤规则</span><button class='x' onclick='closePhModal()' title='关闭'><svg class='i'><use href='#i-x'/></svg></button></div>
+    <div class='modal-body' id='phBody'></div>
+    <div class='modal-foot' id='phFoot'></div>
   </div>
 </div>
 <div id='choiceModal' class='modal-mask' style='display:none;'>
@@ -1166,7 +1206,7 @@ function senderLabel(it) {
   if (f) return f.note || it.sender_name || it.sender_qq;
   return it.sender_name || ('QQ ' + it.sender_qq);
 }
-const SOURCE_LABEL = { all: '全部来源', meta: '有元数据', novelai: 'NovelAI', comfyui: 'ComfyUI', other_ai: '其它AI', none: '无数据', anim: '动图（GIF / WebP）' };
+const SOURCE_LABEL = { all: '全部来源', meta: '有元数据', novelai: 'NovelAI', comfyui: 'ComfyUI', other_ai: '其它AI', none: '无数据', anim: '动图（GIF / WebP）', filtered: '过滤图' };
 const ORIGIN_LABEL = { ori: 'Ori 原图', thumb: 'Thumb 缩略图', '': '其他目录' };
 function senderTip(it) {
   const f = findFav(it.sender_qq), nm = (f && f.note) || it.sender_name || '';
@@ -1602,6 +1642,7 @@ async function bgSyncCheck() {
     if (st.scan_error) setStatus(st.scan_error);
     if ('sim_total' in st) renderSimIndexStatus(st);
     applyAnimStatus(st);
+    applyPhStatus(st);
     if (typeof st.tomato_version === 'number' && st.tomato_version !== lastTomatoVersion) { lastTomatoVersion = st.tomato_version; refreshTomatoFlags(); }
     if (!st.scanning && applyLibraryMode(st.qq_library)) { resetPageAndQuery(); return; }
     if (!st.scanning && st.version && st.version !== lastDataVersion) {
@@ -2448,6 +2489,7 @@ function renderSidePanel(it) {
   renderSideMeta(it);
   loadItemDims(it);
   renderSideTomato();
+  renderSidePh();
   const dn = $('sideDropNote');
   if (it.drop) {
     dn.style.display = 'block';
@@ -2554,7 +2596,7 @@ function renderModelOptions(keep) {
   const srcRaw = document.getElementById('sourceFilter').value, src = srcRaw === 'meta' || srcRaw === 'anim' ? 'all' : srcRaw; // 有元数据 / 动图：模型列表同全部来源
   const list = (facets && facets.families) || [];
   let html = `<option value=''>全部模型</option>`;
-  if (src === 'none') { sel.innerHTML = html; sel.value = ''; sel.disabled = true; return; }
+  if (src === 'none' || src === 'filtered') { sel.innerHTML = html; sel.value = ''; sel.disabled = true; return; } // 无数据 / 过滤图：没有可选的模型
   sel.disabled = false;
   const merge = items => {
     const m = new Map();
@@ -2762,18 +2804,25 @@ function openDropLightbox(idx) {
   $('lightbox').classList.add('drop-mode');
   if (lbOpen) { applyDropInfoRule(); lbRender(); } else openLightbox();
 }
-// 拖入的图：有元数据一律展开右边信息栏；没有元数据也默认展开，用户在看无元数据的拖入图时关掉了，就记住（localStorage tf_drop_nometa_info=0），
-// 下次拖入无元数据的图也不展开，改为在信息按钮下面提示「无元数据」1 秒后淡出。不改平时大图的设置（tf_lb_info）
+// 大图信息栏开不开（用户定的规则）：有元数据的图（图库的、拖入的都一样）打开 / 翻到时一律打开信息栏；
+// 只有无元数据的图记住开关（localStorage tf_nometa_info，默认打开）：在无元数据的图上关掉就记成 0，下次打开 / 翻到 / 拖入无元数据的图保持关闭，
+// 并在信息按钮下面提示「无元数据」。在有元数据的图上手动开关只管当前这张，不记住。
 function dropHasMeta(it) { return !!(it && it.source && it.source !== 'none'); }
-function dropInfoDefault(it) { return dropHasMeta(it) || lsGet('tf_drop_nometa_info') !== '0'; }
-function applyDropInfoRule() {
-  if (!dropMode) return;
-  const on = dropInfoDefault(selectedItem);
-  if (on !== lbInfoOn) { lbInfoOn = on; $('lightbox').classList.toggle('with-info', on); }
+(function migrateNoMetaInfo() {
+  if (lsGet('tf_nometa_info')) return;
+  const old = lsGet('tf_drop_nometa_info') || lsGet('tf_lb_info'); // 旧版：拖入的图 / 图库大图各记一份；用户关过的沿用为「无元数据的图关着」
+  if (old === '0' || old === '1') lsSet('tf_nometa_info', old);
+})();
+function infoDefaultFor(it) { return dropHasMeta(it) || lsGet('tf_nometa_info') !== '0'; }
+function applyInfoRule() {
+  if (!selectedItem) return;
+  const on = infoDefaultFor(selectedItem);
+  if (on !== lbInfoOn) { lbInfoOn = on; $('lightbox').classList.toggle('with-info', on); $('lbInfoBtn').classList.toggle('active', on); }
   maybeNoMetaHint();
 }
+function applyDropInfoRule() { applyInfoRule(); }
 let noMetaHintTimer = 0;
-// 大图里换到一张无元数据的图（打开、翻页、拖入）且信息栏关着时提示；图库的图按平时记住的开关（tf_lb_info），拖入的图按 tf_drop_nometa_info
+// 大图里换到一张无元数据的图（打开、翻页、拖入）且信息栏关着时提示
 function maybeNoMetaHint() {
   if (lbOpen && !lbInfoOn && selectedItem && !dropHasMeta(selectedItem)) showNoMetaHint(); else hideNoMetaHint(); // 直接算位置（getBoundingClientRect 会同步排版），不用 rAF：窗口被挡住时 rAF 会暂停
 }
@@ -2835,7 +2884,7 @@ function refreshCheckedUI() {
 }
 function onGlobalKey(e) {
   if (isModalOpen()) {
-    if (e.key === 'Escape' && $('choiceModal').style.display === 'none') { if ($('qceModal').style.display !== 'none') closeQceSettings(); ['healthModal', 'helpModal', 'guideModal'].forEach(closeModal); }
+    if (e.key === 'Escape' && $('choiceModal').style.display === 'none') { if ($('qceModal').style.display !== 'none') closeQceSettings(); if ($('phModal').style.display !== 'none') { if (phView === 'list') closePhModal(); else renderPhList(); } ['healthModal', 'helpModal', 'guideModal'].forEach(closeModal); }
     return;
   }
   if (e.key === 'Escape' && isQceMenuOpen()) { closeQceMenu(); e.preventDefault(); return; }
@@ -3174,9 +3223,7 @@ function openLightbox() {
   hideScanGuide(); closeFolderFavMenu(); closeOptMenu(); closeSideDd(); if (isQceMenuOpen()) closeQceMenu(); // 气泡和下拉菜单不能浮在大图上（审查 B14）
   lbOpen = true;
   if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); // 焦点留在下面的按钮上时 Enter 会误触它
-  // v1.6 前默认不显示、旧版记下的「关」是在旧默认下存的：升级后清掉一次，改成默认显示
-  if (!lsGet('tf_lb_info_v2')) { lsSet('tf_lb_info', ''); lsSet('tf_lb_info_v2', '1'); }
-  lbInfoOn = dropMode ? dropInfoDefault(selectedItem) : lsGet('tf_lb_info') !== '0'; // 默认显示信息栏；用户关掉（I 键 / 信息按钮）后记住，下次打开大图也保持关闭（拖入的图另算，见 applyDropInfoRule）
+  lbInfoOn = infoDefaultFor(selectedItem); // 有元数据一律打开；无元数据按记住的开关（见 applyInfoRule）
   const box = $('lightbox');
   box.classList.toggle('with-info', lbInfoOn);
   box.style.display = 'block';
@@ -3199,8 +3246,7 @@ function closeLightbox(fromClick) {
 // 大图右侧信息栏（I 键）：提示词、发送者、群、模型（审查功能建议 7）
 function lbToggleInfo() {
   lbInfoOn = !lbInfoOn;
-  if (!dropMode) lsSet('tf_lb_info', lbInfoOn ? '1' : '0'); // 看拖入的图时不改平时的设置
-  else if (!dropHasMeta(selectedItem)) lsSet('tf_drop_nometa_info', lbInfoOn ? '1' : '0'); // 拖入无元数据的图：记住开关，下次拖入无元数据的图照这个来
+  if (!dropHasMeta(selectedItem)) lsSet('tf_nometa_info', lbInfoOn ? '1' : '0'); // 只有无元数据的图记住开关；有元数据的图手动开关只管当前这张
   if (lbInfoOn) hideNoMetaHint();
   $('lightbox').classList.toggle('with-info', lbInfoOn);
   if (lbView.fit) lbFit();
@@ -3354,7 +3400,7 @@ function lbRender() {
     loading.style.display = 'block';
     img.dataset.id = String(selectedItem.id);
     img.src = imgUrl(selectedItem);
-    maybeNoMetaHint(); // 换了一张图：无元数据且信息栏关着时提示
+    applyInfoRule(); // 换了一张图：有元数据打开信息栏，无元数据按记住的开关（关着时提示）
   } else if (lbView.fit) lbFit();
   const tail = ` · ${selectedItem.name} · ${selectedItem.date || ''}${selectedItem.model ? ' · ' + selectedItem.model : ''}${selectedItem.untomato ? ' · 已解除小番茄混淆' : ''}${selectedItem.tomato && !selectedItem.drop ? ' · 小番茄混淆图（已自动还原）' : ''}`;
   if (dropMode) $('lbInfo').textContent = `拖入的图片 ${dropIdx + 1} / ${dropList.length}` + tail;
@@ -3569,7 +3615,7 @@ async function exportMetaPng() {
 // ===== QCE 集成：状态 / 开关 / 一键更新 / 设置 =====
 let qceStatus = null, qceBusy = '', qceJobSeen = null, qceGroups = [], qceGroupChecked = new Set(), qceGroupsApiUp = false, qceGroupsLoaded = false;
 
-function isModalOpen() { return ['qceModal', 'choiceModal', 'healthModal', 'helpModal', 'guideModal'].some(id => $(id).style.display !== 'none'); }
+function isModalOpen() { return ['qceModal', 'choiceModal', 'healthModal', 'helpModal', 'guideModal', 'phModal'].some(id => $(id).style.display !== 'none'); }
 function closeModal(id) { const m = $(id); if (m) m.style.display = 'none'; }
 function openHelp() { $('helpModal').style.display = 'flex'; renderUpdateBox(); }
 
@@ -3967,6 +4013,228 @@ function fmtPrompt(t) {
     .replace(/\u0004(.)\u0005/g, (m, c) => `<b class='w ${c === '{' || c === '}' ? 'up' : 'dn'}'>${c}</b>`)
     .replace(/\u000e([^\u000f]*)\u000f/g, (m, n) => `<b class='w ${parseFloat(n) >= 1 ? 'up' : 'dn'}'>${n}</b>`)
     .replace(/\u0006([^\u0007]*)\u0007/g, `<span class='artist'>$1</span>`);
+}
+
+// ===== 过滤图（占位元数据）：用户自己定规则（黑名单），命中的图归到来源「过滤图」 =====
+// 一条规则 = 若干条件，全部满足才算命中；多条规则之间任一命中即算。规则、总开关存在配置里（后台 PlaceholderFilter.cs / PlaceholderRules.cs）
+const PH_FIELDS = {
+  source:    { label: '来源', ops: { eq: '是' }, kind: 'source' },
+  model:     { label: '模型名', ops: { eq_any: '等于（任一行）', contains_any: '包含（任一行）', empty: '是空的', regex: '符合正则' } },
+  positive:  { label: '正向提示词', ops: { eq_any: '等于（任一行）', contains_any: '包含（任一行）', symbols_only: '只有 emoji / 符号', empty: '是空的', regex: '符合正则' } },
+  negative:  { label: '负向提示词', ops: { empty: '是空的', contains_any: '包含（任一行）' } },
+  pos_tags:  { label: '正向标签数', ops: { lt: '少于', eq: '等于' }, kind: 'num' },
+  pos_chars: { label: '正向字数', ops: { lt: '少于' }, kind: 'num' },
+  all_chars: { label: '所有提示词总字数', ops: { lt: '少于' }, kind: 'num' },
+  chars:     { label: 'NAI 角色词个数', ops: { eq: '等于', lt: '少于' }, kind: 'num' },
+  size:      { label: '参数尺寸', ops: { zero: '宽或高为 0', min_lt: '宽或高小于', mismatch: '和图片实际比例对不上' }, param: true },
+  steps:     { label: '步数', ops: { eq: '等于', lt: '少于' }, kind: 'num', param: true },
+  cfg:       { label: 'CFG', ops: { eq: '等于', lt: '少于' }, kind: 'num', param: true },
+  seed:      { label: '种子', ops: { eq_any: '等于（任一行）' }, param: true },
+  software:  { label: '软件', ops: { eq_any: '等于（任一行）', contains_any: '包含（任一行）', not_any: '不是（每一行都不是）', empty: '是空的' }, param: true },
+  sampler:   { label: '采样器', ops: { eq_any: '等于（任一行）', empty: '是空的' }, param: true },
+};
+const PH_NOVALUE = ['empty', 'symbols_only', 'zero', 'mismatch'];
+const PH_SRC = { novelai: 'NovelAI', comfyui: 'ComfyUI', other_ai: '其它AI' };
+let phData = null, phEdit = null, phEditIdx = -1, phPreviewTimer = 0, phPreviewSeq = 0, phView = 'list';
+let phInfo = { version: -1, filter: false, done: 0, total: 0, running: false };
+function phParamsIncomplete() { return phInfo.total > 0 && phInfo.done < phInfo.total; }
+function phRuleNeedsParams(r) { return (r.conditions || []).some(c => PH_FIELDS[c.field] && PH_FIELDS[c.field].param); }
+function phCondText(c) {
+  const f = PH_FIELDS[c.field]; if (!f) return '（不认识的条件）';
+  const op = f.ops[c.op] || c.op;
+  if (PH_NOVALUE.includes(c.op)) return `${f.label}${op}`;
+  if (f.kind === 'source') return `${f.label}是 ${PH_SRC[c.value] || c.value}`;
+  const lines = String(c.value || '').split('\n').map(x => x.trim()).filter(Boolean);
+  const shown = lines.slice(0, 4).join(' / ') + (lines.length > 4 ? ` 等 ${lines.length} 行` : '');
+  return `${f.label}${op.replace('（任一行）', '').replace('（每一行都不是）', '')} ${shown}`;
+}
+function phStripRule(r) { return { id: r.id || '', name: r.name || '', enabled: r.enabled !== false, conditions: (r.conditions || []).map(c => ({ field: c.field, op: c.op, value: c.value || '' })) }; }
+function phRulesForSave() { return ((phData && phData.rules) || []).map(phStripRule); }
+
+// ---------- 后台状态（/api/scan_status 每次轮询都会带上） ----------
+function applyPhStatus(st, force) {
+  if (!('ph_version' in st)) return;
+  const changed = st.ph_version !== phInfo.version;
+  phInfo = { version: st.ph_version, filter: !!st.ph_filter, done: st.ph_params_done || 0, total: st.ph_params_total || 0, running: !!st.ph_params_running };
+  $('chkPhFilter').checked = phInfo.filter;
+  const n = (st.stats && st.stats.filtered) || 0;
+  $('phStatus').textContent = `命中 ${n} 张` + (phParamsIncomplete() ? ` · 参数读取中 ${Math.floor(phInfo.done * 100 / phInfo.total)}%` : '') + (phInfo.filter ? '' : '（总开关关着：只在「过滤图」里列出，其它地方照常显示）');
+  if ((changed || force) && !st.scanning) {
+    updateSourceCounts(st.stats || {});
+    // 正在看「过滤图」：命中的图变了（读到新参数 / 改了规则），列表跟着刷新
+    if (!force && $('sourceFilter').value === 'filtered') runQuery({ keepScroll: true });
+  }
+}
+async function afterPhChange() {
+  const st = await api('/api/scan_status');
+  if (!st.error) applyPhStatus(st, true);
+  await loadFacets();
+  runQuery({ keepScroll: true });
+}
+async function onPhFilterChange() {
+  const on = $('chkPhFilter').checked;
+  const r = await api('/api/ph_rules', { filter_on: on });
+  if (r.error) { toast(r.error, 'err'); $('chkPhFilter').checked = !on; return; }
+  phData = r;
+  toast(on ? `已打开：命中规则的 ${r.matched} 张图归到「过滤图」` : '已关闭：所有图照常显示', 'ok', { timeout: 3000 });
+  afterPhChange();
+}
+
+// ---------- 右栏 / 大图信息栏：命中了哪条规则 ----------
+function renderSidePh() {
+  const box = $('sidePh'), it = selectedItem;
+  if (!it || it.drop || (!it.ph && !it.ph_exc)) { box.style.display = 'none'; box.innerHTML = ''; return; }
+  box.style.display = 'block';
+  box.classList.toggle('exc', !it.ph);
+  box.innerHTML = it.ph
+    ? `${ico('alert', 'sm')} 命中过滤规则「${esc(it.ph)}」：元数据看起来是占位内容${phInfo.filter ? '，已归到「过滤图」' : ''}。<a onclick='phMarkException(true)' title='以后不再按规则过滤这张图'>这张不是占位图</a><a onclick='openPhModal()'>规则…</a>`
+    : `已标为「不是占位图」（本来会命中「${esc(it.ph_exc)}」）。<a onclick='phMarkException(false)'>撤销</a>`;
+}
+async function phMarkException(add) {
+  const it = selectedItem; if (!it) return;
+  const r = await api('/api/ph_exception', { id: it.id, add });
+  if (r.error) return toast(r.error, 'err');
+  it.ph = r.ph || undefined; it.ph_exc = r.ph_exc || undefined;
+  renderSidePh();
+  toast(add ? '已标为不是占位图，不再过滤它' : '已撤销，按规则判断', 'ok', { timeout: 2500 });
+  afterPhChange();
+}
+
+// ---------- 规则编辑窗口 ----------
+async function openPhModal() {
+  closeOptMenu();
+  $('phModal').style.display = 'flex';
+  $('phBody').innerHTML = `<div class='ph-intro'>读取中…</div>`; $('phFoot').innerHTML = '';
+  const r = await api('/api/ph_rules');
+  if (r.error) { $('phBody').innerHTML = `<div class='ph-intro'>${esc(r.error)}</div>`; return; }
+  phData = r; phView = 'list'; renderPhList();
+}
+function closePhModal() { $('phModal').style.display = 'none'; clearTimeout(phPreviewTimer); phEdit = null; }
+function renderPhList() {
+  phView = 'list';
+  $('phTitle').textContent = '过滤规则';
+  const rules = phData.rules || [];
+  const pinc = phParamsIncomplete();
+  let h = `<div class='ph-intro'>有人把原来的元数据删掉，再写上 👻👻👻、Cleaned、19irl, 5olo 这类占位内容，图看起来带元数据，其实没有。在这里设定<b>什么样的元数据算占位</b>：
+    一条规则里的条件<b>全部满足</b>才算命中，<b>任一条</b>启用的规则命中就归到「过滤图」。<br>
+    总开关在「选项」里（现在：<b>${phData.filter_on ? '开' : '关'}</b>）。关着时命中的图只在来源「过滤图」里列出，其它地方照常显示。
+    ${pinc ? `<br>尺寸 / 步数 / CFG / 种子 / 软件 / 采样器要先从图片里读出来，后台正在读（${Math.floor(phInfo.done * 100 / phInfo.total)}%），读完前这类规则命中的会偏少。` : ''}</div>`;
+  h += `<div class='ph-list'>` + (rules.length ? rules.map((r, i) => `
+    <div class='ph-rule ${r.enabled ? '' : 'off'}'>
+      <input type='checkbox' ${r.enabled ? 'checked' : ''} onchange='phToggle(${i}, this.checked)' title='启用 / 停用这条规则' style='margin-top:3px' />
+      <div class='ph-main'><div class='ph-name'>${esc(r.name)}</div><div class='ph-sum'>${(r.conditions || []).map(c => esc(phCondText(c))).join('　并且　')}</div></div>
+      <span class='ph-count'>${r.enabled ? `命中 ${r.count} 张` : '已停用'}${r.needs_params && pinc ? '（参数读取中）' : ''}</span>
+      <span class='ph-btns'><button onclick='phEditRule(${i})'>编辑</button><button onclick='phDelete(${i})' title='删除这条规则'>${ico('trash', 'sm')}</button></span>
+    </div>`).join('') : `<div class='ph-intro'>还没有规则。可以点「新建规则」，或「恢复默认规则」。</div>`) + `</div>`;
+  h += `<div class='ph-tip'>${phData.exceptions ? `已有 ${phData.exceptions} 张图被标为「不是占位图」（在右栏点「撤销」可以恢复）。` : ''}${phData.using_defaults ? '现在用的是内置默认规则。' : ''}</div>`;
+  $('phBody').innerHTML = h;
+  $('phFoot').innerHTML = `<button onclick='phEditRule(-1)'>${ico('plus', 'sm')}新建规则</button><button onclick='phReset()'>${ico('reset', 'sm')}恢复默认规则</button><button onclick='phCopy()'>${ico('copy', 'sm')}复制规则</button><button onclick='phPasteView()'>${ico('import', 'sm')}粘贴规则</button><span style='flex:1'></span><button class='primary' onclick='closePhModal()'>完成</button>`;
+}
+async function phSave(rules) {
+  const r = await api('/api/ph_rules', { rules });
+  if (r.error) { toast(r.error, 'err'); return false; }
+  phData = r;
+  afterPhChange();
+  return true;
+}
+async function phToggle(i, on) { const rules = phRulesForSave(); rules[i].enabled = on; if (await phSave(rules)) renderPhList(); }
+async function phDelete(i) {
+  const rule = phData.rules[i]; if (!rule) return;
+  const c = await uiChoice('删除规则', `删除「${esc(rule.name)}」？`, [{ key: '', label: '取消' }, { key: 'del', label: '删除', cls: 'danger' }]);
+  if (c !== 'del') return;
+  const rules = phRulesForSave(); rules.splice(i, 1);
+  if (await phSave(rules)) renderPhList();
+}
+async function phReset() {
+  const c = await uiChoice('恢复默认规则', '把规则恢复成内置的默认规则（你自己加的规则会被替换掉，例外名单保留）？', [{ key: '', label: '取消' }, { key: 'ok', label: '恢复默认', cls: 'primary' }]);
+  if (c !== 'ok') return;
+  const r = await api('/api/ph_reset', {});
+  if (r.error) return toast(r.error, 'err');
+  phData = r; renderPhList(); afterPhChange();
+}
+function phCopy() {
+  const text = JSON.stringify({ kokomi_ph_rules: 1, rules: phRulesForSave().map(r => ({ name: r.name, enabled: r.enabled, conditions: r.conditions })) }, null, 1);
+  navigator.clipboard.writeText(text).then(() => toast('已复制全部规则，可以粘贴给别人导入', 'ok'), () => toast('复制失败', 'err'));
+}
+function phPasteView() {
+  phView = 'paste';
+  $('phTitle').textContent = '粘贴规则';
+  $('phBody').innerHTML = `<div class='ph-intro'>把别人用「复制规则」复制出来的内容粘贴到下面。导入的规则会加在现有规则后面，重名的自动改名。</div><textarea id='phPasteText' class='ph-paste' placeholder='{"kokomi_ph_rules":1,"rules":[…]}'></textarea><div class='fld-err' id='phPasteErr'></div>`;
+  $('phFoot').innerHTML = `<button onclick='renderPhList()'>返回</button><button class='primary' onclick='phPasteApply()'>导入</button>`;
+  setTimeout(() => $('phPasteText').focus(), 30);
+}
+async function phPasteApply() {
+  let data;
+  try { data = JSON.parse($('phPasteText').value); } catch (e) { $('phPasteErr').textContent = '内容不是有效的规则（JSON 格式不对）'; return; }
+  const list = Array.isArray(data) ? data : (data && Array.isArray(data.rules) ? data.rules : null);
+  if (!list || !list.length) { $('phPasteErr').textContent = '没有找到规则'; return; }
+  const rules = phRulesForSave(), names = new Set(rules.map(r => r.name.toLowerCase()));
+  for (const x of list) {
+    if (!x || !Array.isArray(x.conditions)) continue;
+    let name = String(x.name || '导入的规则').slice(0, 50), k = 2;
+    while (names.has(name.toLowerCase())) name = `${String(x.name || '导入的规则').slice(0, 46)} (${k++})`;
+    names.add(name.toLowerCase());
+    rules.push({ id: '', name, enabled: x.enabled !== false, conditions: x.conditions.map(c => ({ field: String(c.field || ''), op: String(c.op || ''), value: String(c.value == null ? '' : c.value) })) });
+  }
+  if (await phSave(rules)) { toast(`已导入 ${list.length} 条规则`, 'ok'); renderPhList(); }
+}
+function phEditRule(i) {
+  phEditIdx = i;
+  phEdit = i >= 0 ? phStripRule(phData.rules[i]) : { id: '', name: '', enabled: true, conditions: [{ field: 'positive', op: 'eq_any', value: '' }] };
+  renderPhEditor();
+}
+function phCondRow(c, i) {
+  const f = PH_FIELDS[c.field] || PH_FIELDS.positive;
+  const fieldSel = `<select onchange='phSetField(${i}, this.value)'>` + Object.entries(PH_FIELDS).map(([k, v]) => `<option value='${k}' ${k === c.field ? 'selected' : ''}>${v.label}${v.param ? ' *' : ''}</option>`).join('') + `</select>`;
+  const opSel = `<select onchange='phSetOp(${i}, this.value)'>` + Object.entries(f.ops).map(([k, v]) => `<option value='${k}' ${k === c.op ? 'selected' : ''}>${v}</option>`).join('') + `</select>`;
+  let val;
+  if (PH_NOVALUE.includes(c.op)) val = `<div class='ph-novalue'>（不用填）</div>`;
+  else if (f.kind === 'source') val = `<select oninput='phSetVal(${i}, this.value)'>` + Object.entries(PH_SRC).map(([k, v]) => `<option value='${k}' ${k === c.value ? 'selected' : ''}>${v}</option>`).join('') + `</select>`;
+  else if (f.kind === 'num' || c.op === 'min_lt') val = `<input type='number' value='${esc(c.value)}' oninput='phSetVal(${i}, this.value)' placeholder='数字' />`;
+  else if (c.op.endsWith('_any')) val = `<textarea oninput='phSetVal(${i}, this.value)' placeholder='每行写一个，命中任一行就算'>${esc(c.value)}</textarea>`;
+  else val = `<input type='text' value='${esc(c.value)}' oninput='phSetVal(${i}, this.value)' placeholder='${c.op === 'regex' ? '正则表达式，不分大小写' : ''}' />`;
+  return `<div class='ph-cond'>${fieldSel}${opSel}${val}<button onclick='phDelCond(${i})' title='删掉这个条件'>${ico('x', 'sm')}</button></div>`;
+}
+function renderPhEditor() {
+  phView = 'edit';
+  $('phTitle').textContent = phEditIdx >= 0 ? '编辑规则' : '新建规则';
+  const e = phEdit;
+  $('phBody').innerHTML = `<div><div class='fld-label'>规则名称</div><input type='text' id='phName' maxlength='60' value='${esc(e.name)}' placeholder='比如：Cleaned 占位' style='width:100%' oninput='phEdit.name = this.value' /></div>
+    <div><div class='fld-label'>条件（全部满足才算命中）</div><div id='phConds' style='display:flex;flex-direction:column;gap:6px'>${e.conditions.map(phCondRow).join('')}</div>
+    <button style='margin-top:6px' onclick='phAddCond()'>${ico('plus', 'sm')}添加条件</button></div>
+    <div class='ph-tip'>「等于」不分大小写，也不管首尾空格和末尾的省略号、感叹号；「正向标签数」按逗号分开数，不算 {} [] 1.2:: 这些权重写法；「所有提示词总字数」= 正向 + 所有角色提示词，不算负向，空格不算字；带 * 的条件要从图片里读参数，后台读完之前命中的会偏少。</div>
+    <div class='ph-preview' id='phPreview'><div class='ph-pcount'>预览：计算中…</div></div>`;
+  $('phFoot').innerHTML = `<button onclick='renderPhList()'>返回</button><button class='primary' onclick='phSaveEdit()'>保存</button>`;
+  phSchedulePreview(0);
+}
+function phSetField(i, field) { const f = PH_FIELDS[field]; const c = phEdit.conditions[i]; c.field = field; c.op = Object.keys(f.ops)[0]; c.value = f.kind === 'source' ? 'novelai' : ''; phRerenderConds(); }
+function phSetOp(i, op) { phEdit.conditions[i].op = op; if (PH_NOVALUE.includes(op)) phEdit.conditions[i].value = ''; phRerenderConds(); }
+function phSetVal(i, v) { phEdit.conditions[i].value = v; phSchedulePreview(); }
+function phAddCond() { phEdit.conditions.push({ field: 'model', op: 'eq_any', value: '' }); phRerenderConds(); }
+function phDelCond(i) { phEdit.conditions.splice(i, 1); phRerenderConds(); }
+function phRerenderConds() { $('phConds').innerHTML = phEdit.conditions.map(phCondRow).join(''); phSchedulePreview(); }
+function phSchedulePreview(delay) { clearTimeout(phPreviewTimer); phPreviewTimer = setTimeout(phRunPreview, delay === undefined ? 400 : delay); }
+async function phRunPreview() {
+  if (phView !== 'edit' || !phEdit) return;
+  const box = $('phPreview'); if (!box) return;
+  const seq = ++phPreviewSeq;
+  const rule = Object.assign({}, phEdit, { name: (phEdit.name || '').trim() || '预览' });
+  const r = await api('/api/ph_preview', { rule });
+  if (seq !== phPreviewSeq || phView !== 'edit') return;
+  if (!r.ok) { box.innerHTML = `<div class='ph-pcount err'>${esc(r.error || '规则还不完整')}</div>`; return; }
+  const pinc = r.needs_params && phParamsIncomplete();
+  box.innerHTML = `<div class='ph-pcount'>当前图库命中 ${r.count} 张${pinc ? '（参数还在读，读完可能更多）' : ''}${r.count > 12 ? '，下面是最新的 12 张' : ''}</div>` +
+    (r.samples && r.samples.length ? `<div class='ph-thumbs'>${r.samples.map(it => `<img src='${thumbUrl(it)}' loading='lazy' title='${esc(it.name)}${it.model ? ' · ' + esc(it.model) : ''}' alt='' />`).join('')}</div>` : '');
+}
+async function phSaveEdit() {
+  const e = phEdit; if (!e) return;
+  e.name = (e.name || '').trim();
+  if (!e.name) { toast('给规则起个名字', 'err'); $('phName').focus(); return; }
+  if (!e.conditions.length) { toast('至少要有一个条件', 'err'); return; }
+  const rules = phRulesForSave();
+  if (rules.some((r, i) => i !== phEditIdx && r.name.toLowerCase() === e.name.toLowerCase())) { toast('已经有同名的规则了，换个名字', 'err'); return; }
+  if (phEditIdx >= 0) rules[phEditIdx] = phStripRule(e); else rules.push(phStripRule(e));
+  if (await phSave(rules)) { toast('规则已保存', 'ok', { timeout: 2000 }); renderPhList(); }
 }
 
 // ===== 当前生效的筛选条件（批量复制 / 移动的确认框里列出、空结果时的提示用）=====
