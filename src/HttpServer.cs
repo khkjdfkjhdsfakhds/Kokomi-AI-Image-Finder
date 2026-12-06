@@ -256,7 +256,7 @@ namespace TiefseeFilterApp
                         payload = new Dictionary<string, object>
                         {
                             { "scanning", _scanning }, { "total", _total }, { "done", _done },
-                            { "deduped", _dedupedCount }, { "stats", _stats }, { "version", _dataVersion }, { "sync_notice", _lastSyncNotice }, { "notice_seq", _syncNoticeSeq },
+                            { "deduped", _dedupedCount }, { "stats", StatsWithPhLocked(_stats) }, { "version", _dataVersion }, { "sync_notice", _lastSyncNotice }, { "notice_seq", _syncNoticeSeq },
                             // 前端据此判断后台是否已有该目录的数据（有则打开网页时不重扫），并同步复选框
                             { "folder", _currentFolder ?? "" }, { "recursive", _currentRecursive }, { "stealth", _currentStealth },
                             { "fast_alpha", _currentFastAlpha }, { "dedupe", _currentDedupe },
@@ -269,6 +269,8 @@ namespace TiefseeFilterApp
                             { "sim_all_done", _simAllDone }, { "sim_all_total", _simAllTotal },
                             // 动图识别进度：来源下拉「动图」的张数；网页正在看动图时 anim_version 变了就刷新
                             { "anim_count", _animCount }, { "anim_done", _animDone }, { "anim_total", _animTotal }, { "anim_running", _animRunning }, { "anim_version", _animVersion },
+                            // 过滤图：规则 / 例外 / 参数变了 ph_version 就变，网页据此刷新计数和「过滤图」列表
+                            { "ph_version", _phVer }, { "ph_filter", _config.ph_filter }, { "ph_params_done", _prmDone }, { "ph_params_total", _prmTotal }, { "ph_params_running", _prmRunning },
                             // 后台换了新版本（部署 / 升级后）：旧网页据此提示刷新
                             { "run_id", RunId }, { "build", KokomiBuild.BuildInfo.BuiltAt }, { "app_version", AppVersionText }
                         };
@@ -294,6 +296,7 @@ namespace TiefseeFilterApp
                     SendBytes(ns, 200, imgMime, imgBytes, "Cache-Control: private, max-age=600\r\nContent-Disposition: " + disp + "\r\n");
                     return;
                 }
+                if (path == "/api/ph_rules" && method == "GET") { SendJson(ns, GetPhRulesPayload()); return; }   // 过滤图规则（PlaceholderFilter.cs）
                 if (path == "/api/drag_info") { SendJson(ns, GetDragInfo(GetRecordById(ParseQueryInt(query, "id", -1)))); return; }
                 if (path == "/api/img_dims") { SendJson(ns, GetImageDims(GetRecordById(ParseQueryInt(query, "id", -1)))); return; }   // 分辨率（右栏 / 大图信息栏）
                 SendStatus(ns, 404, "Not Found");
@@ -314,6 +317,10 @@ namespace TiefseeFilterApp
                 if (path == "/api/update_check") { CheckUpdateNow(); SendJson(ns, GetUpdateStatus()); return; }
                 if (path == "/api/update_install") { SendJson(ns, StartUpdateInstall()); return; }
                 if (path == "/api/update_settings") { SendJson(ns, SaveUpdateSettings(body)); return; }
+                if (path == "/api/ph_rules") { SendJson(ns, SavePhRules(body)); return; }
+                if (path == "/api/ph_preview") { SendJson(ns, PreviewPhRule(body)); return; }
+                if (path == "/api/ph_exception") { SendJson(ns, SetPhException(body)); return; }
+                if (path == "/api/ph_reset") { SendJson(ns, ResetPhRules()); return; }
                 if (path == "/api/tiefsee_set") { SendJson(ns, SetTiefseePath(GetBodyStr(body, "path", ""))); return; }
                 if (path == "/api/qq_pick_root")
                 {

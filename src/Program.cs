@@ -36,8 +36,6 @@ namespace TiefseeFilterApp
         // 升版后已缓存的 AI 图会重新解析一次（字段格式不变，旧版 exe 仍可读取：命中条件是 mv >= 它自己的版本；src = none 的记录不受影响）
         private const int CurrentModelVer = 3;
         private const int CheckpointInterval = 500;
-        private const long MinStealthPngBytes = 100 * 1024;
-        private const int MinStealthDimension = 512;
         private const string ViewDirName = ".tiefsee_filter_view";
 
         private static readonly string RunId = Guid.NewGuid().ToString("N").Substring(0, 8);
@@ -54,9 +52,7 @@ namespace TiefseeFilterApp
 
         private static readonly Regex QqExplicitRe = new Regex(@"(?:qq[_\-]?|[\[\(])([1-9]\d{4,10})(?:[\]\)_\-\.])", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex QqPrefixRe = new Regex(@"^([1-9]\d{4,10})[_\-\s]", RegexOptions.Compiled);
-        private static readonly Regex Date8Re = new Regex(@"^(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$", RegexOptions.Compiled);
         private static readonly Regex PureQqRe = new Regex(@"^[1-9]\d{4,10}$", RegexOptions.Compiled);
-        private static readonly Regex CtrlCharsRe = new Regex(@"[\x00-\x08\x0b\x0c\x0e-\x1f]+", RegexOptions.Compiled);
         private static readonly Regex Hex32Re = new Regex(@"(?<![0-9a-fA-F])([0-9a-fA-F]{32})(?![0-9a-fA-F])", RegexOptions.Compiled);
         private static readonly Regex LeadingHex32Re = new Regex(@"^([0-9a-fA-F]{32})(?:$|[^0-9a-fA-F])", RegexOptions.Compiled);
         private static readonly Regex ThumbSuffixNumRe = new Regex(@"^[0-9a-fA-F]{32}_(\d+)$", RegexOptions.Compiled);
@@ -66,11 +62,6 @@ namespace TiefseeFilterApp
         private static readonly Regex TxtHeaderQqRe = new Regex(@"\d{4}[-/]\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?.*?[\(\<（]([1-9]\d{4,10})(?:@qq\.com)?[\)\>）]", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex KeyQqRe = new Regex(@"(?:senderUin|sender_uin|sender_qq|user_id|fromUin|data-qq|data-uin|uin|qq)[""'\s:=]+([1-9]\d{4,10})\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex ParenQqRe = new Regex(@"[\(\<（]([1-9]\d{4,10})(?:@qq\.com)?[\)\>）]", RegexOptions.Compiled | RegexOptions.IgnoreCase);
-        // 元数据文本可能很长且不规整：这几条正则都带匹配超时（审查 S10），调用处捕获 RegexMatchTimeoutException
-        private static readonly Regex A1111ModelRe = new Regex(@"(?:^|[,\r\n])[ \t]*Model[ \t]*:[ \t]*([^,\r\n]+)", RegexOptions.Compiled | RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(500));
-        private static readonly Regex JsonModelNameRe = new Regex(@"""model_name""\s*:\s*""([^""]+)""", RegexOptions.Compiled | RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(500));
-        // NAI 的 Source：「NovelAI Diffusion V5 0ADF9AB7」；哈希后面常紧跟 EXIF 乱码（审查 S2），只取版本号与 8 位哈希
-        private static readonly Regex NaiSourceBlobRe = new Regex(@"(NovelAI\s+Diffusion(?:\s+V\d+(?:\.\d+)?)?(?:\s+[0-9A-Fa-f]{8})?)", RegexOptions.Compiled | RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(500));
 
         private static AppConfig _config = new AppConfig();
         private static readonly object _stateLock = new object();
@@ -393,7 +384,7 @@ namespace TiefseeFilterApp
             WaitForLock(_starLock, 1000, "星标");
             WaitForLock(_configLock, 1000, "配置");
             FlushSourceArchiveOnExit(1500);
-            CancelSimIndex(); FlushSimIndex(); CancelAnimIndex(); FlushAnimIndex();
+            CancelSimIndex(); FlushSimIndex(); CancelAnimIndex(); FlushAnimIndex(); CancelPrmIndex(); FlushPrmIndex();
             // 清理「Tiefsee 翻看」的硬链接队列：最多花 1.5 秒，剩下的下次启动时清理
             CleanupViewDirs(1500);
             try

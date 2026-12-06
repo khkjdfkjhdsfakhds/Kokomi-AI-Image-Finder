@@ -63,7 +63,11 @@ namespace TiefseeFilterApp
         public bool? qce_auto_control = null;
         // 检查更新（v3.2）：启动后读 GitHub 上的最新版本号；skip_update_version = 用户选了「这个版本不再提示」的版本
         public bool auto_check_update = true;
-        public bool sim_index = true;           // 后台给图片算相似图指纹（SimIndex.cs）；false = 不在后台算，只在找相似图时当场算目标那一张
+        public bool sim_index = true;
+        // 过滤图（占位元数据，PlaceholderFilter.cs）：ph_filter = 命中规则的图归到「过滤图」、其它地方不再出现（默认关）；ph_rules = null 时用内置默认规则；ph_exceptions = 用户标了「不是占位图」的图
+        public bool ph_filter = false;
+        public List<PhRule> ph_rules = null;
+        public List<string> ph_exceptions = new List<string>();           // 后台给图片算相似图指纹（SimIndex.cs）；false = 不在后台算，只在找相似图时当场算目标那一张
         public string skip_update_version = "";
         // 2026-12-02：启动时就在后台载入上次的图库（打开网页即可用），需要记住上次扫描的两个选项
         public bool last_recursive = true;
@@ -125,6 +129,10 @@ namespace TiefseeFilterApp
         internal bool simHashed, simFailed;
         // 动图识别（不进缓存，存在 image_anim.tsv）：'\0' 还没识别，'g' GIF 动图，'w' WebP 动图，'-' 不是动图
         internal char anim;
+        // 过滤图（不进缓存）：phRule = 命中的规则名；phExcRule = 本来会命中、但用户标了例外；phVer = 按哪一版规则判断的；prm = 从元数据读出的参数（image_params.tsv）
+        internal int phVer;
+        internal string phRule, phExcRule;
+        internal PhParams prm;
     }
 
     public class CacheEntry

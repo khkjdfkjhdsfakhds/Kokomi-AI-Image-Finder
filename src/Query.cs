@@ -134,10 +134,15 @@ namespace TiefseeFilterApp
                 snapshot = inGroup;
             }
             var matched = new List<ImageRecord>();
+            bool phOn = _config.ph_filter;
             foreach (var r in snapshot)
             {
                 if (onlyIds != null && !onlyIds.Contains(r.id)) continue;
-                if (normSrc == "anim") { if (!IsAnimRecord(r)) continue; }       // 动图（GIF / WebP，按文件内容识别）
+                // 过滤图（占位元数据）：来源「过滤图」只看命中规则的；总开关打开时命中的图在其它来源里都不出现
+                if (normSrc == "filtered") { if (PhRuleOf(r) == null) continue; }
+                else if (phOn && PhRuleOf(r) != null) continue;
+                if (normSrc == "filtered") { }
+                else if (normSrc == "anim") { if (!IsAnimRecord(r)) continue; }       // 动图（GIF / WebP，按文件内容识别）
                 else if (normSrc == "meta") { if (r.source == "none") continue; }      // 有元数据 = 除「无数据」以外的全部（v2.1）
                 else if (normSrc != "all" && r.source != normSrc) continue;
                 if (origin == "ori" && r.origin_tag != "ori") continue;
@@ -367,6 +372,9 @@ namespace TiefseeFilterApp
             var d = ItemJsonCoreLocked(r, starSnap);
             if (r.source == "none" && IsTomatoRecord(r)) d["tomato"] = true; // 小番茄混淆图（显示还原后的样子）
             if (IsAnimRecord(r)) d["anim"] = r.anim == 'w' ? "webp" : "gif"; // 动图：卡片上标「动图」
+            string ph = PhRuleOf(r);
+            if (ph != null) d["ph"] = ph;                       // 命中的过滤规则（右栏提示「命中过滤规则」）
+            else if (r.phExcRule != null) d["ph_exc"] = r.phExcRule; // 本来会命中，用户标了「不是占位图」
             return d;
         }
 
@@ -476,6 +484,7 @@ namespace TiefseeFilterApp
         {
             List<ImageRecord> snapshot;
             lock (_stateLock) { snapshot = new List<ImageRecord>(_records); }
+            if (_config.ph_filter) snapshot = snapshot.Where(r => PhRuleOf(r) == null).ToList(); // 过滤图总开关打开：命中规则的图不计入模型 / 群 / 文件夹 / 星标数
             var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var display = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var srcCounts = new Dictionary<string, Dictionary<string, int>>(StringComparer.OrdinalIgnoreCase);

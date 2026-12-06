@@ -112,6 +112,8 @@ namespace TiefseeFilterApp
             return LoadArgbPixels(bytes, applyExif, out w, out h, out hasAlpha, out why);
         }
 
+#if !KOKOMI_ANDROID
+        // 安卓版（android 文件夹）有自己的 LoadArgbPixels(byte[]) / SaveArgbPng(Stream) 实现
         private static int[] LoadArgbPixels(byte[] bytes, bool applyExif, out int w, out int h, out bool hasAlpha, out string why)
         {
             w = h = 0; hasAlpha = false; why = "";
@@ -166,6 +168,7 @@ namespace TiefseeFilterApp
                 else using (var rgb = bmp.Clone(new Rectangle(0, 0, w, h), PixelFormat.Format24bppRgb)) rgb.Save(outStream, ImageFormat.Png);
             }
         }
+#endif
 
         /// <summary>
         /// 看看拖进来的图是不是被小番茄混淆过；是的话把还原后的图存成 PNG（像素原样保留，NAI 隐写也就跟着回来了）并返回它的路径，不是返回 null。
@@ -243,6 +246,7 @@ namespace TiefseeFilterApp
         /// 「复制混淆图」：把这张图用小番茄的算法打乱，存成 PNG 放进剪贴板（文件 + PNG + 位图，同「复制图片」）。
         /// 粘贴到 QQ 发出去的是这个 PNG 文件（无损），对方用小番茄或本程序（拖进网页）就能还原，NAI 隐写也会跟着还原。
         /// </summary>
+#if !KOKOMI_ANDROID
         private static Dictionary<string, object> CopyTomatoToClipboard(ImageRecord rec)
         {
             if (rec == null || !File.Exists(rec.path)) return new Dictionary<string, object> { { "error", "未找到该图片文件，请刷新后重试" } };
@@ -293,5 +297,6 @@ namespace TiefseeFilterApp
             LogInfo("复制混淆图：" + w + "×" + h + "，" + png.Length + " 字节");
             return new Dictionary<string, object> { { "ok", true }, { "width", w }, { "height", h } };
         }
+#endif
     }
 }
