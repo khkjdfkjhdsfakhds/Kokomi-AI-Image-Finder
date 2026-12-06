@@ -223,9 +223,10 @@ internal static partial class Program
     }
 
     private static List<LogicalProjItem> BuildLogicalProjectionItems(
-        List<FileProjRow> rows, IReadOnlyList<string> roots, bool dedupe, out int dedupedCount)
+        IntPtr db, List<FileProjRow> rows, IReadOnlyList<string> roots, bool dedupe, out int dedupedCount, out bool externalReadFailed)
     {
         dedupedCount = 0;
+        externalReadFailed = false;
         var byKey = new Dictionary<string, LogicalProjItem>(rows.Count, StringComparer.Ordinal);
         var logicalList = new List<LogicalProjItem>(rows.Count);
         for (int i = 0; i < rows.Count; i++)
@@ -261,7 +262,8 @@ internal static partial class Program
 
         // Enrich with qq_map.json if any map files exist across ANY member copy (e.g. Thumb carries sender key)
         var wantKeys = BuildWantKeysForPaths(rows.Select(r => r.Path));
-        var qqMap = wantKeys.Count > 0 ? LoadQqMapForKeys(roots, wantKeys) : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        bool qqMapFailed = false;
+        var qqMap = wantKeys.Count > 0 ? LoadQqMapForKeysLocked(db, roots, wantKeys, out qqMapFailed) : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var emptyChunks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var md5s = new List<string>();
         foreach (var it in logicalList)
@@ -285,9 +287,12 @@ internal static partial class Program
                 md5s.Add(it.Rep.ContentMd5);
         }
 
+        var fetchedSources = SqliteQuerySourcesForMd5sLocked(db, md5s, out int archGen, out bool srcFailed);
+        externalReadFailed = qqMapFailed || srcFailed;
+
         lock (_srcLock)
         {
-            EnsureSourcesForMd5sLocked(md5s, true);
+            MergeFetchedSourcesIntoMemLocked(fetchedSources, md5s, archGen, false, srcFailed);
             foreach (var it in logicalList)
             {
                 long chatTime = 0;
@@ -406,7 +411,7 @@ internal static partial class Program
     {
         var rows = QueryFilesForProjectionLocked(db, roots, accounts, recursive);
         var cmd5Updates = EnsureMissingContentMd5sForRows(rows);
-        var items = BuildLogicalProjectionItems(rows, roots, dedupe, out dedupedCount);
+        var items = BuildLogicalProjectionItems(db, rows, roots, dedupe, out dedupedCount, out bool externalReadFailed);
         logicalCount = items.Count;
 
         SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
@@ -457,7 +462,7 @@ internal static partial class Program
             var sortedNorm = new List<string>(NormalizeDistinctRoots(roots));
             sortedNorm.Sort(PathComparer);
             SetMetaTextLocked(db, "proj_roots:" + libraryKey, string.Join("\n", sortedNorm));
-            SetMetaTextLocked(db, "proj_sources_sig:" + libraryKey, GetExternalSourcesSigMac(roots));
+            SetMetaTextLocked(db, "proj_sources_sig:" + libraryKey, externalReadFailed ? "" : GetExternalSourcesSigMac(roots));
             SetMetaTextLocked(db, "proj_file_ver:" + libraryKey, GetMetaTextLocked(db, "proj_file_ver"));
             SetMetaTextLocked(db, "proj_deduped:" + libraryKey, dedupedCount.ToString(CultureInfo.InvariantCulture));
             SqliteNative.ExecOrThrow(db, "COMMIT;");
@@ -661,9 +666,10 @@ internal static partial class Program
             }
             if (checkRows.Count > 0)
             {
+                var fetchedSources = SqliteQuerySourcesForMd5sLocked(db, checkMd5s, out int archGen, out bool srcFailed);
                 lock (_srcLock)
                 {
-                    EnsureSourcesForMd5sLocked(checkMd5s, false);
+                    MergeFetchedSourcesIntoMemLocked(fetchedSources, checkMd5s, archGen, false, srcFailed);
                     foreach (var cr in checkRows)
                     {
                         var sl = GetMatchingSightingsForRecordLocked(cr.QqMediaKey, cr.ContentMd5, cr.RepSize, cr.RepPath);
@@ -851,11 +857,16 @@ internal static partial class Program
         }
         if (rec != null)
         {
+            string srcMd5 = !string.IsNullOrEmpty(rec.md5) ? rec.md5 : rec.content_md5;
+            Dictionary<string, List<Sighting>> fetchedSources = null;
+            int archGen = 0; bool srcFailed = false;
+            string[] reqMd5s = !string.IsNullOrEmpty(srcMd5) && srcMd5.Length == 32 ? new[] { srcMd5 } : Array.Empty<string>();
+            if (reqMd5s.Length > 0)
+                fetchedSources = SqliteQuerySourcesForMd5sMac(reqMd5s, out archGen, out srcFailed);
             lock (_srcLock)
             {
-                string srcMd5 = !string.IsNullOrEmpty(rec.md5) ? rec.md5 : rec.content_md5;
-                if (!string.IsNullOrEmpty(srcMd5) && srcMd5.Length == 32)
-                    EnsureSourcesForMd5sLocked(new[] { srcMd5 }, false);
+                if (reqMd5s.Length > 0)
+                    MergeFetchedSourcesIntoMemLocked(fetchedSources, reqMd5s, archGen, false, srcFailed);
                 HydrateSourceDisplayFieldsLocked(rec);
             }
             if (Volatile.Read(ref _macProjCacheGen) == gen)
@@ -1584,11 +1595,12 @@ internal static partial class Program
             else if (!string.IsNullOrEmpty(r.content_md5) && r.content_md5.Length == 32) pageMd5s.Add(r.content_md5);
         }
 
+        var fetchedSources = SqliteQuerySourcesForMd5sMac(pageMd5s, out int archGen, out bool srcFailed);
         var items = new List<Dictionary<string, object>>(pageRecords.Count);
         int gen = Volatile.Read(ref _macProjCacheGen);
         lock (_srcLock)
         {
-            EnsureSourcesForMd5sLocked(pageMd5s, false);
+            MergeFetchedSourcesIntoMemLocked(fetchedSources, pageMd5s, archGen, false, srcFailed);
             foreach (var r in pageRecords)
             {
                 HydrateSourceDisplayFieldsLocked(r);
@@ -1683,10 +1695,11 @@ internal static partial class Program
             if (!string.IsNullOrEmpty(r.md5) && r.md5.Length == 32) md5s.Add(r.md5);
             else if (!string.IsNullOrEmpty(r.content_md5) && r.content_md5.Length == 32) md5s.Add(r.content_md5);
         }
+        var fetchedSources = SqliteQuerySourcesForMd5sMac(md5s, out int archGen, out bool srcFailed);
         var items = new List<Dictionary<string, object>>(slice.Count);
         lock (_srcLock)
         {
-            EnsureSourcesForMd5sLocked(md5s, false);
+            MergeFetchedSourcesIntoMemLocked(fetchedSources, md5s, archGen, false, srcFailed);
             foreach (var r in slice)
             {
                 if (r.origin_tag != "drop" && ForeignLibName(r.id) == null)
@@ -1833,7 +1846,11 @@ internal static partial class Program
             }
         }
         if (md5s.Count > 0)
-            lock (_srcLock) { EnsureSourcesForMd5sLocked(md5s.Distinct(StringComparer.OrdinalIgnoreCase), false); }
+        {
+            var distinct = md5s.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var fetchedSources = SqliteQuerySourcesForMd5sMac(distinct, out int archGen, out bool srcFailed);
+            lock (_srcLock) { MergeFetchedSourcesIntoMemLocked(fetchedSources, distinct, archGen, false, srcFailed); }
+        }
     }
 
     private static Dictionary<string, object> GetFacetsMac()
@@ -1952,10 +1969,11 @@ internal static partial class Program
         var groupCounts = new Dictionary<long, int>();
         int groupUnknown = 0;
         var distinctMd5s = md5Keys.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var fetchedSources = SqliteQuerySourcesForMd5sMac(distinctMd5s, out int archGen, out bool srcFailed);
         List<object> groupItems;
         lock (_srcLock)
         {
-            EnsureSourcesForMd5sLocked(distinctMd5s, false);
+            MergeFetchedSourcesIntoMemLocked(fetchedSources, distinctMd5s, archGen, false, srcFailed);
             var seen = new HashSet<long>();
             foreach (var sr in sourceCheckRows)
             {
@@ -2164,7 +2182,7 @@ internal static partial class Program
 
         var cmd5Updates = EnsureMissingContentMd5sForRows(rows);
         PersistContentMd5UpdatesLocked(db, cmd5Updates);
-        var items = BuildLogicalProjectionItems(rows, normRoots, dedupe, out _);
+        var items = BuildLogicalProjectionItems(db, rows, normRoots, dedupe, out _, out bool externalReadFailed);
         var projByKey = items.ToDictionary(it => it.LogicalKey, StringComparer.Ordinal);
         long projGen = BumpMetaCounterLocked(db, "proj_gen");
 
@@ -2217,7 +2235,7 @@ internal static partial class Program
                 SqliteNative.StepDoneOrThrow(db, delLibStmt.Stmt);
             }
         }
-        SetMetaTextLocked(db, "proj_sources_sig:" + libraryKey, GetExternalSourcesSigMac(normRoots));
+        SetMetaTextLocked(db, "proj_sources_sig:" + libraryKey, externalReadFailed ? "" : GetExternalSourcesSigMac(normRoots));
         SetMetaTextLocked(db, "proj_file_ver:" + libraryKey, GetMetaTextLocked(db, "proj_file_ver"));
     }
 
@@ -2227,7 +2245,19 @@ internal static partial class Program
         bool recursive, bool dedupe,
         out int addedCount, out int upgradedCount, out int removedCount)
     {
+        SqliteApplyWatcherChangesMac(toUpsert, toDelete, roots, accounts, recursive, dedupe,
+            out addedCount, out upgradedCount, out removedCount, out _);
+    }
+
+    private static void SqliteApplyWatcherChangesMac(
+        List<CacheEntry> toUpsert, List<string> toDelete,
+        IReadOnlyList<string> roots, IReadOnlyList<AccountDescriptor> accounts,
+        bool recursive, bool dedupe,
+        out int addedCount, out int upgradedCount, out int removedCount,
+        out List<long> upsertedFileIds)
+    {
         addedCount = 0; upgradedCount = 0; removedCount = 0;
+        upsertedFileIds = new List<long>();
         string libKey = _currentLibraryKey;
         if (string.IsNullOrEmpty(libKey)) return;
 
@@ -2315,6 +2345,7 @@ internal static partial class Program
                         {
                             long fid = UpsertFileAndPayloadLocked(db, fileStmt, payloadStmt, staleStmt,
                                 ce.p, ce.t, ce.s, ce.v, ce.mv, ce.src, ce.mdl, ce.pr, ce.qq, null, accounts);
+                            upsertedFileIds.Add(fid);
                             string m = ExtractNtqqMd5Key(ce.p);
                             string lk = (dedupe && !string.IsNullOrEmpty(m)) ? ("m:" + m.ToLowerInvariant()) : ("f:" + fid.ToString(CultureInfo.InvariantCulture));
                             affectedLogicalKeys.Add(lk);
@@ -2553,9 +2584,11 @@ internal static partial class Program
                 }
             }
             var updates = new List<(int Id, string NewSender, long NewDisplay, long NewChat, string ContentMd5)>();
+            var distinctMd5s = md5s.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var fetchedSources = SqliteQuerySourcesForMd5sLocked(db, distinctMd5s, out int archGen, out bool srcFailed);
             lock (_srcLock)
             {
-                EnsureSourcesForMd5sLocked(md5s.Distinct(StringComparer.OrdinalIgnoreCase), true);
+                MergeFetchedSourcesIntoMemLocked(fetchedSources, distinctMd5s, archGen, false, srcFailed);
                 foreach (var c in candidates)
                 {
                     bool cmd5Added = !c.HadContentMd5 && !string.IsNullOrEmpty(c.ContentMd5);
@@ -2597,7 +2630,7 @@ internal static partial class Program
                             SqliteNative.StepDoneOrThrow(db, updStmt.Stmt);
                         }
                     }
-                    SetMetaTextLocked(db, "proj_sources_sig:" + libKey, GetExternalSourcesSigMac(roots));
+                    SetMetaTextLocked(db, "proj_sources_sig:" + libKey, srcFailed ? "" : GetExternalSourcesSigMac(roots));
                     SqliteNative.ExecOrThrow(db, "COMMIT;");
                     committed = true;
                     changed = updates.Count;
@@ -2610,7 +2643,7 @@ internal static partial class Program
             }
             else
             {
-                SetMetaTextLocked(db, "proj_sources_sig:" + libKey, GetExternalSourcesSigMac(roots));
+                SetMetaTextLocked(db, "proj_sources_sig:" + libKey, srcFailed ? "" : GetExternalSourcesSigMac(roots));
             }
             int.TryParse(GetMetaTextLocked(db, "proj_deduped:" + libKey), NumberStyles.Integer, CultureInfo.InvariantCulture, out int dedupedCount);
             RefreshLibraryStatsFromSqliteLocked(db, libKey, roots, dedupedCount);
@@ -2667,14 +2700,22 @@ internal static partial class Program
         }
         if (paths.Count == 0) return 0;
         var wantKeys = BuildWantKeysForPaths(paths.SelectMany(p => p.MemberPaths));
-        var qqMap = LoadQqMapForKeys(roots, wantKeys);
+        var qqMap = LoadQqMapForKeys(roots, wantKeys, out bool qqMapFailed);
         if (qqMap.Count == 0) return 0;
+
+        var md5s = paths.Where(p => !string.IsNullOrEmpty(p.Md5) && p.Md5.Length == 32).Select(p => p.Md5).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        int archGen = 0; bool srcFailed = false;
+        var fetchedSources = md5s.Count > 0 ? SqliteQuerySourcesForMd5sMac(md5s, out archGen, out srcFailed) : new Dictionary<string, List<Sighting>>();
+        if (md5s.Count == 0) { archGen = 0; srcFailed = false; }
 
         var emptyChunks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var updates = new List<(int Id, long FileId, string Qq)>();
         lock (_srcLock)
         {
-            EnsureDirectoriesLoadedLocked();
+            if (md5s.Count > 0)
+                MergeFetchedSourcesIntoMemLocked(fetchedSources, md5s, archGen, false, srcFailed);
+            else
+                EnsureDirectoriesLoadedLocked();
             foreach (var item in paths)
             {
                 if (!string.IsNullOrEmpty(item.Md5) && _srcByMd5.TryGetValue(item.Md5, out var sl) && sl.Count > 0) continue;
@@ -2712,7 +2753,7 @@ internal static partial class Program
                     SqliteNative.BindText(lStmt.Stmt, 1, u.Qq); SqliteNative.BindInt(lStmt.Stmt, 2, u.Id);
                     SqliteNative.StepDoneOrThrow(db, lStmt.Stmt);
                 }
-                SetMetaTextLocked(db, "proj_sources_sig:" + libKey, GetExternalSourcesSigMac(roots));
+                SetMetaTextLocked(db, "proj_sources_sig:" + libKey, (qqMapFailed || srcFailed) ? "" : GetExternalSourcesSigMac(roots));
                 SqliteNative.ExecOrThrow(db, "COMMIT;");
                 committed = true;
                 InvalidateMacRecordCache();

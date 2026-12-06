@@ -96,11 +96,20 @@ namespace TiefseeFilterApp
 
         private static IEnumerable<string> EnumerateSourceLinesLocked()
         {
+            return EnumerateSourceLinesLocked(true);
+        }
+
+        private static IEnumerable<string> EnumerateSourceLinesLocked(bool swallowErrors)
+        {
             if (File.Exists(SourcesTsvPath))
             {
                 IEnumerable<string> lines = null;
                 try { lines = File.ReadLines(SourcesTsvPath, Encoding.UTF8); }
-                catch (Exception ex) { LogError("读取图片来源档案失败", ex); }
+                catch (Exception ex)
+                {
+                    if (!swallowErrors) throw;
+                    LogError("读取图片来源档案失败", ex);
+                }
                 if (lines != null)
                     foreach (string line in lines) yield return line;
             }
@@ -135,8 +144,69 @@ namespace TiefseeFilterApp
             return true;
         }
 
+#if MACOS
+        private static int _srcLoadedArchiveGen = -1;
+
+        private static void MergeFetchedSourcesIntoMemLocked(
+            Dictionary<string, List<Sighting>> fetched,
+            IEnumerable<string> requestedMd5s,
+            int archiveGen,
+            bool replaceExisting,
+            bool ioFailed)
+        {
+            EnsureDirectoriesLoadedLocked();
+            if (replaceExisting || _srcLoadedArchiveGen != archiveGen)
+            {
+                _srcByMd5 = new Dictionary<string, List<Sighting>>(StringComparer.OrdinalIgnoreCase);
+                _srcLoadedMd5s = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                _srcLoadedArchiveGen = archiveGen;
+            }
+            if (fetched != null)
+            {
+                foreach (var kv in fetched)
+                {
+                    _srcByMd5[kv.Key] = new List<Sighting>(kv.Value);
+                }
+            }
+            if (requestedMd5s != null)
+            {
+                var reqSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string m in requestedMd5s)
+                {
+                    if (!string.IsNullOrEmpty(m) && m.Length == 32) reqSet.Add(m);
+                }
+                if (_srcPendingRows.Count > 0 && reqSet.Count > 0)
+                {
+                    var existingKeys = new HashSet<long>();
+                    for (int i = 0; i < _srcPendingRows.Count; i++)
+                    {
+                        string row = _srcPendingRows[i];
+                        if (string.IsNullOrEmpty(row) || row.Length < 40 || row[0] == '#' || row[32] != '\t') continue;
+                        string cand = row.Substring(0, 32);
+                        if (!reqSet.Contains(cand)) continue;
+                        string md5; Sighting s; long k;
+                        if (!TryParseSourceRow(row, out md5, out s, out k)) continue;
+                        if (!existingKeys.Add(k)) continue;
+                        AddSightingToIndex(_srcByMd5, md5, s);
+                    }
+                }
+                if (!ioFailed)
+                {
+                    foreach (string m in reqSet) _srcLoadedMd5s.Add(m);
+                }
+            }
+        }
+#endif
+
         private static void EnsureSourcesForMd5sLocked(IEnumerable<string> md5s, bool replaceExisting)
         {
+            bool ignored;
+            EnsureSourcesForMd5sLocked(md5s, replaceExisting, out ignored);
+        }
+
+        private static void EnsureSourcesForMd5sLocked(IEnumerable<string> md5s, bool replaceExisting, out bool ioFailed)
+        {
+            ioFailed = false;
             EnsureDirectoriesLoadedLocked();
             if (replaceExisting)
             {
@@ -154,7 +224,7 @@ namespace TiefseeFilterApp
             int rows = 0;
             try
             {
-                foreach (string line in EnumerateSourceLinesLocked())
+                foreach (string line in EnumerateSourceLinesLocked(false))
                 {
                     if (string.IsNullOrEmpty(line) || line.Length < 40 || line[0] == '#' || line[32] != '\t') continue;
                     string cand = line.Substring(0, 32);
@@ -166,9 +236,17 @@ namespace TiefseeFilterApp
                     rows++;
                 }
             }
-            catch (Exception ex) { LogError("按需读取图片来源档案失败", ex); }
-            foreach (string m in missing) _srcLoadedMd5s.Add(m);
-            if (replaceExisting)
+            catch (Exception ex)
+            {
+                ioFailed = true;
+                if (ex is IOException || ex is UnauthorizedAccessException) LogWarn("按需读取图片来源档案失败：" + ex.Message);
+                else LogError("按需读取图片来源档案失败", ex);
+            }
+            if (!ioFailed)
+            {
+                foreach (string m in missing) _srcLoadedMd5s.Add(m);
+            }
+            if (replaceExisting && !ioFailed)
                 LogInfo(string.Format("图片来源档案已按需载入：{0} 条记录（匹配 {1} 张图），耗时 {2} ms", rows, _srcByMd5.Count, sw.ElapsedMilliseconds));
         }
 
@@ -372,6 +450,10 @@ namespace TiefseeFilterApp
             try
             {
                 bool exists = File.Exists(SourcesTsvPath);
+#if MACOS
+                long prevSize = exists ? new FileInfo(SourcesTsvPath).Length : 0;
+                var appendedCopy = new List<string>(_srcPendingRows);
+#endif
                 bool needNewline = exists && !EndsWithNewline(SourcesTsvPath);
                 using (var sw = new StreamWriter(SourcesTsvPath, true, new UTF8Encoding(false)))
                 {
@@ -379,6 +461,13 @@ namespace TiefseeFilterApp
                     if (!exists) sw.WriteLine("#md5\tqq\tgroup\ttime\tkind(d=直接发送,q=被引用,f=合并转发)\tactor(引用者/转发者)\tmsg_id");
                     foreach (string row in _srcPendingRows) sw.WriteLine(row);
                 }
+#if MACOS
+                var newInfo = new FileInfo(SourcesTsvPath);
+                _lastCommittedSourceRows = appendedCopy;
+                _lastCommittedPrevSize = prevSize;
+                _lastCommittedNewMtime = newInfo.LastWriteTimeUtc.Ticks;
+                _lastCommittedNewSize = newInfo.Length;
+#endif
                 if (_srcPendingRows.Count > newCount) LogInfo("来源档案补写成功：" + _srcPendingRows.Count + " 行");
                 _srcPendingRows.Clear();
                 ClearDataWarning("sources");
@@ -392,9 +481,38 @@ namespace TiefseeFilterApp
             }
         }
 
+#if MACOS
+        private static List<string> _lastCommittedSourceRows;
+        private static long _lastCommittedPrevSize;
+        private static long _lastCommittedNewMtime;
+        private static long _lastCommittedNewSize;
+
+        private static void FlushAppendedSourcesToSqliteMac()
+        {
+            List<string> rows = null;
+            long prevSz = 0, newMtime = 0, newSz = 0;
+            lock (_srcLock)
+            {
+                if (_lastCommittedSourceRows != null)
+                {
+                    rows = _lastCommittedSourceRows;
+                    prevSz = _lastCommittedPrevSize;
+                    newMtime = _lastCommittedNewMtime;
+                    newSz = _lastCommittedNewSize;
+                    _lastCommittedSourceRows = null;
+                }
+            }
+            if (rows != null && rows.Count > 0)
+                SqliteAppendSyncedSourceRowsMac(rows, prevSz, newMtime, newSz);
+        }
+#endif
+
         private static void RetryPendingSourceRows()
         {
             lock (_srcLock) { if (_srcPendingRows.Count > 0) AppendSourceRowsLocked(null); }
+#if MACOS
+            FlushAppendedSourcesToSqliteMac();
+#endif
         }
 
         private static void FlushSourceArchiveOnExit(int timeoutMs)
@@ -665,6 +783,9 @@ namespace TiefseeFilterApp
                 _directoriesDirty = true;
                 if ((DateTime.UtcNow - _directoriesSavedAt).TotalSeconds >= 30) SaveDirectoriesLocked();
             }
+#if MACOS
+            FlushAppendedSourcesToSqliteMac();
+#endif
             RecordSyncFile(filePath, ctx.Messages, ctx.NewRows.Count, SourcePendingRowCount() > 0 ? "来源记录暂时没写进磁盘（会自动重试）" : null, false);
             if (ctx.NewRows.Count > 0) LogInfo("来源档案导入 " + QceLogFile(filePath) + "：新增 " + ctx.NewRows.Count + " 条出现记录（" + ctx.Messages + " 条含图消息）");
             return ctx.NewRows.Count;
@@ -895,9 +1016,24 @@ namespace TiefseeFilterApp
                 if (!string.IsNullOrEmpty(cmd5)) rec.content_md5 = cmd5;
             }
             string md5 = !string.IsNullOrEmpty(qmk) ? qmk : cmd5;
+#if MACOS
+            Dictionary<string, List<Sighting>> preFetched = null;
+            int preArchGen = 0;
+            bool preIoFailed = false;
+            string[] reqMd5s = !string.IsNullOrEmpty(md5) && md5.Length == 32 ? new string[] { md5 } : new string[0];
+            if (reqMd5s.Length > 0)
+                preFetched = SqliteQuerySourcesForMd5sMac(reqMd5s, out preArchGen, out preIoFailed);
+#endif
             lock (_srcLock)
             {
+#if MACOS
+                if (reqMd5s.Length > 0)
+                    MergeFetchedSourcesIntoMemLocked(preFetched, reqMd5s, preArchGen, false, preIoFailed);
+                else
+                    EnsureDirectoriesLoadedLocked();
+#else
                 EnsureSourcesForMd5sLocked(!string.IsNullOrEmpty(md5) && md5.Length == 32 ? new string[] { md5 } : new string[0], false);
+#endif
                 var list = GetMatchingSightingsForRecordLocked(qmk, cmd5, rec.size, rec.path);
                 if (string.IsNullOrEmpty(md5) || list == null || list.Count == 0)
                 {

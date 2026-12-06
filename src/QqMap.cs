@@ -63,6 +63,9 @@ namespace TiefseeFilterApp
                 try
                 {
                     WriteTextAtomic(targetMapPath, NewJson().Serialize(merged), false);
+#if MACOS
+                    SqliteInvalidateQqMapFileMac(targetMapPath);
+#endif
                     if (!string.Equals(_config.qq_map_path, targetMapPath, StringComparison.OrdinalIgnoreCase)) { _config.qq_map_path = targetMapPath; SaveConfig(); }
                 }
                 catch (Exception ex)
@@ -163,11 +166,13 @@ namespace TiefseeFilterApp
             }
         }
 
+#if !MACOS
         // QQ 映射表缓存：按「路径|修改时间|大小」签名复用小文件；大于 2MB 或传入 wantKeys 时按需流式读取、不常驻大字典。
         private static readonly object _qqMapLock = new object();
         private static string _qqMapSig;
         private static Dictionary<string, string> _qqMapCached;
         private const long MaxResidentQqMapBytes = 2L * 1024 * 1024;
+#endif
 
         private static Dictionary<string, string> LoadQqMap(string folder)
         {
@@ -179,11 +184,8 @@ namespace TiefseeFilterApp
             return LoadQqMapForKeys(string.IsNullOrEmpty(folder) ? Array.Empty<string>() : new[] { folder }, wantKeys);
         }
 
-        private static Dictionary<string, string> LoadQqMapForKeys(IReadOnlyList<string> roots, HashSet<string> wantKeys)
+        private static List<string> CollectQqMapCandidates(IReadOnlyList<string> roots)
         {
-            if (wantKeys != null && wantKeys.Count == 0)
-                return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-
             var raw = new List<string> { Path.Combine(DataDir, "qq_map.json") };
             if (roots != null)
             {
@@ -202,10 +204,28 @@ namespace TiefseeFilterApp
                 for (int j = i + 1; j < full.Count; j++) if (string.Equals(full[i], full[j], StringComparison.OrdinalIgnoreCase)) { laterDup = true; break; }
                 if (!laterDup && File.Exists(full[i])) candidates.Add(full[i]);
             }
+            return candidates;
+        }
 
+        private static Dictionary<string, string> LoadQqMapForKeys(IReadOnlyList<string> roots, HashSet<string> wantKeys)
+        {
+            bool ignored;
+            return LoadQqMapForKeys(roots, wantKeys, out ignored);
+        }
+
+        private static Dictionary<string, string> LoadQqMapForKeys(IReadOnlyList<string> roots, HashSet<string> wantKeys, out bool anyFailed)
+        {
+            anyFailed = false;
+            if (wantKeys != null && wantKeys.Count == 0)
+                return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            var candidates = CollectQqMapCandidates(roots);
             if (candidates.Count == 0)
                 return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
+#if MACOS
+            return SqliteLoadQqMapForKeysMac(candidates, wantKeys, out anyFailed);
+#else
             long totalBytes = 0;
             var sig = new StringBuilder();
             foreach (string p in candidates) { try { var fi = new FileInfo(p); totalBytes += fi.Length; sig.Append(p).Append('|').Append(fi.LastWriteTimeUtc.Ticks).Append('|').Append(fi.Length).Append(';'); } catch { } }
@@ -222,14 +242,10 @@ namespace TiefseeFilterApp
                 }
                 var sw = Stopwatch.StartNew();
                 var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                bool anyFailed = false;
                 foreach (string p in candidates)
                 {
                     try
                     {
-#if MACOS
-                        ReadJsonStringMapFiltered(p, wantKeys, map);
-#else
                         var obj = NewJson().DeserializeObject(File.ReadAllText(p, Encoding.UTF8)) as IDictionary<string, object>;
                         if (obj != null)
                             foreach (var kv in obj)
@@ -238,7 +254,6 @@ namespace TiefseeFilterApp
                                 if (wantKeys != null && !wantKeys.Contains(k)) continue;
                                 if (kv.Value != null) { string v = kv.Value.ToString().Trim(); if (!string.IsNullOrEmpty(v)) map[k] = string.Intern(v); }
                             }
-#endif
                     }
                     catch (Exception ex) { anyFailed = true; LogError("读取 QQ 映射表失败 " + p, ex); }
                 }
@@ -248,72 +263,95 @@ namespace TiefseeFilterApp
                 LogInfo("QQ 映射表已载入：" + map.Count + " 条，来自 " + candidates.Count + " 个文件" + (wantKeys != null ? "（按需过滤）" : "") + "，耗时 " + sw.ElapsedMilliseconds + " ms");
                 return map;
             }
+#endif
         }
 
 #if MACOS
-        private static void ReadJsonStringMapFiltered(string path, HashSet<string> wantKeys, Dictionary<string, string> map)
+        private static Dictionary<string, string> LoadQqMapForKeysLocked(IntPtr db, IReadOnlyList<string> roots, HashSet<string> wantKeys, out bool anyFailed)
+        {
+            anyFailed = false;
+            if (wantKeys != null && wantKeys.Count == 0)
+                return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var candidates = CollectQqMapCandidates(roots);
+            if (candidates.Count == 0)
+                return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            return SqliteLoadQqMapForKeysLocked(db, candidates, wantKeys, out anyFailed);
+        }
+
+        private static void StreamJsonStringMapMac(Stream fs, Action<string, string> onEntry)
         {
             byte[] buffer = new byte[65536];
             int leftovers = 0;
             bool checkBom = true;
             var state = new JsonReaderState();
             string currentKey = null;
-            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536))
+            while (true)
             {
-                while (true)
+                int bytesRead = fs.Read(buffer, leftovers, buffer.Length - leftovers);
+                bool isFinalBlock = bytesRead == 0;
+                int validBytes = leftovers + bytesRead;
+                if (validBytes == 0 && isFinalBlock) break;
+
+                int startOffset = 0;
+                if (checkBom)
                 {
-                    int bytesRead = fs.Read(buffer, leftovers, buffer.Length - leftovers);
-                    bool isFinalBlock = bytesRead == 0;
-                    int validBytes = leftovers + bytesRead;
-                    if (validBytes == 0 && isFinalBlock) break;
+                    if (validBytes < 3 && !isFinalBlock) { leftovers = validBytes; continue; }
+                    checkBom = false;
+                    if (validBytes >= 3 && buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF) startOffset = 3;
+                }
 
-                    int startOffset = 0;
-                    if (checkBom)
+                var reader = new Utf8JsonReader(buffer.AsSpan(startOffset, validBytes - startOffset), isFinalBlock, state);
+                while (reader.Read())
+                {
+                    if (reader.TokenType == JsonTokenType.PropertyName)
                     {
-                        if (validBytes < 3 && !isFinalBlock) { leftovers = validBytes; continue; }
-                        checkBom = false;
-                        if (validBytes >= 3 && buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF) startOffset = 3;
+                        currentKey = reader.GetString();
                     }
-
-                    var reader = new Utf8JsonReader(buffer.AsSpan(startOffset, validBytes - startOffset), isFinalBlock, state);
-                    while (reader.Read())
+                    else if (reader.TokenType == JsonTokenType.String || reader.TokenType == JsonTokenType.Number)
                     {
-                        if (reader.TokenType == JsonTokenType.PropertyName)
+                        if (!string.IsNullOrEmpty(currentKey))
                         {
-                            currentKey = reader.GetString();
+                            string k = currentKey.Trim();
+                            string v = reader.TokenType == JsonTokenType.String
+                                ? (reader.GetString() ?? "").Trim()
+                                : (reader.HasValueSequence
+                                    ? Encoding.UTF8.GetString(System.Buffers.BuffersExtensions.ToArray(reader.ValueSequence)).Trim()
+                                    : Encoding.UTF8.GetString(reader.ValueSpan).Trim());
+                            if (!string.IsNullOrEmpty(k) && !string.IsNullOrEmpty(v))
+                                onEntry(k, v);
                         }
-                        else if (reader.TokenType == JsonTokenType.String)
-                        {
-                            if (!string.IsNullOrEmpty(currentKey))
-                            {
-                                string k = currentKey.Trim();
-                                if (wantKeys == null || wantKeys.Contains(k))
-                                {
-                                    string v = (reader.GetString() ?? "").Trim();
-                                    if (!string.IsNullOrEmpty(v)) map[k] = string.Intern(v);
-                                }
-                            }
-                            currentKey = null;
-                        }
-                        else if (reader.TokenType != JsonTokenType.StartObject)
-                        {
-                            currentKey = null;
-                        }
+                        currentKey = null;
                     }
-
-                    state = reader.CurrentState;
-                    int consumed = startOffset + (int)reader.BytesConsumed;
-                    leftovers = validBytes - consumed;
-                    if (isFinalBlock) break;
-                    if (consumed == 0)
+                    else if (reader.TokenType != JsonTokenType.StartObject)
                     {
-                        Array.Resize(ref buffer, buffer.Length * 2);
-                    }
-                    else if (leftovers > 0)
-                    {
-                        Buffer.BlockCopy(buffer, consumed, buffer, 0, leftovers);
+                        currentKey = null;
                     }
                 }
+
+                state = reader.CurrentState;
+                int consumed = startOffset + (int)reader.BytesConsumed;
+                leftovers = validBytes - consumed;
+                if (isFinalBlock) break;
+                if (consumed == 0)
+                {
+                    Array.Resize(ref buffer, buffer.Length * 2);
+                }
+                else if (leftovers > 0)
+                {
+                    Buffer.BlockCopy(buffer, consumed, buffer, 0, leftovers);
+                }
+            }
+        }
+
+        private static void ReadJsonStringMapFiltered(string path, HashSet<string> wantKeys, Dictionary<string, string> map)
+        {
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536))
+            {
+                StreamJsonStringMapMac(fs, (k, v) =>
+                {
+                    if (wantKeys == null || wantKeys.Contains(k))
+                        map[k] = string.Intern(v);
+                });
             }
         }
 #endif

@@ -1224,6 +1224,265 @@ def test_library_identity_dynamic_all_and_offline_roots(binary):
         print("PASS Slice 3 explicit library_id, qq->qq_single migration, 3-root qq_single, dynamic qq_all, partial snapshot, offline preservation, and qq_multi subset")
 
 
+def test_watcher_zero_disk_storm_and_io_guard(binary):
+    import hashlib
+    import sqlite3
+    with tempfile.TemporaryDirectory(prefix="kokomi-qq-t5-s2-") as temp:
+        home = Path(temp).resolve()
+        pic = qq_pic(home)
+        ori = pic / "2026-10/Ori"
+        ori.mkdir(parents=True)
+
+        md5_init = hashlib.md5(b"t5-init").hexdigest()
+        md5_1 = hashlib.md5(b"t5-map-data").hexdigest()
+        md5_2 = hashlib.md5(b"t5-map-root").hexdigest()
+        md5_3 = hashlib.md5(b"t5-map-custom").hexdigest()
+        md5_num = hashlib.md5(b"t5-map-number").hexdigest()
+        md5_src1 = hashlib.md5(b"t5-src-1").hexdigest()
+        md5_src2 = hashlib.md5(b"t5-src-2").hexdigest()
+        md5_plain = hashlib.md5(b"t5-plain").hexdigest()
+        md5_rec1 = hashlib.md5(b"t5-recover-1").hexdigest()
+        md5_rec2 = hashlib.md5(b"t5-recover-2").hexdigest()
+
+        png(ori / f"{md5_init}.png", {"Software": "NovelAI", "Description": "init card"})
+
+        data = home / "state"
+        data.mkdir()
+        custom_map = home / "custom_qq_map.json"
+
+        # >3 MB DataDir/qq_map.json with string + integer Number values
+        filler_entries = {hashlib.md5(f"fill-map-{i}".encode()).hexdigest(): "900000001" for i in range(75000)}
+        filler_entries[md5_1] = "911111111"
+        filler_entries[md5_2] = "911111111"
+        filler_entries[md5_3] = "911111111"
+        data_map_path = data / "qq_map.json"
+        # Include raw JSON integer value for md5_num (JsonTokenType.Number)
+        raw_json = json.dumps(filler_entries)
+        assert len(raw_json.encode("utf-8")) > 3 * 1024 * 1024
+        raw_json = raw_json[:-1] + f', "{md5_num}": 912345001}}'
+        data_map_path.write_text(raw_json, encoding="utf-8")
+
+        # Library-root qq_map.json overrides DataDir
+        (pic / "qq_map.json").write_text(json.dumps({
+            md5_2: "922222222",
+            md5_3: "922222222",
+        }), encoding="utf-8")
+
+        # Custom config.qq_map_path overrides both
+        custom_map.write_text(json.dumps({
+            md5_3: "933333333",
+        }), encoding="utf-8")
+
+        # >3 MB image_sources.tsv (md5_src2 appended later before chmod 000 to force unindexed read failure)
+        tsv_lines = ["#md5\tqq\tgroup\ttime\tkind\tactor\tmsg_id"]
+        for i in range(55000):
+            fm = hashlib.md5(f"fill-src-{i}".encode()).hexdigest()
+            tsv_lines.append(f"{fm}\t900000001\t{GROUPS[0]}\t1770000000\td\t0\tm-{i}")
+        tsv_lines.append(f"{md5_src1}\t{FIRST}\t{GROUPS[0]}\t1770000100\td\t0\tsrc-1")
+        src_tsv_path = data / "image_sources.tsv"
+        src_tsv_path.write_text("\n".join(tsv_lines) + "\n", encoding="utf-8")
+        assert src_tsv_path.stat().st_size > 3 * 1024 * 1024
+
+        # Large image_hashes.tsv and image_anim.tsv to confirm watcher doesn't reload them
+        (data / "image_hashes.tsv").write_text(
+            "\n".join(f"m:{hashlib.md5(f'h-{i}'.encode()).hexdigest()}\t0000000000000001\t0000000000000002" for i in range(5000)) + "\n",
+            encoding="utf-8",
+        )
+        (data / "image_anim.tsv").write_text(
+            "\n".join(f"/tmp/fake/{i}.png|1|1\t-" for i in range(5000)) + "\n",
+            encoding="utf-8",
+        )
+
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "ai_only": False,
+            "qq_map_path": str(custom_map), "sim_index": True,
+        }), encoding="utf-8")
+
+        log_path = data / "运行日志.log"
+        with backend(binary, home, data) as (_, url, _):
+            assert len(scan(url, pic, ai_only=False)) == 1
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and st.get("sim_total", 0) >= 1 and st.get("sim_done", 0) >= 1 and not st.get("sim_running"), seconds=25)
+
+            # Warm first lookup so SQLite qq_map_entry / source_sighting index is guaranteed populated
+            png(ori / f"{md5_1}.png", {"Software": "NovelAI", "Description": "warm map"})
+            wait_for(lambda: f"{md5_1}.png" in query(url), seconds=15)
+            assert query(url)[f"{md5_1}.png"]["sender_qq"] == "911111111"
+
+            # Now feed consecutive AI and non-AI images and assert zero full-file reloads / zero blocking GC
+            offset = len(log_path.read_text(encoding="utf-8-sig"))
+            for md5, is_ai in [(md5_2, True), (md5_3, True), (md5_num, True), (md5_plain, False), (md5_src1, True)]:
+                p = ori / f"{md5}.png"
+                png(p, {"Software": "NovelAI", "Description": f"live-{md5}"} if is_ai else {})
+                wait_for(lambda fn=p.name: fn in query(url), seconds=15)
+
+            recs = query(url)
+            assert recs[f"{md5_2}.png"]["sender_qq"] == "922222222", recs[f"{md5_2}.png"]
+            assert recs[f"{md5_3}.png"]["sender_qq"] == "933333333", recs[f"{md5_3}.png"]
+            assert recs[f"{md5_num}.png"]["sender_qq"] == "912345001", recs[f"{md5_num}.png"]
+            assert recs[f"{md5_src1}.png"]["sender_qq"] == FIRST, recs[f"{md5_src1}.png"]
+            assert request(url, f"/api/image_sources?id={recs[f'{md5_src1}.png']['id']}")["found"] is True
+
+            # Wait briefly to make sure no delayed 8s SimIndex full reload or Compaction GC triggers
+            time.sleep(2.5)
+            batch_log = log_path.read_text(encoding="utf-8-sig")[offset:]
+            assert "QQ 映射表已载入" not in batch_log, batch_log
+            assert "图片来源档案已按需载入" not in batch_log, batch_log
+            assert "相似图索引：开始" not in batch_log, batch_log
+            assert "相似图索引：当前图库算完了" not in batch_log, batch_log
+            assert "扫描后回收内存" not in batch_log, batch_log
+
+            # Verify SQLite qq_map_entry index table exists
+            sqlite_path = data / "tiefsee_filter_cache.sqlite"
+            with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                assert "qq_map_entry" in tables and "qq_map_file" in tables, tables
+
+            # IO-Error guard A: image_sources.tsv updated & chmod 000 -> miss -> chmod 644 -> instant recovery without poisoned negative cache!
+            with src_tsv_path.open("a", encoding="utf-8") as f:
+                f.write(f"{md5_src2}\t{SECOND}\t{GROUPS[0]}\t1770000200\td\t0\tsrc-2\n")
+            src_mode = stat.S_IMODE(src_tsv_path.stat().st_mode)
+            src_tsv_path.chmod(0)
+            try:
+                p_src2 = ori / f"{md5_src2}.png"
+                png(p_src2, {"Software": "NovelAI", "Description": "src io guard"})
+                wait_for(lambda: p_src2.name in query(url), seconds=15)
+                src2_rec = query(url)[p_src2.name]
+                assert src2_rec["sender_qq"] == "", src2_rec
+                miss_res = request(url, f"/api/image_sources?id={src2_rec['id']}")
+                assert miss_res["found"] is False, miss_res
+            finally:
+                src_tsv_path.chmod(src_mode)
+            # Without touching image_sources.tsv or restarting, /api/image_sources must immediately succeed!
+            recov_src = request(url, f"/api/image_sources?id={src2_rec['id']}")
+            assert recov_src["found"] is True and recov_src["primary"]["qq"] == SECOND, recov_src
+
+            # IO-Error guard B: custom qq_map.json updated & chmod 000 -> miss -> chmod 644 -> instant recovery!
+            custom_map.write_text(json.dumps({
+                md5_3: "933333333",
+                md5_rec1: "944444444",
+                md5_rec2: "955555555",
+            }), encoding="utf-8")
+            map_mode = stat.S_IMODE(custom_map.stat().st_mode)
+            custom_map.chmod(0)
+            try:
+                p_rec1 = ori / f"{md5_rec1}.png"
+                png(p_rec1, {"Software": "NovelAI", "Description": "qqmap io guard 1"})
+                wait_for(lambda: p_rec1.name in query(url), seconds=15)
+                assert query(url)[p_rec1.name]["sender_qq"] == "", query(url)[p_rec1.name]
+            finally:
+                custom_map.chmod(map_mode)
+            p_rec2 = ori / f"{md5_rec2}.png"
+            png(p_rec2, {"Software": "NovelAI", "Description": "qqmap io guard 2"})
+            wait_for(lambda: p_rec2.name in query(url), seconds=15)
+            assert query(url)[p_rec2.name]["sender_qq"] == "955555555", query(url)[p_rec2.name]
+            assert scan(url, pic, ai_only=False)[p_rec1.name]["sender_qq"] == "944444444"
+
+            full_log = log_path.read_text(encoding="utf-8-sig")
+            assert "[ERROR]" not in full_log, full_log
+        print("PASS Slice 2 zero disk storm (>3MB indexed qq_map/sources, Number value, priority, incremental anim/sim, chmod 000 recovery)")
+
+
+def test_fsevents_dir_delete_vs_temp_noise(binary):
+    import hashlib
+    import shutil
+    with tempfile.TemporaryDirectory(prefix="kokomi-qq-t5-s3-") as temp:
+        home = Path(temp).resolve()
+        nt_data = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_t5s3/nt_data"
+        pic = nt_data / "Pic"
+        dline = nt_data / "dataline"
+        (pic / "2026-06/Ori").mkdir(parents=True)
+        (pic / "2026-07/Ori").mkdir(parents=True)
+        (pic / "2026-07/Thumb").mkdir(parents=True)
+        (dline / ".thumb").mkdir(parents=True)
+
+        m_jun1 = hashlib.md5(b"s3-jun-1").hexdigest()
+        m_jun2 = hashlib.md5(b"s3-jun-2").hexdigest()
+        m_jul1 = hashlib.md5(b"s3-jul-1").hexdigest()
+        m_jul2 = hashlib.md5(b"s3-jul-2").hexdigest()
+        m_dl = hashlib.md5(b"s3-dl-thumb").hexdigest()
+
+        png(pic / "2026-06/Ori" / f"{m_jun1}.png", {"Software": "NovelAI", "Description": "jun 1"})
+        png(pic / "2026-06/Ori" / f"{m_jun2}.png", {"Software": "NovelAI", "Description": "jun 2"})
+        png(pic / "2026-07/Ori" / f"{m_jul1}.png", {"Software": "NovelAI", "Description": "jul 1"})
+        png(pic / "2026-07/Thumb" / f"{m_jul2}_720.png", {"Software": "NovelAI", "Description": "jul 2"})
+        png(dline / ".thumb" / f"{m_dl}.png", {"Software": "NovelAI", "Description": "dl thumb"})
+
+        data = home / "state"
+        data.mkdir()
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "ai_only": False, "sim_index": False,
+        }), encoding="utf-8")
+
+        log_path = data / "运行日志.log"
+        with backend(binary, home, data) as (_, url, _):
+            r_scan = request(url, "/api/scan", {
+                "folder": str(pic), "kind": "qq_single", "recursive": True, "ai_only": False, "wait": True,
+            })
+            assert r_scan.get("ok"), r_scan
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and not st["scanning"], seconds=15)
+            recs = query(url)
+            assert len(recs) == 5, recs
+
+            # 1) Temp/system single-file noise deletions -> 0 directory scans and 0 overflow warnings!
+            off_noise = len(log_path.read_text(encoding="utf-8-sig"))
+            for np in (
+                pic / "2026-06/Ori/.DS_Store",
+                pic / "2026-06/Ori/download.tmp",
+                pic / "2026-06/Ori/file.crdownload",
+                pic / "2026-06/Ori/file.part",
+                pic / "2026-06/Ori/.edit.swp",
+                pic / "2026-06/Ori/._appledouble.png",
+            ):
+                np.write_bytes(b"noise")
+            time.sleep(0.3)
+            for np in (
+                pic / "2026-06/Ori/.DS_Store",
+                pic / "2026-06/Ori/download.tmp",
+                pic / "2026-06/Ori/file.crdownload",
+                pic / "2026-06/Ori/file.part",
+                pic / "2026-06/Ori/.edit.swp",
+                pic / "2026-06/Ori/._appledouble.png",
+            ):
+                np.unlink()
+            time.sleep(5)
+            noise_log = log_path.read_text(encoding="utf-8-sig")[off_noise:]
+            assert "溢出" not in noise_log, noise_log
+            assert "新图监控核对目录完成" not in noise_log, noise_log
+            assert "局部对账完成" not in noise_log, noise_log
+            assert "[ERROR]" not in noise_log, noise_log
+
+            # 2) Delete populated 2026-06/Ori -> targeted local subtree reconcile ONLY (sibling 2026-07 NOT scanned!)
+            off_del = len(log_path.read_text(encoding="utf-8-sig"))
+            shutil.rmtree(pic / "2026-06/Ori")
+            wait_for(lambda: {f"{m_jul1}.png", f"{m_jul2}_720.png", f"{m_dl}.png"} == set(query(url)), seconds=15)
+            del_log = log_path.read_text(encoding="utf-8-sig")[off_del:]
+            assert "新图监控核对目录完成" not in del_log, del_log
+            assert "溢出" not in del_log, del_log
+            assert "局部对账完成" in del_log and "2026-06/Ori" in del_log, del_log
+
+            # 3) Rename populated 2026-07 -> 2026-08 -> targeted subtree reconcile without full-root scan!
+            off_ren = len(log_path.read_text(encoding="utf-8-sig"))
+            (pic / "2026-07").rename(pic / "2026-08")
+            wait_for(lambda: (
+                (it := query(url).get(f"{m_jul1}.png")) and "2026-08" in it["path"]
+                and (it2 := query(url).get(f"{m_jul2}_720.png")) and "2026-08" in it2["path"]
+            ), seconds=15)
+            ren_log = log_path.read_text(encoding="utf-8-sig")[off_ren:]
+            assert "新图监控核对目录完成" not in ren_log, ren_log
+            assert "溢出" not in ren_log, ren_log
+            assert "局部对账完成" in ren_log, ren_log
+
+            # 4) Delete dataline/.thumb -> targeted subtree cleanup, 2026-08 siblings preserved!
+            off_dl = len(log_path.read_text(encoding="utf-8-sig"))
+            shutil.rmtree(dline / ".thumb")
+            wait_for(lambda: {f"{m_jul1}.png", f"{m_jul2}_720.png"} == set(query(url)), seconds=15)
+            dl_log = log_path.read_text(encoding="utf-8-sig")[off_dl:]
+            assert "新图监控核对目录完成" not in dl_log, dl_log
+            assert "局部对账完成" in dl_log and ".thumb" in dl_log, dl_log
+            assert "[ERROR]" not in log_path.read_text(encoding="utf-8-sig")
+        print("PASS Slice 3 FSEvents temp noise filter (0 scans/overflows) and targeted subtree reconcile on Ori/YYYY-MM/.thumb delete/rename")
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     if sys.argv[2:] == ["--t4-slice1"]:
@@ -1232,6 +1491,10 @@ if __name__ == "__main__":
         test_whitelist_pic_file_dataline_and_watcher(binary)
     elif sys.argv[2:] == ["--t4-slice3"]:
         test_library_identity_dynamic_all_and_offline_roots(binary)
+    elif sys.argv[2:] == ["--t5-slice2"]:
+        test_watcher_zero_disk_storm_and_io_guard(binary)
+    elif sys.argv[2:] == ["--t5-slice3"]:
+        test_fsevents_dir_delete_vs_temp_noise(binary)
     else:
         test_discovery(binary)
         if sys.argv[2:] != ["--discovery-only"]:
@@ -1243,3 +1506,5 @@ if __name__ == "__main__":
             test_file_dataline_identifiers_and_uuid_guard(binary)
             test_whitelist_pic_file_dataline_and_watcher(binary)
             test_library_identity_dynamic_all_and_offline_roots(binary)
+            test_watcher_zero_disk_storm_and_io_guard(binary)
+            test_fsevents_dir_delete_vs_temp_noise(binary)

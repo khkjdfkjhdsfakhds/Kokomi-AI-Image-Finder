@@ -299,8 +299,13 @@ namespace TiefseeFilterApp
         {
             lock (_simLock)
             {
+#if MACOS
+                if (_simIndex != null)
+                    _simIndex[key] = ok ? new SimHashVal { P = p, D = d, Ok = true } : new SimHashVal();
+#else
                 EnsureSimIndexLoadedLocked();
                 _simIndex[key] = ok ? new SimHashVal { P = p, D = d, Ok = true } : new SimHashVal();
+#endif
                 _simPendingLines.Add(key + "\t" + (ok ? p.ToString("x16") + "\t" + d.ToString("x16") : "x"));
                 SimGlobalUpdateLocked(key, ok, p, d);
                 if (_simPendingLines.Count >= 400) FlushSimLinesLocked();
@@ -317,7 +322,95 @@ namespace TiefseeFilterApp
         private static void FlushSimIndex() { lock (_simLock) { FlushSimLinesLocked(); } }
 
         // ---------- 后台建索引 ----------
-        private static void CancelSimIndex() { Interlocked.Increment(ref _simToken); }
+#if MACOS
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<long, byte> _pendingWatchSimIds = new System.Collections.Concurrent.ConcurrentDictionary<long, byte>();
+        private static string _simFullDoneLibKey = "";
+        private static int _simIncScheduled;
+
+        private static void ScheduleIncrementalSimIndexMac(IReadOnlyList<long> fileIds, int delayMs)
+        {
+            _simGlobalDirty = true;
+            if (_config != null && _config.sim_index == false) return;
+            if (fileIds != null)
+            {
+                for (int i = 0; i < fileIds.Count; i++)
+                    if (fileIds[i] > 0) _pendingWatchSimIds[fileIds[i]] = 1;
+            }
+            if (_pendingWatchSimIds.IsEmpty) return;
+            if (Interlocked.Exchange(ref _simIncScheduled, 1) == 1) return;
+            int myTok;
+            lock (_stateLock) { myTok = _scanToken; }
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    Thread.Sleep(delayMs);
+                    RunIncrementalSimIndexMac(myTok);
+                }
+                catch (Exception ex) { LogError("增量相似图索引", ex); }
+                finally { Interlocked.Exchange(ref _simIncScheduled, 0); }
+            });
+        }
+
+        private static void RunIncrementalSimIndexMac(int expectedScanToken)
+        {
+            if (_config != null && _config.sim_index == false) return;
+            string curLib;
+            lock (_stateLock)
+            {
+                if (!_running || _scanning || expectedScanToken != _scanToken) return;
+                curLib = _currentLibraryKey;
+            }
+            if (string.IsNullOrEmpty(curLib)) return;
+            var ids = new List<long>();
+            foreach (long fid in _pendingWatchSimIds.Keys)
+            {
+                if (_pendingWatchSimIds.TryRemove(fid, out _)) ids.Add(fid);
+            }
+            if (ids.Count == 0) return;
+
+            var cands = SqliteFetchSimCandidatesByIdsMac(ids);
+            if (cands.Count == 0) return;
+            for (int i = 0; i < cands.Count; i++)
+            {
+                if (!_running) break;
+                var (r, exSt, exP, exD) = cands[i];
+                if (exSt >= 0)
+                {
+                    bool okExisting = exSt == 1;
+                    SqliteRecordSimHashMac(r._fileId, r.path, r.mtime, r.size, r.md5, okExisting, exP, exD);
+                    Interlocked.Increment(ref _simTotal);
+                    Interlocked.Increment(ref _simDone);
+                    continue;
+                }
+                byte[] bytes;
+                try { bytes = ReadAllBytesShared(r.path); }
+                catch (Exception) { continue; }
+                ulong p = 0, d = 0;
+                bool ok = bytes.Length > 0 && ComputeSimHash(bytes, out p, out d);
+                SimRemember(SimKey(r), ok, p, d);
+                SqliteRecordSimHashMac(r._fileId, r.path, r.mtime, r.size, r.md5, ok, p, d);
+                Interlocked.Increment(ref _simTotal);
+                Interlocked.Increment(ref _simDone);
+            }
+            FlushSimIndex();
+            if (!string.Equals(_simFullDoneLibKey, curLib, StringComparison.Ordinal))
+            {
+                bool reconcilingNow;
+                lock (_stateLock) { reconcilingNow = _reconciling; }
+                if (!reconcilingNow) ScheduleSimIndex(8000);
+            }
+        }
+#endif
+
+        private static void CancelSimIndex()
+        {
+            Interlocked.Increment(ref _simToken);
+#if MACOS
+            _pendingWatchSimIds.Clear();
+            _simFullDoneLibKey = "";
+#endif
+        }
 
         /// <summary>扫描 / 切回图库 / 收录新图之后调用：等 delayMs 再在后台给还没算过的图算指纹（不影响正在用的功能）。</summary>
         private static void ScheduleSimIndex(int delayMs)
@@ -341,12 +434,15 @@ namespace TiefseeFilterApp
 #if MACOS
                 List<string> curRoots;
                 bool curRecursive;
+                string curLib;
                 lock (_stateLock)
                 {
                     if (_scanning || _reconciling || (_currentRoots.Count == 0 && string.IsNullOrEmpty(_currentFolder))) return;
                     curRoots = _currentRoots.Count > 0 ? new List<string>(_currentRoots) : new List<string> { _currentFolder };
                     curRecursive = _currentRecursive;
+                    curLib = _currentLibraryKey;
                 }
+                SqliteEnsureTsvHydratedOnceMac();
                 recs = SqliteLoadCurrentLibrarySimItemsMac(out var _);
                 var sw = Stopwatch.StartNew();
                 var wantMd5s = new HashSet<string>(StringComparer.Ordinal);
@@ -357,32 +453,10 @@ namespace TiefseeFilterApp
                 }
                 var smallest = SqliteSmallestPathByMd5(curRoots, curRecursive, wantMd5s);
                 var todo = new List<ImageRecord>();
-                bool needSimTsv = _simIndex != null;
-                if (!needSimTsv)
+                for (int ri = 0; ri < recs.Count; ri++)
                 {
-                    for (int ri = 0; ri < recs.Count; ri++)
-                    {
-                        var rr = recs[ri];
-                        if (!rr.simHashed && !rr.simFailed) { needSimTsv = true; break; }
-                    }
-                }
-                if (needSimTsv)
-                {
-                    lock (_simLock)
-                    {
-                        EnsureSimIndexLoadedLocked();
-                        foreach (var r in recs)
-                        {
-                            if (r.simHashed || r.simFailed) continue;
-                            SimHashVal h;
-                            if (_simIndex.TryGetValue(SimKey(r), out h))
-                            {
-                                if (h.Ok) { r.simP = h.P; r.simD = h.D; r.simHashed = true; } else r.simFailed = true;
-                                SqliteRecordSimHashMac(r._fileId, r.path, r.mtime, r.size, r.md5, h.Ok, h.P, h.D);
-                            }
-                            else todo.Add(r);
-                        }
-                    }
+                    var rr = recs[ri];
+                    if (!rr.simHashed && !rr.simFailed) todo.Add(rr);
                 }
 #else
                 List<string> known;
@@ -446,27 +520,24 @@ namespace TiefseeFilterApp
                         LogInfo("相似图索引：当前图库这次算了 " + done + " 张，用时 " + sw.Elapsed.TotalSeconds.ToString("F0") + " 秒" + (my != _simToken ? "（中途停下，之后接着算）" : ""));
                     }
                     // 第二段：其它图库（找相似图默认在全部图库里找）
-                    if (my == _simToken && _running) RunSimIndexOtherLibraries(my);
+                    if (my == _simToken && _running)
+                    {
+#if MACOS
+                        _simFullDoneLibKey = curLib;
+#endif
+                        RunSimIndexOtherLibraries(my);
+                    }
                 }
                 finally
                 {
 #if MACOS
-                    bool released = false;
                     lock (_simLock)
                     {
                         FlushSimLinesLocked();
                         if (_simIndex != null && _simIndex.Count > 5000 && _simPendingLines.Count == 0)
-                        {
                             _simIndex = null;
-                            released = true;
-                        }
                     }
                     _simRunning = false;
-                    if (released && my == _simToken)
-                    {
-                        System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-                        GC.Collect(2, GCCollectionMode.Aggressive, true, true);
-                    }
 #else
                     FlushSimIndex(); _simRunning = false;
 #endif
@@ -521,6 +592,7 @@ namespace TiefseeFilterApp
         private static bool EnsureSimHash(ImageRecord r)
         {
             if (r.simHashed) return true;
+#if !MACOS
             if (r.origin_tag != "drop")
             {
                 lock (_simLock)
@@ -530,6 +602,7 @@ namespace TiefseeFilterApp
                     if (_simIndex.TryGetValue(SimKey(r), out h) && h.Ok) { r.simP = h.P; r.simD = h.D; r.simHashed = true; return true; }
                 }
             }
+#endif
             byte[] bytes;
             try { bytes = ReadAllBytesShared(r.path); } catch { return false; }
             ulong p, d;
@@ -563,6 +636,7 @@ namespace TiefseeFilterApp
 #endif
             var dd = new Dictionary<ImageRecord, int>();
             totalCount = recs.Count;
+#if !MACOS
             // 刚启动 / 刚扫完时后台还没把文件里存的指纹挂到记录上：这里先挂一遍（只查还没有的，越往后越少）
             bool hasUnresolved = false;
             for (int ri = 0; ri < recs.Count; ri++)
@@ -582,6 +656,7 @@ namespace TiefseeFilterApp
                     }
                 }
             }
+#endif
             foreach (var r in recs)
             {
                 if (!r.simHashed) { if (r.simFailed) hashedCount++; continue; } // 读不出来的图也算「已检查」
