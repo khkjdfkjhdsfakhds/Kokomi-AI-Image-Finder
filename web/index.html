@@ -2235,7 +2235,7 @@ async function pollScanStatus() {
   applyLibraryMode(st.qq_library);
   updateSourceCounts(st.stats || {}); renderFavBar(); loadMonthFolders();
   if (firstLoadPending) { await loadFacets(); await firstLoadQuery(); } // 打开页面后的第一次：保留还原的页码，载完后选中上次那张图
-  else { loadFacets(); currentPage = 1; await runQuery(); }
+  else { loadFacets(); forgetViews(); currentPage = 1; await runQuery(); } // 重新扫描后记录编号都变了，以前记下的位置作废
   if (st.scan_error) { setStatus(st.scan_error); toast(st.scan_error, 'err'); }
 }
 
@@ -2348,24 +2348,75 @@ function resetFilters() {
   onlyChecked = false;
   $('dateFilter').value = ''; lsSet('tf_date', ''); $('dateCustom').style.display = 'none';
   $('presetSelect').value = '';
-  renderFavBar(); resetPageAndQuery();
+  renderFavBar(); resetPageAndQuery({ fresh: true }); // 「重置」是从头开始：回到第 1 页最上面，不还原以前看到的位置
 }
 function scheduleQuery() { if (queryTimer) clearTimeout(queryTimer); queryTimer = setTimeout(resetPageAndQuery, 220); }
-function resetPageAndQuery() { similarState = null; currentPage = 1; clearSelection(); runQuery({ resetAnchor: true }); } // 改了筛选条件就退出「找相似图」
+// 改了筛选条件就退出「找相似图」；这组条件以前看过就回到当时的位置（见下面「返回上一步的位置」）
+function resetPageAndQuery(o) { rememberView(); similarState = null; queryNewView(o); }
+
+// ===== 返回上一步的位置：每组筛选条件（含只看星标 / 找相似图 / 只看已勾选）各记一份「看到哪里」 =====
+// 离开时记下页码、滚动位置、选中的图；之后回到同样的条件（退出只看星标、退出找相似图、清空搜索框、来源切回去……）就还原，
+// 以前一律回到第 1 页。只记在这个网页里（刷新页面、重新扫描后清空），最多记 40 组。
+const viewMemory = new Map(); // 条件 → { page, jumpId, anchor, boxes, sel }
+let shownViewKey = '';        // 网格里现在显示的结果对应的条件
+function buildQueryParams() {
+  const params = getFilterParams();
+  if (similarState) { params.similar_to = similarState.id; params.similar_scope = similarState.scope || 'all'; params.similar_threshold = similarState.threshold; params.similar_rot = similarState.rot; params.similar_flip = similarState.flip; }
+  return params;
+}
+function viewKeyOf(params) {
+  const p = Object.assign({}, params);
+  ['page', 'page_size', 'keep_ids', 'jump_date', 'jump_id'].forEach(k => delete p[k]); // keep_ids：只看星标时刚取消的图，不算换了条件
+  if (Array.isArray(p.only_ids)) p.only_ids = p.only_ids.slice().sort((a, b) => a - b).join(',');
+  return JSON.stringify([lastScannedFolder || '', runId || '', p]);
+}
+function rememberView() {
+  if (!shownViewKey || !currentItems.length) return;
+  const anchor = captureScrollAnchor(), boxes = {};
+  // 选中的图在视野里：优先按它对齐（期间新收了图、瀑布流排法变了时，至少选中的那张回到原来的屏幕位置）
+  if (anchor && anchor.anchors && selectedItem && !selectedItem.drop) {
+    const el = $('grid').querySelector(`.card[data-id='${selectedItem.id}']`), wrap = document.querySelector('.gallery-wrap');
+    if (el && wrap) { const wr = wrap.getBoundingClientRect(), r = el.getBoundingClientRect(); if (r.bottom > wr.top && r.top < wr.bottom) anchor.anchors.unshift({ id: String(selectedItem.id), off: r.top - wr.top }); }
+  }
+  // 瀑布流：记下每张卡片的比例，回来时直接按原来的高度排，不会先挤成一团再慢慢展开
+  if (isMasonry()) $('grid').querySelectorAll('.card').forEach(el => { const tb = el.querySelector('.thumb-box'); boxes[el.dataset.id] = { span: el.style.gridRowEnd || '', ar: (tb && tb.dataset.ar) || '' }; });
+  const first = anchor && anchor.anchors && anchor.anchors[0];
+  viewMemory.delete(shownViewKey);
+  viewMemory.set(shownViewKey, {
+    page: currentPage, anchor, boxes,
+    jumpId: first ? Number(first.id) : currentItems[0].id, // 按图找页码：期间新收了图、页码挪了也能回到同一张图
+    sel: selectedItem && !selectedItem.drop ? selectedItem.id : 0
+  });
+  while (viewMemory.size > 40) viewMemory.delete(viewMemory.keys().next().value);
+}
+function forgetViews() { viewMemory.clear(); shownViewKey = ''; }
+// 换了条件后查询：以前看过这组条件就回到当时的页码、滚动位置和选中的图，否则从第 1 页最上面开始
+async function queryNewView(o) {
+  o = o || {};
+  const v = o.fresh ? null : viewMemory.get(viewKeyOf(buildQueryParams()));
+  clearSelection();
+  if (!v) { currentPage = 1; return runQuery({ resetAnchor: true, anchor: { atTop: true } }); }
+  currentPage = v.page;
+  const res = await runQuery({ resetAnchor: true, jumpId: v.jumpId, anchor: v.anchor, boxes: v.boxes });
+  if (!res || !v.sel) return res;
+  const i = currentItems.findIndex(x => x.id === v.sel);
+  if (i >= 0) selectCard(i, document.querySelector(`#grid .card[data-id='${v.sel}']`), true); // 不再滚动：位置已经按记下的还原
+  return res;
+}
 
 let querySeq = 0;
 // opts.jumpDate / opts.jumpId：让后台算出这一天 / 这张图在第几页
 async function runQuery(opts) {
   opts = opts || {};
   const seq = ++querySeq;
-  const params = getFilterParams(); params.page = currentPage; params.page_size = pageSize;
-  if (similarState) { params.similar_to = similarState.id; params.similar_scope = similarState.scope || 'all'; params.similar_threshold = similarState.threshold; params.similar_rot = similarState.rot; params.similar_flip = similarState.flip; }
+  const params = buildQueryParams(); params.page = currentPage; params.page_size = pageSize;
   if (opts.jumpDate) params.jump_date = opts.jumpDate;
   if (opts.jumpId) params.jump_id = opts.jumpId;
   const res = await api('/api/query', params);
   if (seq !== querySeq) return null; // 快速连续改筛选时，丢弃先发后到的旧结果
   if (res.error) { setStatus('查询失败：' + res.error); return null; }
   if (res.run_id) runId = res.run_id;
+  shownViewKey = viewKeyOf(params);
   const prevPage = currentPage;
   totalMatched = res.total || 0; currentItems = res.items || [];
   if (res.page) currentPage = res.page; // 后台会把超出范围的页码夹回来（数据变少后不会停在空页，审查 F3）
@@ -2387,8 +2438,9 @@ function renderGrid(opts) {
   opts = opts || {};
   const grid = $('grid'), empty = $('emptyHint'), pager = $('pager');
   // keepScroll（新图自动刷新）：记下正在看的位置；瀑布流里已有的卡片沿用原来的跨行数和比例，重画时不会先被压扁
-  const anchor = opts.keepScroll ? captureScrollAnchor() : null;
-  const prevBox = {};
+  // opts.anchor / opts.boxes：回到以前看过的条件时，按当时记下的位置和卡片比例还原（queryNewView）
+  const anchor = opts.keepScroll ? captureScrollAnchor() : (opts.anchor || null);
+  const prevBox = Object.assign({}, opts.boxes || {});
   if (opts.keepScroll && isMasonry()) grid.querySelectorAll('.card').forEach(el => { const tb = el.querySelector('.thumb-box'); prevBox[el.dataset.id] = { span: el.style.gridRowEnd || '', ar: (tb && tb.dataset.ar) || '' }; });
   $('selBar').style.display = checkedIds.size > 0 ? 'flex' : 'none'; // 只有勾选了图片才显示，平时把空间让给图片
   if (currentItems.length === 0) {
@@ -2440,13 +2492,13 @@ function onCardDblClick(e, idx, el) {
   openCardInLightbox(idx, el);
 }
 
-function selectCard(idx, cardEl) {
+function selectCard(idx, cardEl, noScroll) {
   if (dropMode) { if (dropSaved) dropSaved.item = currentItems[idx] || null; return; } // 正在看拖进来的图：关大图后再显示这次选中的（审查 B13）
   selectedItem = currentItems[idx];
   document.querySelectorAll('.card.active').forEach(c => c.classList.remove('active'));
   if (cardEl) cardEl.classList.add('active');
   renderSidePanel(selectedItem);
-  if (cardEl) cardEl.scrollIntoView({ block: 'nearest' });
+  if (cardEl && !noScroll) cardEl.scrollIntoView({ block: 'nearest' });
   saveLastState();
   if (lbOpen) lbRender();
 }
@@ -2799,7 +2851,8 @@ async function inspectDroppedFiles(files) {
   if (fails.length) toast(`有 ${fails.length} 张没读出来：\n` + fails.slice(0, 5).join('\n') + (fails.length > 5 ? '\n…' : ''), 'err', { timeout: 8000 });
 }
 function openDropLightbox(idx) {
-  if (!dropMode) dropSaved = { item: selectedItem, detail: currentDetail };
+  // lb：拖进来时正开着大图，记下那张的信息栏开关和缩放位置，关掉拖入的图时回到它（closeLightbox → returnFromDropToLightbox）
+  if (!dropMode) dropSaved = { item: selectedItem, detail: currentDetail, lb: lbOpen && selectedItem ? { info: lbInfoOn, view: { scale: lbView.scale, tx: lbView.tx, ty: lbView.ty, fit: lbView.fit } } : null };
   dropMode = true; dropIdx = idx; selectedItem = dropList[idx];
   $('lightbox').classList.add('drop-mode');
   if (lbOpen) { applyDropInfoRule(); lbRender(); } else openLightbox();
@@ -3234,14 +3287,31 @@ function openLightbox() {
 let swallowClicksUntil = 0;
 document.addEventListener('click', e => { if (Date.now() < swallowClicksUntil) { e.stopPropagation(); e.preventDefault(); } }, true);
 document.addEventListener('dblclick', e => { if (Date.now() < swallowClicksUntil) { e.stopPropagation(); e.preventDefault(); } }, true);
-function closeLightbox(fromClick) {
+// force：一定关掉（拖入的图里点「在图库里找原图 / 相似图」时用），不回到拖入前的大图
+function closeLightbox(fromClick, force) {
+  if (fromClick) swallowClicksUntil = Date.now() + 450;
+  if (dropMode && !force && returnFromDropToLightbox()) return;
   lbOpen = false; lbView.drag = null;
   const box = $('lightbox');
   box.style.display = 'none'; box.classList.remove('dragging');
-  if (fromClick) swallowClicksUntil = Date.now() + 450;
   hideNoMetaHint();
   if (dropMode) leaveDropMode();
   mountSideInLightbox(false);
+}
+// 看大图时拖进来图片，关掉拖入的图：回到原来那张大图（信息栏开关、缩放位置照旧），而不是直接回到图库；再关一次才回图库
+let lbViewRestore = null; // { id, scale, tx, ty }：原图加载完后按它摆放，不按窗口适应
+function returnFromDropToLightbox() {
+  const lb = dropSaved && dropSaved.lb;
+  if (!lb) return false;
+  leaveDropMode();
+  if (!selectedItem) return false; // 原来那张已经不在当前列表里：照常关闭
+  lbView.drag = null; $('lightbox').classList.remove('dragging');
+  hideNoMetaHint();
+  lbViewRestore = lb.view.fit ? null : { id: String(selectedItem.id), scale: lb.view.scale, tx: lb.view.tx, ty: lb.view.ty };
+  lbRender();
+  if (lbInfoOn !== lb.info) { lbInfoOn = lb.info; $('lightbox').classList.toggle('with-info', lbInfoOn); $('lbInfoBtn').classList.toggle('active', lbInfoOn); renderLbSide(); }
+  maybeNoMetaHint();
+  return true;
 }
 // 大图右侧信息栏（I 键）：提示词、发送者、群、模型（审查功能建议 7）
 function lbToggleInfo() {
@@ -3319,7 +3389,13 @@ function lbZoomBy(f, cx, cy) { lbZoomTo(lbView.scale * f, cx, cy); }
 function initLightboxViewer() {
   const box = document.getElementById('lightbox'), stage = document.getElementById('lbStage'), img = document.getElementById('lbImg');
   const loading = document.getElementById('lbLoading');
-  img.addEventListener('load', () => { lbView.natW = img.naturalWidth; lbView.natH = img.naturalHeight; $('lbRes').textContent = img.naturalWidth + ' × ' + img.naturalHeight; lbFit(); img.style.visibility = 'visible'; loading.style.display = 'none'; });
+  img.addEventListener('load', () => {
+    lbView.natW = img.naturalWidth; lbView.natH = img.naturalHeight; $('lbRes').textContent = img.naturalWidth + ' × ' + img.naturalHeight;
+    const rv = lbViewRestore; lbViewRestore = null;
+    if (rv && rv.id === img.dataset.id) { lbView.scale = rv.scale; lbView.tx = rv.tx; lbView.ty = rv.ty; lbView.fit = false; lbApply(); } // 从拖入的图回来：恢复原来的缩放位置
+    else lbFit();
+    img.style.visibility = 'visible'; loading.style.display = 'none';
+  });
   img.addEventListener('error', () => { loading.textContent = '原图加载失败（文件可能已被移动或删除）'; loading.style.display = 'block'; });
   stage.addEventListener('wheel', e => {
     if (!lbOpen) return;
@@ -3447,16 +3523,17 @@ async function copySelectedImage() {
 let similarState = null; // { id, name, level }
 function startSimilar(it) {
   if (!it) return;
-  if (lbOpen) closeLightbox();
+  if (lbOpen) closeLightbox(false, true); // 一定关掉大图（拖入的图里点找相似图时，不回到拖入前的大图）
+  rememberView(); // 退出找相似图时回到这里
   similarState = { id: it.id, name: it.name, scope: (similarState && similarState.scope) || 'all', ...similarPrefs() };
   currentPage = 1; clearSelection();
-  runQuery({ resetAnchor: true }).then(() => { // 选中「本图」，右边信息栏显示它
+  runQuery({ resetAnchor: true, anchor: { atTop: true } }).then(() => { // 选中「本图」，右边信息栏显示它
     const i = currentItems.findIndex(x => x.is_target);
     if (i >= 0) selectCard(i, document.querySelector(`#grid .card[data-id='${currentItems[i].id}']`));
   });
-  const g = document.querySelector('.gallery-wrap'); if (g) g.scrollTop = 0;
 }
-function exitSimilar() { if (!similarState) return; similarState = null; currentPage = 1; runQuery({ resetAnchor: true }); }
+// 退出找相似图：回到进来之前的页码、滚动位置和选中的图
+function exitSimilar() { if (!similarState) return; rememberView(); similarState = null; queryNewView(); }
 // 相似度阈值（百分比，默认 90）和「查找已旋转 / 已翻转」（默认勾选）：记在本机浏览器里
 function similarPrefs() {
   const t = parseInt(lsGet('tf_sim_threshold') || '90', 10);
