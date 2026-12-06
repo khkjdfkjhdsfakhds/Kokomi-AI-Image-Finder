@@ -730,6 +730,32 @@ namespace TiefseeFilterApp
             return res;
         }
 
+        private static bool StageSingleQceFileForRecleanse(string filePath, RecleanseStaging staging)
+        {
+            if (string.IsNullOrEmpty(filePath) || staging == null) return false;
+            bool isBundle = Directory.Exists(filePath) && IsQceStreamingBundleDir(filePath);
+            if (!isBundle && !File.Exists(filePath)) return false;
+            try
+            {
+                string canon = ResolveQceCanonicalPath(filePath);
+                if (isBundle)
+                    ParseQqBundleExport(canon, null, staging);
+                else
+                {
+                    string ext = (Path.GetExtension(canon) ?? "").ToLowerInvariant();
+                    if (ext == ".json") ParseQqJsonExport(canon, null, staging);
+                    else if (ext == ".jsonl") ParseQqJsonlExport(canon, null, staging);
+                    else return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                LogQceFileError("重洗暂存解析 QCE 导出失败", filePath, ex);
+                return false;
+            }
+        }
+
         private static void ParseAnyQqExportTarget(string targetPath, bool isBundle, Dictionary<string, string> extracted)
         {
             if (isBundle)
