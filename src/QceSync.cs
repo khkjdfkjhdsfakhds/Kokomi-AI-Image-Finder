@@ -196,50 +196,187 @@ namespace TiefseeFilterApp
             return LoadQceExportStateAll().Groups;
         }
 
-        private static bool SyncSingleQceFile(string filePath)
+        private sealed class QceImportTarget
         {
-            if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return false;
+            public string RawPath = "";
+            public string CanonicalPath = "";
+            public string Signature = "";
+            public bool IsBundle;
+        }
+
+        private static string ResolveQceCanonicalPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return "";
+#if MACOS
+            try { return NativeMethods.ResolveExistingPath(path); }
+            catch { }
+#endif
+            try { return Path.GetFullPath(path); }
+            catch { return path; }
+        }
+
+        private static bool IsQceStreamingBundleDir(string dirPath)
+        {
+            if (string.IsNullOrEmpty(dirPath) || !Directory.Exists(dirPath)) return false;
+            string manifest = Path.Combine(dirPath, "manifest.json");
+            if (!File.Exists(manifest)) return false;
+            if (Directory.Exists(Path.Combine(dirPath, "chunks"))) return true;
+            try
+            {
+                string text = File.ReadAllText(manifest, Encoding.UTF8);
+                return text.IndexOf("\"chunks\"", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            catch { return false; }
+        }
+
+        private static bool TryBuildQceTargetSignature(string canonPath, bool isBundle, DateTime safeCutoff, out string sig)
+        {
+            sig = "";
+            if (string.IsNullOrEmpty(canonPath)) return false;
+            if (!isBundle)
+            {
+                var fi = new FileInfo(canonPath);
+                if (!fi.Exists || fi.Length <= 0 || fi.LastWriteTimeUtc > safeCutoff) return false;
+                sig = fi.LastWriteTimeUtc.Ticks + "|" + fi.Length;
+                return true;
+            }
+            string manifestPath = Path.Combine(canonPath, "manifest.json");
+            var mfi = new FileInfo(manifestPath);
+            if (!mfi.Exists || mfi.Length <= 0 || mfi.LastWriteTimeUtc > safeCutoff) return false;
+            var sb = new StringBuilder();
+            sb.Append("bundle|").Append(mfi.LastWriteTimeUtc.Ticks).Append('|').Append(mfi.Length);
+            string chunksDir = Path.Combine(canonPath, "chunks");
+            if (Directory.Exists(chunksDir))
+            {
+                try
+                {
+                    var chunkFiles = Directory.GetFiles(chunksDir)
+                        .Where(f => { string nm = Path.GetFileName(f); return !string.IsNullOrEmpty(nm) && !nm.StartsWith(".", StringComparison.Ordinal); })
+                        .OrderBy(f => Path.GetFileName(f), StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+                    foreach (string cf in chunkFiles)
+                    {
+                        var cfi = new FileInfo(cf);
+                        if (!cfi.Exists) continue;
+                        if (cfi.LastWriteTimeUtc > safeCutoff) return false;
+                        sb.Append(';').Append(Path.GetFileName(cf)).Append(':').Append(cfi.LastWriteTimeUtc.Ticks).Append('|').Append(cfi.Length);
+                    }
+                }
+                catch { }
+            }
+            sig = sb.ToString();
+            return true;
+        }
+
+        private static bool TryGetSyncedSignature(Dictionary<string, string> syncedState, string canonPath, string rawPath, out string oldSig)
+        {
+            if (syncedState.TryGetValue(canonPath, out oldSig)) return true;
+            if (!string.IsNullOrEmpty(rawPath) && !string.Equals(rawPath, canonPath, PathComparison) && syncedState.TryGetValue(rawPath, out oldSig)) return true;
+            oldSig = null;
+            return false;
+        }
+
+        private static int _qceBatchDepth = 0;
+        private static Dictionary<string, string> _qceBatchQqMap = null;
+        private static int _qceBatchFiles = 0;
+
+        private static void BeginQceQqMapBatch()
+        {
+            lock (_qceSyncLock)
+            {
+                if (_qceBatchDepth == 0 && _qceBatchQqMap == null)
+                    _qceBatchQqMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                _qceBatchDepth++;
+            }
+        }
+
+        private static void EndQceQqMapBatch()
+        {
+            Dictionary<string, string> pending = null;
+            int batchFiles = 0;
+            lock (_qceSyncLock)
+            {
+                if (_qceBatchDepth > 0) _qceBatchDepth--;
+                if (_qceBatchDepth > 0) return;
+                pending = _qceBatchQqMap;
+                _qceBatchQqMap = null;
+                batchFiles = _qceBatchFiles;
+                _qceBatchFiles = 0;
+                if (pending != null && pending.Count > 0)
+                {
+                    int added, changed, totalMap;
+                    MergeAndSaveQqMap(pending, out added, out changed, out totalMap);
+                    if (_qqMapWriteFailed) _qqMapNeedsRebuild = true;
+                    else if (totalMap > 0 || pending.Count == 0) _qqMapNeedsRebuild = false;
+                    int updatedImgs = ApplyQqMapToLoadedRecords();
+                    if (updatedImgs > 0) lock (_stateLock) { _dataVersion++; }
+                    if (added > 0 || changed > 0)
+                        LogInfo(string.Format("QCE 批量汇总写入 qq_map.json（{0} 个分片：新增 {1} 条，改正 {2} 条，总计 {3} 条）", batchFiles, added, changed, totalMap));
+                }
+            }
+        }
+
+        private static bool SyncSingleQceFile(string filePath, bool deferQqMapWrite = false)
+        {
+            if (string.IsNullOrEmpty(filePath)) return false;
+            bool isBundle = Directory.Exists(filePath) && IsQceStreamingBundleDir(filePath);
+            if (!isBundle && !File.Exists(filePath)) return false;
             lock (_qceSyncLock)
             {
                 try
                 {
-                    var fi = new FileInfo(filePath);
-                    if (!fi.Exists || fi.Length <= 0 || fi.Name.StartsWith(".")) return false;
+                    if (!isBundle)
+                    {
+                        var fi = new FileInfo(filePath);
+                        if (!fi.Exists || fi.Length <= 0 || fi.Name.StartsWith(".")) return false;
 #if MACOS
-                    if (IsAppleDouble(fi.Name) || (fi.Attributes & FileAttributes.ReparsePoint) != 0) return false;
+                        if (IsAppleDouble(fi.Name) || (fi.Attributes & FileAttributes.ReparsePoint) != 0) return false;
 #endif
-                    string ext = Path.GetExtension(fi.FullName);
-                    if (string.IsNullOrEmpty(ext) || !ExportExts.Contains(ext)) return false;
+                        string ext = Path.GetExtension(fi.FullName);
+                        if (string.IsNullOrEmpty(ext) || !ExportExts.Contains(ext)) return false;
+                    }
+                    string canon = ResolveQceCanonicalPath(filePath);
+                    string sig;
+                    if (!TryBuildQceTargetSignature(canon, isBundle, DateTime.MaxValue, out sig)) return false;
                     var syncedState = LoadQceSyncedState();
                     if (syncedState == null) return false;
-                    string sig = fi.LastWriteTimeUtc.Ticks + "|" + fi.Length;
                     string oldSig;
-                    if (syncedState.TryGetValue(fi.FullName, out oldSig) && oldSig == sig) return true;
-                    var res = ImportQceFilesLocked(new List<FileInfo> { fi }, syncedState, false, false);
+                    if (TryGetSyncedSignature(syncedState, canon, filePath, out oldSig) && oldSig == sig) return true;
+                    var target = new QceImportTarget { RawPath = filePath, CanonicalPath = canon, Signature = sig, IsBundle = isBundle };
+                    var res = ImportQceFilesLocked(new List<QceImportTarget> { target }, syncedState, false, false, deferQqMapWrite || _qceBatchDepth > 0);
                     return GetBodyBool(res, "ok", false);
                 }
                 catch (Exception ex) { LogQceFileError("即时同步 QCE 导出失败", filePath, ex); return false; }
             }
         }
 
-        private static Dictionary<string, object> ImportQceFilesLocked(List<FileInfo> toImport, Dictionary<string, string> syncedState, bool reparseAll, bool markVersions)
+        private static Dictionary<string, object> ImportQceFilesLocked(List<QceImportTarget> toImport, Dictionary<string, string> syncedState, bool reparseAll, bool markVersions, bool deferQqMapWrite = false)
         {
             var parseWatch = Stopwatch.StartNew();
             var extracted = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             int notMarked = 0;
+            int succeeded = 0, failed = 0;
+            string firstError = "";
             try
             {
-                foreach (var fi in toImport)
+                foreach (var target in toImport)
                 {
                     try
                     {
-                        ParseAnyQqExportFile(fi.FullName, extracted);
-                        RecordSyncFile(fi.FullName, 0, 0, null, true); // JSON 导出已在来源档案提交时记下了条数，这里只补 html / txt 等
+                        ParseAnyQqExportTarget(target.CanonicalPath, target.IsBundle, extracted);
+                        RecordSyncFile(target.CanonicalPath, 0, 0, null, true); // JSON 导出已在来源档案提交时记下了条数，这里只补 html / txt 等
                         // 来源档案有没写进磁盘的行（文件被占用等）：先不标记为已同步，下次启动还会重新导入这份（审查 D8）
-                        if (SourcePendingRowCount() == 0) syncedState[fi.FullName] = fi.LastWriteTimeUtc.Ticks + "|" + fi.Length;
+                        if (SourcePendingRowCount() == 0) syncedState[target.CanonicalPath] = target.Signature;
                         else notMarked++;
+                        succeeded++;
                     }
-                    catch (Exception ex) { LogQceFileError("解析 QCE 导出失败", fi.FullName, ex); RecordSyncFile(fi.FullName, 0, 0, "解析失败：" + ex.Message, false); }
+                    catch (Exception ex)
+                    {
+                        failed++;
+                        if (firstError.Length == 0) firstError = ex.Message;
+                        LogQceFileError("解析 QCE 导出失败", target.CanonicalPath, ex);
+                        RecordSyncFile(target.CanonicalPath, 0, 0, "解析失败：" + ex.Message, false);
+                    }
                 }
             }
             finally { ReleaseSourceImportKeys(); }
@@ -251,15 +388,28 @@ namespace TiefseeFilterApp
             }
             FlushDirectoriesIfDirty(true);
 
-            int added, totalMap;
-            int changed;
-            string targetMapPath = MergeAndSaveQqMap(extracted, out added, out changed, out totalMap);
-            if (totalMap > 0 || extracted.Count == 0) _qqMapNeedsRebuild = false;
+            int added = 0, changed = 0, totalMap = 0;
+            string targetMapPath = (!string.IsNullOrEmpty(_config.qq_map_path) && File.Exists(_config.qq_map_path)) ? _config.qq_map_path : Path.Combine(DataDir, "qq_map.json");
+            bool writeMapNow = !deferQqMapWrite && _qceBatchDepth == 0;
+            if (writeMapNow)
+            {
+                if (extracted.Count > 0 || succeeded > 0)
+                {
+                    targetMapPath = MergeAndSaveQqMap(extracted, out added, out changed, out totalMap);
+                    if (totalMap > 0 || extracted.Count == 0) _qqMapNeedsRebuild = false;
+                }
+            }
+            else if (extracted.Count > 0)
+            {
+                if (_qceBatchQqMap == null) _qceBatchQqMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var kv in extracted) _qceBatchQqMap[kv.Key] = kv.Value;
+                _qceBatchFiles += succeeded;
+            }
             // 映射表写成功（或无需写）后再保存同步记录：写失败时下次还会重新解析这些文件，映射不会永久缺失（审查 D7）
-            if (!_qqMapWriteFailed) SaveQceSyncedState(syncedState);
-            int updatedImgs = extracted.Count > 0 ? ApplyQqMapToLoadedRecords() : 0;
+            if ((!writeMapNow || !_qqMapWriteFailed) && (succeeded > 0 || notMarked > 0 || markVersions)) SaveQceSyncedState(syncedState);
+            int updatedImgs = (writeMapNow && extracted.Count > 0) ? ApplyQqMapToLoadedRecords() : 0;
             // 来源档案的结果最后应用、优先于旧映射（首发者 + 昵称 + 群）
-            int srcUpdated = ApplySourceArchiveToLoaded();
+            int srcUpdated = succeeded > 0 ? ApplySourceArchiveToLoaded() : 0;
             updatedImgs = Math.Max(updatedImgs, srcUpdated);
 
             if (extracted.Count > 0 || updatedImgs > 0)
@@ -267,18 +417,30 @@ namespace TiefseeFilterApp
                 lock (_stateLock)
                 {
                     _lastSyncNotice = reparseAll
-                        ? string.Format("已重新解析 {0} 个 QCE 文件并更新图片来源档案（映射改正 {1} 条、新增 {2} 条，更新 {3} 张图）", toImport.Count, changed, added, updatedImgs)
-                        : string.Format("自动同步了 {0} 个 QCE 文件（新增 {1} 条映射，改正 {2} 条，更新 {3} 张图）", toImport.Count, added, changed, updatedImgs);
+                        ? string.Format("已重新解析 {0} 个 QCE 文件并更新图片来源档案（映射改正 {1} 条、新增 {2} 条，更新 {3} 张图）", succeeded, changed, added, updatedImgs)
+                        : string.Format("自动同步了 {0} 个 QCE 文件（新增 {1} 条映射，改正 {2} 条，更新 {3} 张图）", succeeded, added, changed, updatedImgs);
                     _dataVersion++;
                 }
                 LogInfo("QCE 同步：" + _lastSyncNotice + string.Format("（提取 {0} 条，耗时 {1:F1} 秒）", extracted.Count, parseWatch.Elapsed.TotalSeconds));
             }
-            return new Dictionary<string, object>
+            var res = new Dictionary<string, object>
             {
-                { "ok", true }, { "files", toImport.Count }, { "extracted", extracted.Count },
+                { "ok", failed == 0 }, { "files", succeeded }, { "failed", failed }, { "extracted", extracted.Count },
                 { "added", added }, { "changed", changed }, { "total", totalMap }, { "updated_imgs", updatedImgs }, { "path", targetMapPath },
                 { "reparsed_all", reparseAll }
             };
+            if (failed > 0 && !string.IsNullOrEmpty(firstError)) res["error"] = "解析失败：" + firstError;
+            return res;
+        }
+
+        private static void ParseAnyQqExportTarget(string targetPath, bool isBundle, Dictionary<string, string> extracted)
+        {
+            if (isBundle)
+            {
+                ParseQqBundleExport(targetPath, extracted);
+                return;
+            }
+            ParseAnyQqExportFile(targetPath, extracted);
         }
 
         private static void ParseAnyQqExportFile(string filePath, Dictionary<string, string> extracted)
@@ -290,9 +452,9 @@ namespace TiefseeFilterApp
         }
 
         // 写在 qce_synced_files.json 里的解析器版本（旧版 exe 会把它当成一个不存在的文件路径而忽略）。
-        // v2：大文件逐行 JSON 解析，引用（回复）里的图片归属原发送者。升版后首次同步会重新解析全部导出文件。
+        // v4：真流式 JSON / JSONL 目录包解析，精确区分回复/转发/同消息直发，移除破坏性纯文本降级。
         private const string QceParserVersionKey = "__qq_parser_version";
-        private const string QceParserVersion = "3";
+        private const string QceParserVersion = "4";
 
         private static Dictionary<string, object> SyncQceExportDir(bool forceReport)
         {
@@ -302,6 +464,7 @@ namespace TiefseeFilterApp
                 if (string.IsNullOrEmpty(dir)) dir = DefaultQceExportsDir;
                 if (!Directory.Exists(dir))
                     return new Dictionary<string, object> { { "ok", false }, { "error", "未找到 QCE 导出目录：" + dir + "\n请先在 QCE 导出一次记录，或点击「QCE导出目录」手动指定。" } };
+                string canonRoot = ResolveQceCanonicalPath(dir);
 
                 _lastSyncCheck = DateTime.Now;
                 var syncedState = LoadQceSyncedState();
@@ -313,43 +476,82 @@ namespace TiefseeFilterApp
                 // 来源档案首次建立（或档案文件被删）时，同样需要把全部导出文件过一遍
                 bool archiveMissing = !syncedState.TryGetValue(SourceArchiveVersionKey, out archiveVer) || archiveVer != SourceArchiveVersion || !File.Exists(SourcesTsvPath);
                 bool reparseAll = parserOutdated || archiveMissing;
-                var toImport = new List<FileInfo>();
+                var toImport = new List<QceImportTarget>();
+                var seenTargets = new HashSet<string>(PathComparer);
                 DateTime safeCutoff = DateTime.UtcNow.AddSeconds(-1.5);
                 try
                 {
-                    var stack = new Stack<string>();
-                    stack.Push(dir);
-                    while (stack.Count > 0)
+                    if (IsQceStreamingBundleDir(canonRoot))
                     {
-                        string cur = stack.Pop();
-                        try
+                        string sig, oldSig;
+                        if (seenTargets.Add(canonRoot) && TryBuildQceTargetSignature(canonRoot, true, safeCutoff, out sig))
                         {
-                            foreach (string fp in Directory.GetFiles(cur))
-                            {
-                                string fileName = Path.GetFileName(fp);
-                                if (string.IsNullOrEmpty(fileName) || fileName.StartsWith(".")) continue;
-                                string ext = Path.GetExtension(fp);
-                                if (string.IsNullOrEmpty(ext) || !ExportExts.Contains(ext)) continue;
-                                var fi = new FileInfo(fp);
-#if MACOS
-                                if (IsAppleDouble(fi.Name) || (fi.Attributes & FileAttributes.ReparsePoint) != 0) continue;
-#endif
-                                if (fi.Length <= 0 || fi.LastWriteTimeUtc > safeCutoff) continue;
-                                string sig = fi.LastWriteTimeUtc.Ticks + "|" + fi.Length;
-                                string oldSig;
-                                if (reparseAll || !syncedState.TryGetValue(fi.FullName, out oldSig) || oldSig != sig) toImport.Add(fi);
-                            }
-                            foreach (string sub in Directory.GetDirectories(cur))
-                            {
-                                string subName = Path.GetFileName(sub);
-                                if (string.IsNullOrEmpty(subName) || subName.StartsWith(".") || subName.Equals("resources", StringComparison.OrdinalIgnoreCase)) continue;
-#if MACOS
-                                if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0) continue;
-#endif
-                                stack.Push(sub);
-                            }
+                            if (reparseAll || !TryGetSyncedSignature(syncedState, canonRoot, dir, out oldSig) || oldSig != sig)
+                                toImport.Add(new QceImportTarget { RawPath = dir, CanonicalPath = canonRoot, Signature = sig, IsBundle = true });
                         }
-                        catch { }
+                    }
+                    else
+                    {
+                        var stack = new Stack<string>();
+                        stack.Push(canonRoot);
+                        while (stack.Count > 0)
+                        {
+                            string cur = stack.Pop();
+                            try
+                            {
+                                if (IsQceStreamingBundleDir(cur))
+                                {
+                                    string canonBundle = ResolveQceCanonicalPath(cur);
+                                    string sig, oldSig;
+                                    if (seenTargets.Add(canonBundle) && TryBuildQceTargetSignature(canonBundle, true, safeCutoff, out sig))
+                                    {
+                                        if (reparseAll || !TryGetSyncedSignature(syncedState, canonBundle, cur, out oldSig) || oldSig != sig)
+                                            toImport.Add(new QceImportTarget { RawPath = cur, CanonicalPath = canonBundle, Signature = sig, IsBundle = true });
+                                    }
+                                    continue;
+                                }
+                                foreach (string fp in Directory.GetFiles(cur))
+                                {
+                                    string fileName = Path.GetFileName(fp);
+                                    if (string.IsNullOrEmpty(fileName) || fileName.StartsWith(".")) continue;
+                                    string ext = Path.GetExtension(fp);
+                                    if (string.IsNullOrEmpty(ext) || !ExportExts.Contains(ext)) continue;
+                                    var fi = new FileInfo(fp);
+#if MACOS
+                                    if (IsAppleDouble(fi.Name) || (fi.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+#endif
+                                    string canonFp = ResolveQceCanonicalPath(fi.FullName);
+                                    if (!seenTargets.Add(canonFp)) continue;
+                                    string sig, oldSig;
+                                    if (!TryBuildQceTargetSignature(canonFp, false, safeCutoff, out sig)) continue;
+                                    if (reparseAll || !TryGetSyncedSignature(syncedState, canonFp, fi.FullName, out oldSig) || oldSig != sig)
+                                        toImport.Add(new QceImportTarget { RawPath = fi.FullName, CanonicalPath = canonFp, Signature = sig, IsBundle = false });
+                                }
+                                foreach (string sub in Directory.GetDirectories(cur))
+                                {
+                                    string subName = Path.GetFileName(sub);
+                                    if (string.IsNullOrEmpty(subName) || subName.StartsWith(".") || subName.Equals("resources", StringComparison.OrdinalIgnoreCase)) continue;
+#if MACOS
+                                    if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0) continue;
+#endif
+                                    string canonSub = ResolveQceCanonicalPath(sub);
+                                    if (IsQceStreamingBundleDir(canonSub))
+                                    {
+                                        string sig, oldSig;
+                                        if (seenTargets.Add(canonSub) && TryBuildQceTargetSignature(canonSub, true, safeCutoff, out sig))
+                                        {
+                                            if (reparseAll || !TryGetSyncedSignature(syncedState, canonSub, sub, out oldSig) || oldSig != sig)
+                                                toImport.Add(new QceImportTarget { RawPath = sub, CanonicalPath = canonSub, Signature = sig, IsBundle = true });
+                                        }
+                                    }
+                                    else
+                                    {
+                                        stack.Push(canonSub);
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
                     }
                 }
                 catch { }
@@ -357,7 +559,7 @@ namespace TiefseeFilterApp
                 if (toImport.Count == 0)
                 {
                     if (reparseAll) { syncedState[QceParserVersionKey] = QceParserVersion; syncedState[SourceArchiveVersionKey] = SourceArchiveVersion; SaveQceSyncedState(syncedState); }
-                    return new Dictionary<string, object> { { "ok", true }, { "files", 0 }, { "added", 0 }, { "updated_imgs", 0 }, { "msg", "已是最新，无新增 QCE 导出文件" } };
+                    return new Dictionary<string, object> { { "ok", true }, { "files", 0 }, { "failed", 0 }, { "added", 0 }, { "updated_imgs", 0 }, { "msg", "已是最新，无新增 QCE 导出文件" } };
                 }
 
                 if (reparseAll) LogInfo((archiveMissing ? "建立图片来源档案" : "QQ 记录解析器已升级到 v" + QceParserVersion) + "：重新解析全部 " + toImport.Count + " 个 QCE 导出文件");
@@ -373,16 +575,55 @@ namespace TiefseeFilterApp
             lock (_qceSyncLock)
             {
                 var extracted = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                try { foreach (string fp in files) if (File.Exists(fp)) try { ParseAnyQqExportFile(fp, extracted); } catch (Exception ex) { LogQceFileError("手动导入解析失败", fp, ex); } }
+                var seen = new HashSet<string>(PathComparer);
+                int succeeded = 0, failed = 0;
+                bool anyStructured = false;
+                string firstError = "";
+                try
+                {
+                    foreach (string fp in files)
+                    {
+                        bool isBundle = Directory.Exists(fp) && IsQceStreamingBundleDir(fp);
+                        if (!isBundle && !File.Exists(fp))
+                        {
+                            failed++;
+                            if (firstError.Length == 0) firstError = "找不到导出文件：" + fp;
+                            continue;
+                        }
+                        string canon = ResolveQceCanonicalPath(fp);
+                        if (!seen.Add(canon)) continue;
+                        string ext = isBundle ? "" : (Path.GetExtension(canon) ?? "").ToLowerInvariant();
+                        if (isBundle || ext == ".json" || ext == ".jsonl") anyStructured = true;
+                        try
+                        {
+                            ParseAnyQqExportTarget(canon, isBundle, extracted);
+                            succeeded++;
+                        }
+                        catch (Exception ex)
+                        {
+                            failed++;
+                            if (firstError.Length == 0) firstError = ex.Message;
+                            LogQceFileError("手动导入解析失败", canon, ex);
+                            RecordSyncFile(canon, 0, 0, "解析失败：" + ex.Message, false);
+                        }
+                    }
+                }
                 finally { ReleaseSourceImportKeys(); }
                 FlushDirectoriesIfDirty(true);
-                if (extracted.Count == 0) return new Dictionary<string, object> { { "error", "未识别到「图片文件名/MD5 + 发送者QQ号」的对应关系。" } };
-                int added, total;
-                string targetMapPath = MergeAndSaveQqMap(extracted, out added, out total);
-                if (_qqMapWriteFailed) return new Dictionary<string, object> { { "error", "映射表保存失败（文件可能被占用），请稍后再试。" } };
-                int updatedImgs = Math.Max(ApplyQqMapToLoadedRecords(), ApplySourceArchiveToLoaded());
+                if (failed > 0)
+                    return new Dictionary<string, object> { { "ok", false }, { "error", "解析失败：" + firstError }, { "files", succeeded }, { "failed", failed } };
+                if (extracted.Count == 0 && !anyStructured)
+                    return new Dictionary<string, object> { { "ok", false }, { "error", "未识别到「图片文件名/MD5 + 发送者QQ号」的对应关系。" } };
+                int added = 0, total = 0;
+                string targetMapPath = (!string.IsNullOrEmpty(_config.qq_map_path) && File.Exists(_config.qq_map_path)) ? _config.qq_map_path : Path.Combine(DataDir, "qq_map.json");
+                if (extracted.Count > 0)
+                {
+                    targetMapPath = MergeAndSaveQqMap(extracted, out added, out total);
+                    if (_qqMapWriteFailed) return new Dictionary<string, object> { { "ok", false }, { "error", "映射表保存失败（文件可能被占用），请稍后再试。" } };
+                }
+                int updatedImgs = Math.Max(extracted.Count > 0 ? ApplyQqMapToLoadedRecords() : 0, succeeded > 0 ? ApplySourceArchiveToLoaded() : 0);
                 if (updatedImgs > 0) lock (_stateLock) { _dataVersion++; }
-                return new Dictionary<string, object> { { "ok", true }, { "files", files.Length }, { "extracted", extracted.Count }, { "added", added }, { "total", total }, { "updated_imgs", updatedImgs }, { "path", targetMapPath } };
+                return new Dictionary<string, object> { { "ok", true }, { "files", succeeded }, { "failed", 0 }, { "extracted", extracted.Count }, { "added", added }, { "total", total }, { "updated_imgs", updatedImgs }, { "path", targetMapPath } };
             }
         }
     }

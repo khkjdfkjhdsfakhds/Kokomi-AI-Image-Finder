@@ -65,7 +65,7 @@ namespace TiefseeFilterApp
         private static readonly Regex LogTencentQqRe = new Regex(@"(Tencent Files[\\/])\d{5,12}(?=[\\/])", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex LogNapcatQqRe = new Regex(@"(napcat_)\d{5,12}", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         // 「QQ 号码」后面可以跟空格 / 标点；括号里的号码必须紧接着右括号（以前「（1755658 字节」这种大小也被当成 QQ 号打了码）
-        private static readonly Regex LogQqWordRe = new Regex(@"(QQ ?)\d{5,12}(?=[）\)\s·:：,，]|$)|(?<=[（\(])\d{5,12}(?=[）\)])", RegexOptions.Compiled);
+        private static readonly Regex LogQqWordRe = new Regex(@"(QQ[ =:：]?|群[ =:：]?)\d{5,12}(?=[）\)\s·:：,，]|$)|(?<=[（\(])\d{5,12}(?=[）\)])", RegexOptions.Compiled);
         private static readonly Regex LogMacUserRe = new Regex(@"/Users/[^/\\\r\n]+(?=/)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex LogMacAccountRe = new Regex(@"(/[1-9]\d{4,11})(?=/nt_qq(?:/|_|$|[\s""';,，\)）\]]))|(?<=/nt_qq_)[A-Za-z0-9_-]+(?=/|$|[\s""';,，\)）\]])|\bnt_qq_[A-Za-z0-9_-]{4,}", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex LogMacContainerLabelRe = new Regex(@"QQ 容器账号 · [A-Za-z0-9_-]+", RegexOptions.Compiled);
