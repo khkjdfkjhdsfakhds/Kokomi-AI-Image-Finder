@@ -415,11 +415,49 @@ internal static partial class Program
                 time INTEGER NOT NULL,
                 kind TEXT NOT NULL,
                 actor INTEGER NOT NULL,
+                msg_id TEXT NOT NULL DEFAULT '',
                 file_size INTEGER NOT NULL DEFAULT 0,
-                file_ext TEXT NOT NULL DEFAULT ''
+                file_ext TEXT NOT NULL DEFAULT '',
+                self_uin INTEGER NOT NULL DEFAULT 0,
+                elem_path TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_source_sighting_md5 ON source_sighting(md5);
             CREATE INDEX IF NOT EXISTS idx_source_sighting_grp ON source_sighting(grp);
+            CREATE INDEX IF NOT EXISTS idx_source_sighting_qq_kind ON source_sighting(qq, kind, md5);
+        ");
+        EnsureSourceSightingColumnsLocked(db);
+    }
+
+    private static void EnsureSourceSightingColumnsLocked(IntPtr db)
+    {
+        var cols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var stmt = new SqliteStmtScope(db, "PRAGMA table_info(source_sighting);"))
+        {
+            while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                cols.Add(SqliteNative.ColText(stmt.Stmt, 1));
+        }
+        if (cols.Contains("msg_id") && cols.Contains("self_uin") && cols.Contains("elem_path"))
+            return;
+        SqliteNative.ExecOrThrow(db, @"
+            DROP TABLE IF EXISTS source_sighting;
+            DELETE FROM source_archive_file;
+            CREATE TABLE source_sighting (
+                sighting_key INTEGER PRIMARY KEY,
+                md5 TEXT NOT NULL,
+                qq INTEGER NOT NULL,
+                grp INTEGER NOT NULL,
+                time INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                actor INTEGER NOT NULL,
+                msg_id TEXT NOT NULL DEFAULT '',
+                file_size INTEGER NOT NULL DEFAULT 0,
+                file_ext TEXT NOT NULL DEFAULT '',
+                self_uin INTEGER NOT NULL DEFAULT 0,
+                elem_path TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX idx_source_sighting_md5 ON source_sighting(md5);
+            CREATE INDEX idx_source_sighting_grp ON source_sighting(grp);
+            CREATE INDEX idx_source_sighting_qq_kind ON source_sighting(qq, kind, md5);
         ");
     }
 
@@ -2317,8 +2355,8 @@ internal static partial class Program
                     SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
                     SqliteNative.ExecOrThrow(db, "DELETE FROM source_archive_file; DELETE FROM source_sighting;");
                     using (var ins = new SqliteStmtScope(db, @"
-                        INSERT OR IGNORE INTO source_sighting(sighting_key, md5, qq, grp, time, kind, actor, file_size, file_ext)
-                        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);"))
+                        INSERT OR IGNORE INTO source_sighting(sighting_key, md5, qq, grp, time, kind, actor, msg_id, file_size, file_ext, self_uin, elem_path)
+                        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12);"))
                     {
                         string line;
                         while ((line = reader.ReadLine()) != null)
@@ -2333,8 +2371,11 @@ internal static partial class Program
                             SqliteNative.BindInt64(ins.Stmt, 5, s.Time);
                             SqliteNative.BindText(ins.Stmt, 6, s.Kind.ToString());
                             SqliteNative.BindInt64(ins.Stmt, 7, s.Actor);
-                            SqliteNative.BindInt64(ins.Stmt, 8, s.FileSize);
-                            SqliteNative.BindText(ins.Stmt, 9, s.FileExt ?? "");
+                            SqliteNative.BindText(ins.Stmt, 8, s.MsgId ?? "");
+                            SqliteNative.BindInt64(ins.Stmt, 9, s.FileSize);
+                            SqliteNative.BindText(ins.Stmt, 10, s.FileExt ?? "");
+                            SqliteNative.BindInt64(ins.Stmt, 11, s.SelfUin);
+                            SqliteNative.BindText(ins.Stmt, 12, s.ElemPath ?? "");
                             SqliteNative.StepDoneOrThrow(db, ins.Stmt);
                             rows++;
                         }
@@ -2392,8 +2433,8 @@ internal static partial class Program
                 try
                 {
                     using (var ins = new SqliteStmtScope(db, @"
-                        INSERT OR IGNORE INTO source_sighting(sighting_key, md5, qq, grp, time, kind, actor, file_size, file_ext)
-                        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);"))
+                        INSERT OR IGNORE INTO source_sighting(sighting_key, md5, qq, grp, time, kind, actor, msg_id, file_size, file_ext, self_uin, elem_path)
+                        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12);"))
                     {
                         for (int i = 0; i < rows.Count; i++)
                         {
@@ -2407,8 +2448,11 @@ internal static partial class Program
                             SqliteNative.BindInt64(ins.Stmt, 5, s.Time);
                             SqliteNative.BindText(ins.Stmt, 6, s.Kind.ToString());
                             SqliteNative.BindInt64(ins.Stmt, 7, s.Actor);
-                            SqliteNative.BindInt64(ins.Stmt, 8, s.FileSize);
-                            SqliteNative.BindText(ins.Stmt, 9, s.FileExt ?? "");
+                            SqliteNative.BindText(ins.Stmt, 8, s.MsgId ?? "");
+                            SqliteNative.BindInt64(ins.Stmt, 9, s.FileSize);
+                            SqliteNative.BindText(ins.Stmt, 10, s.FileExt ?? "");
+                            SqliteNative.BindInt64(ins.Stmt, 11, s.SelfUin);
+                            SqliteNative.BindText(ins.Stmt, 12, s.ElemPath ?? "");
                             SqliteNative.StepDoneOrThrow(db, ins.Stmt);
                         }
                     }
@@ -2464,8 +2508,11 @@ internal static partial class Program
                         Time = SqliteNative.ColumnInt64(stmt, 3),
                         Kind = kind,
                         Actor = SqliteNative.ColumnInt64(stmt, 5),
-                        FileSize = SqliteNative.ColumnInt64(stmt, 6),
-                        FileExt = SqliteNative.ColText(stmt, 7)
+                        MsgId = SqliteNative.ColText(stmt, 6),
+                        FileSize = SqliteNative.ColumnInt64(stmt, 7),
+                        FileExt = SqliteNative.ColText(stmt, 8),
+                        SelfUin = SqliteNative.ColumnInt64(stmt, 9),
+                        ElemPath = SqliteNative.ColText(stmt, 10)
                     };
                     if (!fetched.TryGetValue(m, out var list))
                         fetched[m] = list = new List<Sighting>(2);
@@ -2482,7 +2529,7 @@ internal static partial class Program
                     var marks = new List<string>(n);
                     for (int i = 0; i < n; i++) marks.Add("?" + (i + 1));
                     using var stmt = new SqliteStmtScope(db,
-                        $"SELECT md5, qq, grp, time, kind, actor, file_size, file_ext FROM source_sighting WHERE md5 IN ({string.Join(",", marks)});");
+                        $"SELECT md5, qq, grp, time, kind, actor, msg_id, file_size, file_ext, self_uin, elem_path FROM source_sighting WHERE md5 IN ({string.Join(",", marks)});");
                     for (int i = 0; i < n; i++)
                         SqliteNative.BindText(stmt.Stmt, i + 1, wantList[off + i]);
                     ReadRows(stmt.Stmt);
@@ -2502,7 +2549,7 @@ internal static partial class Program
                     }
                 }
                 using (var stmt = new SqliteStmtScope(db,
-                    "SELECT s.md5, s.qq, s.grp, s.time, s.kind, s.actor, s.file_size, s.file_ext FROM source_sighting s JOIN _tmp_want_md5 w ON w.m = s.md5;"))
+                    "SELECT s.md5, s.qq, s.grp, s.time, s.kind, s.actor, s.msg_id, s.file_size, s.file_ext, s.self_uin, s.elem_path FROM source_sighting s JOIN _tmp_want_md5 w ON w.m = s.md5;"))
                 {
                     ReadRows(stmt.Stmt);
                 }
