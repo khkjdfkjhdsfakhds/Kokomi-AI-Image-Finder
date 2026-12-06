@@ -394,7 +394,41 @@ def bridge_boundary(host, library, records, nodes):
         """)
         assert not host.control("draggedFiles")
         assert not list((host.data / "drag-cache").glob("*"))
-    print("PASS native drag rejects paths, non-integer IDs, stale pageVersion and a child-frame request")
+
+    # Idle library switch MUST reset latestPageVersion even when no drag was active.
+    pv_reset_lib = host.home / "页版本重置图库"
+    pv_reset_lib.mkdir(exist_ok=True)
+    picture().save(pv_reset_lib / "pv_other.png")
+    select(host, id)
+    side_gesture(host)
+    host.javascript(f"""
+        const bridge = window.webkit.messageHandlers.kokomiGridDrag;
+        const cancel = window.webkit.messageHandlers.kokomiGridDragCancel;
+        cancel.postMessage({{ dragSeq: ++nativeDragSeq, pageVersion: 999999, reason: 'test-high-pv' }});
+        bridge.postMessage({{ id: {id}, dragSeq: ++nativeDragSeq, source: 'side', pageVersion: 1 }});
+        await new Promise(resolve => setTimeout(resolve, 350));
+        return true;
+    """)
+    assert not host.control("draggedFiles"), "Stale pageVersion 1 must be rejected while latestPageVersion=999999"
+
+    host.javascript(f"""
+        document.querySelector('#folderInput').value = {json.dumps(str(pv_reset_lib))};
+        startScan();
+        return true;
+    """)
+    wait_for(lambda: host.javascript("return !isScanning && currentItems.length === 1 && currentItems[0].name === 'pv_other.png';"))
+    other_id = host.javascript("return currentItems[0].id;")
+    select(host, other_id)
+    side_gesture(host)
+    host.javascript(f"""
+        window.webkit.messageHandlers.kokomiGridDrag.postMessage({{
+            id: {other_id}, dragSeq: ++nativeDragSeq, source: 'side', pageVersion: 1
+        }});
+        return true;
+    """)
+    wait_for(lambda: len(host.control("draggedFiles")) == 1, seconds=5)
+    assert Path(host.control("draggedFiles")[0]).name == "pv_other.png"
+    print("PASS native drag rejects paths, non-integer IDs, stale pageVersion, child-frame requests, and resets pageVersion on idle library switch")
 
 
 def browser_drag(host, library, records, nodes):
