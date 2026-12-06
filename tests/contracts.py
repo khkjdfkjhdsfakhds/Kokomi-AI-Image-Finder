@@ -1,11 +1,111 @@
 """Exercise the remaining read/configuration contracts and native cancellation paths."""
+import json
 from pathlib import Path
+import socket
 import sys
 import tempfile
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 from host import backend, request
 from images import picture, scan, thumbnail
 from qq import qq_pic
+
+
+def _raw_http(url, raw_request):
+    host_port = url.split("://", 1)[1]
+    host, port = host_port.split(":", 1)
+    with socket.create_connection((host, int(port)), timeout=3) as sock:
+        sock.sendall(raw_request)
+        sock.shutdown(socket.SHUT_WR)
+        chunks = []
+        while True:
+            buf = sock.recv(4096)
+            if not buf:
+                break
+            chunks.append(buf)
+    raw_resp = b"".join(chunks)
+    status_line = raw_resp.split(b"\r\n", 1)[0].decode("ascii", "replace")
+    return int(status_line.split()[1])
+
+
+def test_verification_route_recording(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-route-evidence-") as temp:
+        home = Path(temp)
+        data = home / "state"
+        data.mkdir()
+        evidence = home / "evidence.txt"
+        with backend(binary, home, data, env={"KOKOMI_API_EVIDENCE": str(evidence)}) as (_, url, _):
+            host_port = url.split("://", 1)[1]
+            # 1) 403 unauthorized (Host mismatch, cross-site header, non-JSON POST)
+            status_403_host = _raw_http(
+                url,
+                b"GET /api/config HTTP/1.1\r\nHost: evil.example:1234\r\nConnection: close\r\n\r\n",
+            )
+            assert status_403_host == 403, status_403_host
+            status_403_post = _raw_http(
+                url,
+                f"POST /api/set_options HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}".encode("ascii"),
+            )
+            assert status_403_post == 403, status_403_post
+
+            # 2) 400 incomplete / invalid Content-Length
+            status_400_trunc = _raw_http(
+                url,
+                f"POST /api/set_options HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{{\"a\":".encode("ascii"),
+            )
+            assert status_400_trunc == 400, status_400_trunc
+            status_400_len = _raw_http(
+                url,
+                f"POST /api/set_options HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: -1\r\nConnection: close\r\n\r\n".encode("ascii"),
+            )
+            assert status_400_len == 400, status_400_len
+            status_400_json = _raw_http(
+                url,
+                f"POST /api/set_options HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{{bad_json".encode("ascii"),
+            )
+            assert status_400_json == 400, status_400_json
+
+            # 3) 404 unknown route and missing resource
+            for missing_route in ("/api/unknown_route_404", "/api/thumb?id=-1"):
+                try:
+                    urlopen(Request(url + missing_route), timeout=3)
+                    raise AssertionError(f"Expected 404 for {missing_route}")
+                except HTTPError as err:
+                    assert err.code == 404, (missing_route, err.code)
+
+            before_valid = evidence.read_text(encoding="utf-8").splitlines()
+            assert before_valid == ["GET /api/health 200"], before_valid
+
+            # 4) Valid 200 GET and POST ARE recorded with method, path, and status.
+            assert request(url, "/api/config")["platform"] == "macos"
+            assert request(url, "/api/set_options", {"page_size": 90})["ok"]
+
+            after_valid = evidence.read_text(encoding="utf-8").splitlines()
+            assert "GET /api/config 200" in after_valid, after_valid
+            assert "POST /api/set_options 200" in after_valid, after_valid
+            assert not any("/api/unknown_route_404" in line or "/api/thumb" in line for line in after_valid), after_valid
+        print("PASS verification route coverage excludes 403/400/404 and records valid 200 GET/POST")
+
+
+def test_bom_json_contracts(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-bom-contracts-") as temp:
+        home = Path(temp)
+        data = home / "state"
+        data.mkdir()
+        (data / "tiefsee_filter_config.json").write_bytes(
+            b"\xef\xbb\xbf" + json.dumps({"auto_check_update": False, "page_size": 76, "grid_cols": 4}).encode("utf-8")
+        )
+        with backend(binary, home, data) as (_, url, _):
+            cfg = request(url, "/api/config")
+            assert cfg["page_size"] == 76 and cfg["grid_cols"] == 4, cfg
+            bom_payload = b"\xef\xbb\xbf" + json.dumps({"page_size": 88, "grid_cols": 6}).encode("utf-8")
+            req = Request(url + "/api/set_options", bom_payload, {"Content-Type": "application/json"})
+            with urlopen(req, timeout=3) as resp:
+                assert json.loads(resp.read())["ok"]
+            updated = request(url, "/api/config")
+            assert updated["page_size"] == 88 and updated["grid_cols"] == 6, updated
+        print("PASS UTF-8 BOM-prefixed config file and HTTP POST JSON body contracts")
 
 
 def test(binary):
@@ -70,4 +170,7 @@ def test(binary):
 
 
 if __name__ == "__main__":
-    test(Path(sys.argv[1]).resolve())
+    binary = Path(sys.argv[1]).resolve()
+    test_verification_route_recording(binary)
+    test_bom_json_contracts(binary)
+    test(binary)

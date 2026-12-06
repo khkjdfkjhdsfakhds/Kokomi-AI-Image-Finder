@@ -399,6 +399,26 @@ def test_sqlite_cache_and_instant_startup(binary):
         assert "[ERROR]" not in log_text, log_text
         print("PASS SQLite pruned deleted entries, retained 'none' entries on disk, and produced 0 ERROR log lines")
 
+        # 3) Deleting SQLite after migration must NOT resurrect retired legacy JSONL entries.
+        for suffix in ("", "-wal", "-shm"):
+            (data / ("tiefsee_filter_cache.sqlite" + suffix)).unlink(missing_ok=True)
+        fresh_after_reset = lib / "fresh_after_reset.png"
+        png(fresh_after_reset, {"Software": "NovelAI", "Description": "brand new after reset"})
+        with backend(binary, home, data, env={"KOKOMI_TEST_RECONCILE_DELAY_MS": "1200"}) as (_, url, _):
+            st_reset = wait_for(lambda: (st if (st := request(url, "/api/scan_status")).get("folder") and not st["scanning"] else None))
+            assert "deleted_comfy.png" not in query(url), "deleted legacy JSONL row must not resurrect into snapshot"
+            wait_for(lambda: not request(url, "/api/scan_status").get("reconciling"))
+            after_reset = query(url)
+            assert set(after_reset) == {"kept_ai.png", "edited_ai.png", "plain_keep.png", "fresh_after_reset.png"}, after_reset
+            assert after_reset["edited_ai.png"]["prompt"] == "freshly edited prompt", after_reset["edited_ai.png"]
+            assert after_reset["plain_keep.png"]["prompt"] == "must_not_reparse", after_reset["plain_keep.png"]
+        assert jsonl.read_bytes() == jsonl_bytes, "retired legacy JSONL must remain intact on disk"
+        with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+            reset_rows = {row[0]: row[1] for row in conn.execute("SELECT path, source FROM cache_entries")}
+        assert str(comfy_path) not in reset_rows, reset_rows
+        assert reset_rows.get(str(plain_path)) == "novelai", reset_rows
+        print("PASS retired legacy JSONL does not resurrect when SQLite cache is deleted and rebuilt")
+
 
 def test_library_delete_rollback(binary):
     with tempfile.TemporaryDirectory(prefix="kokomi-lib-del-rollback-") as tmp:
@@ -459,8 +479,137 @@ def test_library_delete_rollback(binary):
         print("PASS SQLite delete failure rollback preserves folder_favs, rows, root_scanned, and thumbnails")
 
 
+def test_reconcile_vanished_and_denied_files(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-reconcile-guard-") as tmp:
+        home = Path(tmp).resolve()
+        lib = home / "瞬删与权限库"
+        lib.mkdir()
+        data = home / "state"
+        data.mkdir()
+
+        kept_ai = lib / "kept_ai.png"
+        vanished_cached = lib / "vanished_cached.png"
+        denied_cached = lib / "denied_cached.png"
+        denied_cached_modified = lib / "denied_cached_modified.png"
+        png(kept_ai, {"Software": "NovelAI", "Description": "kept safe"})
+        png(vanished_cached, {"Software": "NovelAI", "Description": "cached then vanished"})
+        png(denied_cached, {"Software": "NovelAI", "Description": "cached then denied"})
+        png(denied_cached_modified, {"Software": "NovelAI", "Description": "cached modified then denied"})
+
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "ai_only": False,
+            "last_folder": str(lib), "last_recursive": True, "last_stealth": True,
+            "fast_alpha_only": True, "dedupe_ori_thumb": True,
+        }))
+
+        with backend(binary, home, data) as (_, url, _):
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and st.get("folder") and not st["scanning"] and not st.get("reconciling"))
+            assert set(query(url)) == {"kept_ai.png", "vanished_cached.png", "denied_cached.png", "denied_cached_modified.png"}
+
+        sqlite_path = data / "tiefsee_filter_cache.sqlite"
+        with sqlite3.connect(str(sqlite_path), timeout=5) as conn:
+            conn.execute(
+                "UPDATE cache_entries SET cache_ver = 1, model_ver = 1 WHERE path IN (?, ?)",
+                (str(vanished_cached), str(denied_cached)),
+            )
+            conn.commit()
+        old_ns = denied_cached_modified.stat().st_mtime_ns
+        os.utime(denied_cached_modified, ns=(old_ns + 2_000_000_000, old_ns + 2_000_000_000))
+
+        vanished_uncached = lib / "vanished_uncached.png"
+        denied_uncached = lib / "denied_uncached.png"
+        png(vanished_uncached, {"Software": "NovelAI", "Description": "uncached then vanished"})
+        png(denied_uncached, {"Software": "NovelAI", "Description": "uncached then denied"})
+        denied_uncached_size = denied_uncached.stat().st_size
+
+        log_path = data / "运行日志.log"
+        log_offset = len(log_path.read_text(encoding="utf-8-sig"))
+        denied_modes = {}
+        try:
+            with backend(binary, home, data, env={
+                "KOKOMI_TEST_RECONCILE_DELAY_MS": "200",
+                "KOKOMI_TEST_RECONCILE_PAUSE_BEFORE_PARSE_MS": "2000",
+            }) as (_, url, _):
+                wait_for(lambda: "测试钩子：对账枚举完成，解析前暂停" in log_path.read_text(encoding="utf-8-sig")[log_offset:])
+                vanished_cached.unlink()
+                vanished_uncached.unlink()
+                for p in (denied_cached, denied_cached_modified, denied_uncached):
+                    denied_modes[p] = stat.S_IMODE(p.stat().st_mode)
+                    p.chmod(0)
+
+                wait_for(lambda: not request(url, "/api/scan_status").get("reconciling"), seconds=15)
+                items_list = request(url, "/api/query", {})["items"]
+                names = [item["name"] for item in items_list]
+                assert "vanished_cached.png" not in names, names
+                assert "vanished_uncached.png" not in names, names
+                assert names.count("kept_ai.png") == 1, names
+                assert names.count("denied_cached.png") == 1, names
+                assert names.count("denied_cached_modified.png") == 1, names
+                assert names.count("denied_uncached.png") == 1, names
+                by_name = {item["name"]: item for item in items_list}
+                assert by_name["denied_cached.png"]["prompt"] == "cached then denied", by_name["denied_cached.png"]
+                assert by_name["denied_cached_modified.png"]["prompt"] == "cached modified then denied", by_name["denied_cached_modified.png"]
+                assert by_name["denied_uncached.png"]["size"] == denied_uncached_size, by_name["denied_uncached.png"]
+        finally:
+            for p, mode in denied_modes.items():
+                if p.exists():
+                    p.chmod(mode)
+
+        new_log = log_path.read_text(encoding="utf-8-sig")[log_offset:]
+        assert "[ERROR]" not in new_log, new_log
+        with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+            db_rows = {row[0]: row[1:] for row in conn.execute("SELECT path, source, prompt FROM cache_entries")}
+        assert str(vanished_cached) not in db_rows, db_rows
+        assert str(vanished_uncached) not in db_rows, db_rows
+        assert db_rows.get(str(denied_cached)) == ("novelai", "cached then denied"), db_rows
+        assert db_rows.get(str(denied_cached_modified)) == ("novelai", "cached modified then denied"), db_rows
+        assert str(denied_uncached) not in db_rows, db_rows
+
+        with backend(binary, home, data) as (_, url, _):
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and st.get("folder") and not st["scanning"] and not st.get("reconciling"))
+            recovered = query(url)
+            assert recovered.get("denied_uncached.png", {}).get("source") == "novelai", recovered
+        print("PASS background reconcile vanished-file cleanup and chmod 000 cache protection with 0 ERROR logs")
+
+
+def test_bom_png_chunks(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-bom-png-") as tmp:
+        home = Path(tmp).resolve()
+        lib = home / "bom_pngs"
+        lib.mkdir()
+        nodes = {
+            "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "dream.safetensors"}},
+            "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "cat"}},
+            "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "fog"}},
+            "4": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "positive": ["2", 0], "negative": ["3", 0], "steps": 20}},
+            "5": {"class_type": "SaveImage", "inputs": {"images": ["4", 0]}},
+        }
+        png(lib / "bom_nai.png", {
+            "Software": "NovelAI",
+            "Source": "NovelAI Diffusion V5 0ADF9AB7",
+            "Description": "bom starlight",
+            "Comment": "\ufeff" + json.dumps({"prompt": "bom starlight", "uc": "bom haze", "steps": 28, "seed": 777}),
+        })
+        png(lib / "bom_comfy.png", {"prompt": "\ufeff" + json.dumps(nodes)})
+        with backend(binary, home, home / "state") as (_, url, _):
+            records = scan(url, lib)
+            assert set(records) == {"bom_nai.png", "bom_comfy.png"}, records
+            assert set(query(url, prompt="fog", prompt_scope="neg")) == {"bom_comfy.png"}
+            nai_detail = request(url, f"/api/prompt_detail?id={records['bom_nai.png']['id']}")
+            comfy_detail = request(url, f"/api/prompt_detail?id={records['bom_comfy.png']['id']}")
+            assert records["bom_nai.png"]["source"] == "novelai"
+            assert nai_detail["positive"] == "bom starlight" and nai_detail["negative"] == "bom haze", nai_detail
+            bom_params = dict(nai_detail["params"])
+            assert bom_params.get("步数") == "28" and bom_params.get("种子") == "777", nai_detail
+            assert records["bom_comfy.png"]["source"] == "comfyui" and records["bom_comfy.png"]["model"] == "dream", records["bom_comfy.png"]
+            assert comfy_detail["positive"] == "cat" and comfy_detail["negative"] == "fog", comfy_detail
+        print("PASS UTF-8 BOM-prefixed PNG metadata chunks for NovelAI and ComfyUI")
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     test(binary)
+    test_bom_png_chunks(binary)
     test_sqlite_cache_and_instant_startup(binary)
     test_library_delete_rollback(binary)
+    test_reconcile_vanished_and_denied_files(binary)
