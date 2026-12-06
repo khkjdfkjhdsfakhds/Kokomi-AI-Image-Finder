@@ -185,10 +185,12 @@ final class MenuBarHost: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let dataFolder {
             let gridDrag = GridFileDrag(transfers: transfers, data: dataFolder)
             configuration.userContentController.add(gridDrag, name: GridFileDrag.messageName)
+            configuration.userContentController.add(gridDrag, name: GridFileDrag.cancelMessageName)
             window.observeMouse = { [weak gridDrag] event in gridDrag?.observeMouse(event) }
 #if KOKOMI_HOST_TESTING
             if let testDriver {
                 testDriver.observeMouse = window.observeMouse
+                testDriver.gridDrag = gridDrag
                 gridDrag.observeSession = { [weak testDriver] pasteboard in testDriver?.recordDrag(pasteboard) }
             }
 #endif
