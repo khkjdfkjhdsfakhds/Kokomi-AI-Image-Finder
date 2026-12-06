@@ -941,6 +941,70 @@ def test_virtual_multi_delete_and_lock_safety(binary):
         print("PASS Slice 3 virtual qq_all/qq_multi projection-only delete preserves shared underlying rows and single library")
 
 
+def test_reconcile_subphase_profiling_and_accuracy(binary):
+    import re
+    with tempfile.TemporaryDirectory(prefix="kokomi-t5-slice1-") as tmp:
+        home = Path(tmp).resolve()
+        lib = home / "prof_lib"
+        for d in ("sub_a", "sub_b", "sub_c", "sub_d"):
+            (lib / d).mkdir(parents=True)
+        for i in range(40):
+            d = ("sub_a", "sub_b", "sub_c", "sub_d")[i % 4]
+            png(lib / d / f"img_{i:02d}.png", {"Software": "NovelAI", "Description": f"seed-{i:02d}"})
+
+        data = home / "state"
+        data.mkdir()
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "ai_only": False, "sim_index": False,
+        }))
+        with backend(binary, home, data) as (_, url, _):
+            assert len(scan(url, lib, ai_only=False)) == 40
+
+        # Mutate offline: delete 5, update 5, add 5 in new sub_e
+        for i in range(5):
+            d = ("sub_a", "sub_b", "sub_c", "sub_d")[i % 4]
+            (lib / d / f"img_{i:02d}.png").unlink()
+        for i in range(5, 10):
+            d = ("sub_a", "sub_b", "sub_c", "sub_d")[i % 4]
+            p = lib / d / f"img_{i:02d}.png"
+            png(p, {"Software": "NovelAI", "Description": f"updated-{i:02d}"})
+            now_t = time.time() + 20
+            os.utime(p, (now_t, now_t))
+        (lib / "sub_e").mkdir()
+        for i in range(5):
+            png(lib / "sub_e" / f"new_{i:02d}.png", {"Software": "NovelAI", "Description": f"added-{i:02d}"})
+
+        with backend(binary, home, data) as (_, url, _):
+            wait_for(lambda: (st := request(url, "/api/scan_status")).get("folder") and not st["scanning"] and not st.get("reconciling"), seconds=15)
+            recs = query(url)
+            expected = {f"img_{i:02d}.png" for i in range(5, 40)} | {f"new_{i:02d}.png" for i in range(5)}
+            assert set(recs) == expected, (set(recs) - expected, expected - set(recs))
+            for i in range(5, 10):
+                detail = request(url, f"/api/prompt_detail?id={recs[f'img_{i:02d}.png']['id']}")
+                assert detail["positive"] == f"updated-{i:02d}", detail
+
+        log_text = (data / "运行日志.log").read_text(encoding="utf-8-sig")
+        assert "[ERROR]" not in log_text, log_text
+        reconcile_lines = [ln for ln in log_text.splitlines() if "后台对账完成 " in ln]
+        assert reconcile_lines, log_text
+        last_line = reconcile_lines[-1]
+        for metric in ("totalMs=", "enumDirsMs=", "enumEntriesMs=", "sqliteDiffMs=", "deleteStaleMs=", "parseMs=", "publishMs="):
+            assert re.search(metric + r"\d+", last_line), f"Missing {metric} in {last_line}"
+        assert "新解析 10，移除 5" in last_line, last_line
+
+        sqlite_path = data / "tiefsee_filter_cache.sqlite"
+        with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+            eqp = " | ".join(
+                row[3]
+                for row in conn.execute(
+                    "EXPLAIN QUERY PLAN SELECT dir_path, path, mtime, size, cache_ver, model_ver, source FROM file WHERE dir_path >= ?1 AND dir_path < ?2 ORDER BY dir_path;",
+                    (str(lib) + "/", str(lib) + "0"),
+                )
+            )
+            assert "COVERING INDEX idx_file_dir_cover" in eqp, eqp
+        print("PASS Slice 1 reconcile sub-phase timing breakdown, covering index plan, and add/update/delete accuracy")
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     only = sys.argv[2:]
@@ -950,6 +1014,8 @@ if __name__ == "__main__":
         test_sqlite_v2_query_and_facets_slice2(binary)
     elif only == ["--t4-delete"]:
         test_virtual_multi_delete_and_lock_safety(binary)
+    elif only == ["--t5-slice1"]:
+        test_reconcile_subphase_profiling_and_accuracy(binary)
     else:
         test(binary)
         test_bom_png_chunks(binary)
@@ -959,3 +1025,4 @@ if __name__ == "__main__":
         test_library_delete_rollback(binary)
         test_virtual_multi_delete_and_lock_safety(binary)
         test_reconcile_vanished_and_denied_files(binary)
+        test_reconcile_subphase_profiling_and_accuracy(binary)

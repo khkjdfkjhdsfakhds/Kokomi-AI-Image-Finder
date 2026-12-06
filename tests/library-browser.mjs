@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { withChrome } from './chrome.mjs';
 
 const [url, home, scrollLibOrSlice, newImageSrc, extraArg, arg5, arg6] = process.argv.slice(2);
-const slice = (scrollLibOrSlice === '--qq-privacy' || scrollLibOrSlice === '--multi-account' || scrollLibOrSlice === '--per-library-filters' || scrollLibOrSlice === '--return-position' || scrollLibOrSlice === '--option-a-ui' || scrollLibOrSlice === '--t4-multi-ui') ? scrollLibOrSlice : '';
+const slice = (scrollLibOrSlice === '--qq-privacy' || scrollLibOrSlice === '--multi-account' || scrollLibOrSlice === '--per-library-filters' || scrollLibOrSlice === '--return-position' || scrollLibOrSlice === '--option-a-ui' || scrollLibOrSlice === '--t4-multi-ui' || scrollLibOrSlice === '--t5-slice4-p1' || scrollLibOrSlice === '--t5-slice4-p2') ? scrollLibOrSlice : '';
 const scrollLib = slice ? '' : scrollLibOrSlice;
 const singleFolderArg = slice === '--multi-account' ? newImageSrc : '';
 const libBArg = slice === '--per-library-filters' ? extraArg : '';
@@ -453,6 +453,59 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
     await send('Page.reload');
     await wait('currentLibKind === "qq_multi" && !isScanning && document.querySelector("#promptInput")?.value === "bravo" && currentItems.length === 1', 'reload restores qq_multi and isolated filter');
     console.log('PASS Chrome native custom qq_multi picker (guide & dropdown), >=2 guard, zero 3rd-account leakage, and per-library_id filter isolation');
+    return;
+  }
+  if (slice === '--t5-slice4-p1') {
+    const srcPath = newImageSrc;
+    const dstPath = extraArg;
+    await wait('currentPage === 1 && !isScanning && currentItems.length === 20 && document.querySelectorAll("#grid .card").length === 20', 'Page 1 initial snapshot loaded');
+    const stBefore = await evaluate('api("/api/scan_status")');
+    assert.equal(stBefore.reconciling, true, `expected reconciling=true before dropping live file: ${JSON.stringify(stBefore)}`);
+    const t0 = Date.now();
+    copyFileSync(srcPath, dstPath);
+    const future = new Date(Date.now() + 5000);
+    utimesSync(dstPath, future, future);
+    await wait(
+      'currentPage === 1 && currentItems[0]?.name === "live_page1.png" && Number(document.querySelector("#grid .card")?.dataset?.id || 0) === currentItems[0]?.id',
+      'live_page1.png auto-appeared at top of Page 1 without refresh'
+    );
+    const elapsedMs = Date.now() - t0;
+    assert.ok(elapsedMs <= 10000, `expected Page 1 auto-appear within 10s, took ${elapsedMs}ms`);
+    const stMid = await evaluate('api("/api/scan_status")');
+    assert.ok((stMid.watch_version || 0) >= 1 && (stMid.watch_added || 0) >= 1, `expected watcher publish during/before reconcile: ${JSON.stringify(stMid)}`);
+    await wait('api("/api/scan_status").then(s => !s.reconciling)', 'reconcile finished cleanly');
+    const topAfter = await evaluate('currentItems[0]?.name');
+    assert.equal(topAfter, 'live_page1.png', 'reconcile completion must preserve newly watched Page 1 card');
+    console.log(`PASS Chrome Page 1 auto-appear during active reconcile in ${elapsedMs}ms`);
+    return;
+  }
+  if (slice === '--t5-slice4-p2') {
+    const srcPath = newImageSrc;
+    const dstPath = extraArg;
+    await wait('currentPage === 1 && !isScanning && currentItems.length === 20 && document.querySelectorAll("#grid .card").length === 20', 'Page 1 snapshot before Page 2');
+    await evaluate('gotoPage(2)');
+    await wait('currentPage === 2 && document.querySelectorAll("#grid .card").length > 0 && document.querySelectorAll("#grid .card").length === currentItems.length', 'Page 2 rendered');
+    const stBefore = await evaluate('api("/api/scan_status")');
+    assert.equal(stBefore.reconciling, true, `expected reconciling=true on Page 2 before dropping live file: ${JSON.stringify(stBefore)}`);
+    const beforeIds = await evaluate('Array.from(document.querySelectorAll("#grid .card")).map(e => Number(e.dataset.id))');
+    const t0 = Date.now();
+    copyFileSync(srcPath, dstPath);
+    const future = new Date(Date.now() + 8000);
+    utimesSync(dstPath, future, future);
+    await wait(
+      'currentPage === 2 && !!document.querySelector("#noticeBar .notice-bar")?.textContent?.includes("新收录")',
+      'Page 2 top notice bar appeared automatically without refresh'
+    );
+    const elapsedMs = Date.now() - t0;
+    assert.ok(elapsedMs <= 10000, `expected Page 2 notice bar within 10s, took ${elapsedMs}ms`);
+    const afterIds = await evaluate('Array.from(document.querySelectorAll("#grid .card")).map(e => Number(e.dataset.id))');
+    assert.deepEqual(afterIds, beforeIds, 'Page 2 grid cards must not be shuffled/reloaded by live watcher');
+    await wait('api("/api/scan_status").then(s => !s.reconciling)', 'reconcile finished after Page 2 banner');
+    const stillNotice = await evaluate('document.querySelector("#noticeBar .notice-bar")?.textContent || ""');
+    assert.match(stillNotice, /新收录/, 'notice bar must remain intact after reconcile completes');
+    const finalIds = await evaluate('Array.from(document.querySelectorAll("#grid .card")).map(e => Number(e.dataset.id))');
+    assert.deepEqual(finalIds, beforeIds, 'reconcile completion must not disrupt Page 2');
+    console.log(`PASS Chrome Page 2 notice bar without disruption during active reconcile in ${elapsedMs}ms`);
     return;
   }
   if (slice === '--qq-privacy') {

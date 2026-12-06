@@ -309,6 +309,72 @@ def test_t4_multi_qq_ui(binary):
                            timeout=75, check=True)
 
 
+def test_t5_live_appear_during_reconcile(binary):
+    if os.environ.get("KOKOMI_SKIP_BROWSER") == "1":
+        print("SKIP Slice 4 Chrome live auto-appear check (no local Chromium executable)")
+        return
+    import time
+    with tempfile.TemporaryDirectory(prefix="kokomi-t5-slice4-") as temp:
+        home = Path(temp).resolve()
+        lib = home / "watched_lib"
+        staging = home / "staging"
+        lib.mkdir()
+        staging.mkdir()
+
+        base_ts = int(time.time()) - 3600
+        for i in range(25):
+            p = lib / f"seed_{i:02d}.png"
+            png(p, {"Software": "NovelAI", "Description": f"seed item {i}"})
+            t = base_ts + i * 10
+            os.utime(p, (t, t))
+
+        staged1 = staging / "live_page1.png"
+        staged2 = staging / "live_page2.png"
+        png(staged1, {"Software": "NovelAI", "Description": "live page 1 ai"})
+        png(staged2, {"Software": "NovelAI", "Description": "live page 2 ai"})
+
+        data = home / "state"
+        data.mkdir()
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False,
+            "auto_sync_qce": False,
+            "auto_watch_images": True,
+            "ai_only": False,
+            "sim_index": False,
+            "page_size": 20,
+            "last_folder": str(lib),
+            "last_recursive": True,
+        }))
+
+        # Warm SQLite snapshot cleanly first
+        with backend(binary, home, data) as (_, url, _):
+            assert len(scan(url, lib, ai_only=False)) == 20
+            assert request(url, "/api/query", {"page_size": 100})["total"] == 25
+
+        # Phase A: Page 1 auto-appear while reconcile is actively running (KOKOMI_TEST_RECONCILE_DELAY_MS=2500)
+        with backend(binary, home, data, env={"KOKOMI_TEST_RECONCILE_DELAY_MS": "2500"}) as (_, url, _):
+            subprocess.run(
+                ["node", str(Path(__file__).with_name("library-browser.mjs")),
+                 url, str(home), "--t5-slice4-p1", str(staged1), str(lib / "live_page1.png")],
+                timeout=60, check=True,
+            )
+
+        # Phase B: Page 2 top "新收录 ..." notice bar without disrupting Page 2 while reconcile is active
+        (home / "p2").mkdir()
+        with backend(binary, home, data, env={"KOKOMI_TEST_RECONCILE_DELAY_MS": "2500"}) as (_, url, _):
+            subprocess.run(
+                ["node", str(Path(__file__).with_name("library-browser.mjs")),
+                 url, str(home / "p2"), "--t5-slice4-p2", str(staged2), str(lib / "live_page2.png")],
+                timeout=60, check=True,
+            )
+            full_log = (data / "运行日志.log").read_text(encoding="utf-8-sig")
+            err_lines = [ln for ln in full_log.splitlines() if "[ERROR]" in ln]
+            if not (Path(binary).parent / "Kokomi.DesktopBridge").exists():
+                err_lines = [ln for ln in err_lines if "Kokomi.DesktopBridge" not in ln]
+            assert not err_lines, "\n".join(err_lines)
+        print("PASS Slice 4 headless Chrome live Page 1 auto-appear and Page 2 notice bar during active reconcile")
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     if sys.argv[2:] == ["--qq-privacy"]:
@@ -321,6 +387,8 @@ if __name__ == "__main__":
         test_option_a_ui(binary)
     elif sys.argv[2:] == ["--t4-multi-ui"]:
         test_t4_multi_qq_ui(binary)
+    elif sys.argv[2:] == ["--t5-slice4"]:
+        test_t5_live_appear_during_reconcile(binary)
     else:
         if os.environ.get("KOKOMI_SKIP_BROWSER") != "1":
             test_qq_privacy(binary)
@@ -329,4 +397,5 @@ if __name__ == "__main__":
             test_return_position(binary)
             test_option_a_ui(binary)
             test_t4_multi_qq_ui(binary)
+            test_t5_live_appear_during_reconcile(binary)
         test(binary)
