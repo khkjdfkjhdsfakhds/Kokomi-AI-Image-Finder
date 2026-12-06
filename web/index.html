@@ -941,7 +941,7 @@
       </div>
     </div>
     <div id='updateBox' class='guide-tip' style='padding:0 16px 8px;'></div>
-    <div class='guide-tip' style='padding:0 16px 10px;'>完整使用说明、下载新版本：<a href='https://github.com/kokomichanchan/Kokomi-AI-Image-Finder' target='_blank' rel='noopener'>github.com/kokomichanchan/Kokomi-AI-Image-Finder</a></div>
+    <div id='helpRepoTip' class='guide-tip' style='padding:0 16px 10px;'>完整使用说明、下载新版本：<a href='https://github.com/kokomichanchan/Kokomi-AI-Image-Finder' target='_blank' rel='noopener'>github.com/kokomichanchan/Kokomi-AI-Image-Finder</a></div>
     <div class='modal-foot'><button class='primary' onclick='closeModal("helpModal")'>知道了</button></div>
   </div>
 </div>
@@ -1046,7 +1046,7 @@ let dataWarnings = [], updatedBuild = '';
 function renderBanners() {
   const box = $('appBanners');
   let h = '';
-  if (connDown) h += `<div class='app-banner bad'>${ico('alert')}<span>后台程序没有响应（可能已经退出或正忙）。按钮暂时不起作用；如果一直这样，请从桌面或开始菜单重新打开「扣扣米原图检索器」。</span><button onclick='location.reload()'>${ico('refresh', 'sm')}刷新页面</button></div>`;
+  if (connDown) h += `<div class='app-banner bad'>${ico('alert')}<span>${isMac ? '后台程序没有响应（可能已经退出或正忙）。按钮暂时不起作用；如果一直这样，请从「应用程序」重新打开「扣扣米原图检索器」。' : '后台程序没有响应（可能已经退出或正忙）。按钮暂时不起作用；如果一直这样，请从桌面或开始菜单重新打开「扣扣米原图检索器」。'}</span><button onclick='location.reload()'>${ico('refresh', 'sm')}刷新页面</button></div>`;
   else if (updatedBuild) h += `<div class='app-banner info'>${ico('info')}<span>检索器已经重新启动或更新（${esc(updatedBuild)}），这个页面还是旧的，刷新一下才能用上新功能。</span><button class='primary' onclick='location.reload()'>${ico('refresh', 'sm')}刷新页面</button></div>`;
   dataWarnings.forEach(w => { h += `<div class='app-banner warn'>${ico('alert')}<span>${esc(w)}</span></div>`; });
   // 有新版本（v3.2）：可以一键下载安装；下载 / 安装中显示进度
@@ -1290,7 +1290,23 @@ function applyScrollAnchor(a) {
   if (!a || !wrap || !grid) return;
   if (a.atTop) { wrap.scrollTop = 0; return; }
   const wt = wrap.getBoundingClientRect().top;
-  for (const k of a.anchors) {
+  if (a.targetId !== undefined) {
+    const el = grid.querySelector(`.card[data-id='${a.targetId}']`);
+    if (!el) return;
+    const d = (el.getBoundingClientRect().top - wt) - a.off;
+    if (Math.abs(d) >= 1) {
+      const maxS = Math.max(0, wrap.scrollHeight - wrap.clientHeight);
+      wrap.scrollTop = Math.max(0, Math.min(maxS, wrap.scrollTop + d));
+    }
+    return;
+  }
+  if (a.fallbackRatio !== undefined) {
+    const maxS = Math.max(0, wrap.scrollHeight - wrap.clientHeight);
+    const target = a.fallbackRatio > 0 ? Math.round(a.fallbackRatio * maxS) : Math.min(maxS, a.fallbackTop || 0);
+    if (Math.abs(wrap.scrollTop - target) >= 1) wrap.scrollTop = Math.max(0, Math.min(maxS, target));
+    return;
+  }
+  for (const k of (a.anchors || [])) {
     const el = grid.querySelector(`.card[data-id='${k.id}']`);
     if (!el) continue;
     const d = (el.getBoundingClientRect().top - wt) - k.off;
@@ -1303,13 +1319,20 @@ function keepScrollAfterRender(a) {
   if (!a) return;
   applyScrollAnchor(a);
   const w = document.querySelector('.gallery-wrap');
-  if (isMasonry() && w) scrollKeep = { a, until: Date.now() + 5000, top: w.scrollTop };
+  if (w && (isMasonry() || a.targetId !== undefined || a.fallbackRatio !== undefined)) {
+    scrollKeep = { a, until: Date.now() + 5000, top: w.scrollTop };
+  }
 }
 function stopScrollKeep() { scrollKeep = null; } // 用户自己滚动 / 点击 / 按键后不再替他对齐
 
 function initMasonry() {
   const wrap = document.querySelector('.gallery-wrap');
-  if (wrap) ['wheel', 'touchstart', 'mousedown'].forEach(ev => wrap.addEventListener(ev, stopScrollKeep, { passive: true }));
+  if (wrap) {
+    ['wheel', 'touchstart', 'mousedown'].forEach(ev => wrap.addEventListener(ev, stopScrollKeep, { passive: true }));
+    wrap.addEventListener('scroll', () => {
+      if (scrollKeep && Math.abs(wrap.scrollTop - scrollKeep.top) > 2) stopScrollKeep();
+    }, { passive: true });
+  }
   document.addEventListener('keydown', stopScrollKeep, true);
   const grid = document.getElementById('grid');
   grid.addEventListener('load', e => { if (e.target.tagName === 'IMG' && !e.target.classList.contains('drag-src')) scheduleMasonry(); }, true);
@@ -1321,6 +1344,7 @@ function initMasonry() {
 
 function clearSelection() {
   if (dropMode && dropSaved) { dropSaved.item = null; dropSaved.detail = null; return; } // 正在看拖入的图：关掉时就是未选中状态
+  if (activeNativeDrag) cancelNativeDrag('selection-cleared');
   selectedItem = null;
   document.getElementById('sideTitle').textContent = '未选中图片';
   const img = document.getElementById('sideImg');
@@ -1419,7 +1443,13 @@ async function removeFav(idx) {
 function toggleFavFilter(idx) {
   const f = favQqs[idx]; if (!f) return;
   const inp = document.getElementById('qqInput');
-  inp.value = (inp.value.trim() === f.qq) ? '' : f.qq;
+  const nextVal = (inp.value.trim() === f.qq) ? '' : f.qq;
+  const wasActive = isDrillActive('qq', prevDrillValues.qq);
+  const nowActive = isDrillActive('qq', nextVal);
+  if (!wasActive && nowActive && !drillSnapshots.qq) captureDrillSnapshot('qq', selectedItem);
+  else if (wasActive && !nowActive) pendingDrillExits.qq = true;
+  inp.value = nextVal;
+  prevDrillValues.qq = nextVal;
   renderFavBar(); resetPageAndQuery();
 }
 
@@ -1450,14 +1480,23 @@ async function init() {
   const cfg = await api('/api/config');
   if (cfg.error) { setStatus('连不上后台程序'); renderBanners(); setTimeout(init, 3000); return; }
   isMac = cfg.platform === 'macos';
+  tiefseeExePath = cfg.tiefsee_exe || '';
   if (isMac) {
     document.body.dataset.platform = 'macos';
     document.querySelectorAll('#helpModal kbd').forEach(k => { if (k.textContent === 'Ctrl') k.textContent = '⌘'; });
-    document.querySelector('.sel-tip').textContent = '点卡片左下角方框勾选 · ⌘+点击 单选 · Shift+点击 连选 · Esc 清空';
+    document.querySelector('.sel-tip').textContent = '点卡片左下角方框勾选 · ⌘+点击 单选 · Shift+点击 连选 · 可跨页累计 · Esc 清空';
     document.querySelector('button[onclick="selectAllPage()"]').title = '勾选本页全部（⌘A）';
-    document.querySelectorAll('#sideBody button[onclick*="openSelectedSystem"]').forEach(b => { b.title = '用 macOS 默认看图应用打开'; });
+    const sideOpenMain = document.querySelector('#sideDdOpen .split-main');
+    if (sideOpenMain) sideOpenMain.title = '用 macOS 默认看图应用打开这张图\n（右边小箭头：已绑定看图应用打开、翻看筛选出的全部图片、在访达中显示原文件）';
+    document.querySelectorAll('#sideBody .side-pop button[onclick*="openSelectedSystem"]').forEach(b => { b.title = '用 macOS 默认看图应用打开这张图'; });
     document.querySelector('button[onclick*="revealSelected"]').title = '在访达（Finder）中显示原文件';
     $('lbExternal').title = '用 macOS 默认看图应用打开';
+    const qceGuideBtn = document.querySelector('#qcePop button[onclick*="openGuide"]');
+    if (qceGuideBtn) qceGuideBtn.title = 'QCE 是什么、在 macOS 上怎么安装和运行';
+    const helpRepoTip = $('helpRepoTip');
+    if (helpRepoTip) helpRepoTip.innerHTML = "完整使用说明、下载新版本：<a href='https://github.com/khkjdfkjhdsfakhds/Kokomi-AI-Image-Finder' target='_blank' rel='noopener'>github.com/khkjdfkjhdsfakhds/Kokomi-AI-Image-Finder</a>";
+    applyMacQceModalCopy();
+    updateViewerLabels();
   }
   if (cfg.run_id) runId = cfg.run_id;
   bootBuild = cfg.build || ''; bootRunId = cfg.run_id || '';
@@ -1465,10 +1504,6 @@ async function init() {
   renderPresets();
   if (Array.isArray(cfg.fav_qqs)) favQqs = cfg.fav_qqs;
   if (cfg.fav_counts) favCounts = cfg.fav_counts;
-  if (cfg.last_folder) document.getElementById('folderInput').value = cfg.last_folder;
-  if (Array.isArray(cfg.last_roots)) currentRoots = cfg.last_roots;
-  if (cfg.last_folder === '全部 QQ 账号' || currentRoots.length > 1) currentLibKind = 'qq_all';
-  restoreLastStateEarly(cfg.last_folder); // 打开页面马上放回上次的筛选（不用等图库载完）
   if (Array.isArray(cfg.folder_favs)) folderFavs = cfg.folder_favs;
   updateFolderFavButton();
   restoreSelect('originFilter', lsGet('tf_origin'));
@@ -1484,6 +1519,12 @@ async function init() {
   document.getElementById('dateCustom').style.display = document.getElementById('dateFilter').value === 'custom' ? 'inline' : 'none';
   updateStarOnlyButton();
   applyStarSortMode(); // 只看星标时用它自己记住的排序（默认最近加星标）
+  if (cfg.last_folder) document.getElementById('folderInput').value = cfg.last_folder;
+  if (Array.isArray(cfg.last_roots)) currentRoots = cfg.last_roots;
+  if (cfg.last_library_kind) currentLibKind = cfg.last_library_kind;
+  else if (cfg.last_folder === '全部 QQ 账号' || currentRoots.length > 1) currentLibKind = 'qq_all';
+  currentLibId = resolveLibraryId(cfg.last_folder, cfg.last_library_id);
+  restoreLastStateEarly(cfg.last_folder, false, currentLibId); // 打开页面马上放回上次的筛选（在全局默认值之后还原，避免被覆盖）
   initNoticeFade();
   initLightboxViewer();
   initLbResizer();
@@ -1565,16 +1606,17 @@ function applyLibraryMode(isQq) {
   if (isQceMenuOpen()) closeQceMenu();
   return changed;
 }
-function onScopeChange() { lsSet('tf_scope', $('scopeSelect').value); if ($('promptInput').value.trim()) resetPageAndQuery(); }
+function onScopeChange() { lsSet('tf_scope', $('scopeSelect').value); saveLastState(); if ($('promptInput').value.trim()) resetPageAndQuery(); }
 
 // 打开网页时：后台已有（或正在扫描）同一目录的数据就直接显示，不再全量重扫；切目录或点「扫描/刷新」才重扫
 async function resumeOrScan(folder) {
   const st = await api('/api/scan_status');
   if (st.error) { setStatus('连不上后台程序，稍后自动重试…'); setTimeout(() => resumeOrScan(folder), 2000); return; } // 不能就此放弃，否则这次打开期间不会记住选择
-  if (!st.folder || normPath(st.folder) !== normPath(folder)) { startScan({ roots: currentRoots, kind: currentLibKind }); return; }
+  if (!st.folder || normPath(st.folder) !== normPath(folder)) { startScan({ roots: currentRoots, kind: currentLibKind, library_id: currentLibId }); return; }
   lastScannedFolder = st.folder;
   if (Array.isArray(st.roots)) currentRoots = st.roots;
   if (st.library_kind !== undefined) currentLibKind = st.library_kind || '';
+  if (st.library_id !== undefined) currentLibId = resolveLibraryId(st.folder, st.library_id);
   $('chkRecursive').checked = !!st.recursive;
   $('chkStealth').checked = !!st.stealth;
   $('chkFastAlpha').checked = !!st.fast_alpha;
@@ -1662,12 +1704,14 @@ async function bgSyncCheck() {
     if ('sim_total' in st) renderSimIndexStatus(st);
     applyAnimStatus(st);
     if (typeof st.tomato_version === 'number' && st.tomato_version !== lastTomatoVersion) { lastTomatoVersion = st.tomato_version; refreshTomatoFlags(); }
+    if (!st.scanning && st.library_id !== undefined) currentLibId = resolveLibraryId(st.folder || lastScannedFolder, st.library_id);
     if (!st.scanning && applyLibraryMode(st.qq_library)) { resetPageAndQuery(); return; }
     if (!st.scanning && st.version && st.version !== lastDataVersion) {
       const verDelta = st.version - lastDataVersion;
       const watchDelta = lastWatchVersion === null ? 0 : (st.watch_version || 0) - lastWatchVersion;
       const added = lastWatchVersion === null ? 0 : (st.watch_added || 0) - lastWatchAdded;
       lastDataVersion = st.version; lastWatchVersion = st.watch_version || 0; lastWatchAdded = st.watch_added || 0;
+      if (activeNativeDrag && activeNativeDrag.pageVersion !== lastDataVersion) cancelNativeDrag('version-change');
       updateSourceCounts(st.stats || {}); loadFacets();
       // 「新图直接显示」只在第 1 页自动刷新；翻到后面的页时自动刷新会让整页图往后挪、正在看的图跳走，改为提示条（审查 C2）
       if (watchDelta > 0 && watchDelta >= verDelta && !pageDragging && (!$('chkWatchAuto').checked || currentPage > 1)) {
@@ -1699,13 +1743,14 @@ function dismissNotice() { watchPendingAdded = 0; watchPendingChanges = 0; rende
 
 // ===== 首次打开的引导（v2.1）：选「QQ 聊天图片」（自动找 QQ 的数据文件夹 → 选 QQ 号 → 选全部月份或某个月）或「图片文件夹」，
 // 选好后只把路径填进路径框，再引导点「扫描 / 刷新」开始导入。顶栏「选择图库目录」也打开它。
-let lastScannedFolder = '', currentRoots = [], currentLibKind = '';
+let lastScannedFolder = '', currentRoots = [], currentLibKind = '', currentLibId = '';
 const guide = { step: 'start', roots: null, root: null, account: null, months: null, month: 'all', unified: null, allAccounts: [], addFav: true };
 function onFolderInputEdit() {
   const v = $('folderInput').value.trim();
   if (normPath(v) !== normPath(lastScannedFolder) && v !== '全部 QQ 账号') {
     currentRoots = [];
     currentLibKind = '';
+    currentLibId = '';
   }
   renderMonthSelect();
   updateFolderFavButton();
@@ -2053,9 +2098,11 @@ function renderFolderFavMenu() {
 }
 async function switchToAllQqAccounts() {
   const d = await api('/api/qq_detect');
+  let libId = '';
   if (d && d.unified && Array.isArray(d.unified.roots) && d.unified.roots.length >= 1) {
     currentRoots = d.unified.roots.slice();
     currentLibKind = d.unified.kind || 'qq_all';
+    libId = d.unified.library_id || '';
     $('folderInput').value = d.unified.path || '全部 QQ 账号';
   } else {
     currentRoots = [];
@@ -2064,7 +2111,7 @@ async function switchToAllQqAccounts() {
   }
   $('chkRecursive').checked = true;
   updateFolderFavButton();
-  startScan({ roots: currentRoots, kind: 'qq_all' });
+  startScan({ roots: currentRoots, kind: 'qq_all', library_id: libId });
 }
 function sameRootsArray(a, b) {
   const r1 = Array.isArray(a) ? a.map(normPath) : [];
@@ -2081,7 +2128,7 @@ function switchFolderFav(i) {
   currentLibKind = f.kind || '';
   $('chkRecursive').checked = true; // 切换图库时都连子文件夹一起（上次取消过的话只扫最外层，看起来图少了一大截）
   updateFolderFavButton();
-  startScan({ roots: currentRoots, kind: currentLibKind });
+  startScan({ roots: currentRoots, kind: currentLibKind, library_id: f.library_id || '' });
 }
 async function addFolderFav(path, silent) {
   const r = await api('/api/folder_favs/add', { path: path });
@@ -2216,7 +2263,10 @@ async function openQce() {
   }
   if (res.need_pick) {
     $('syncHint').textContent = '';
-    const c = await uiChoice('没有找到正在运行的 QCE', '可以选择 QCE 的启动文件（napiLoader.bat 或 QQChatExporter.exe）让检索器帮你启动；也可以直接在浏览器里试着打开 QCE 网页。\n更省事的做法：在「QCE 设置」里选好 QCE 所在文件夹。',
+    const pickTip = isMac
+      ? '可以选择 QCE 的启动文件（launcher-user.sh）让检索器帮你启动；也可以直接在浏览器里试着打开 QCE 网页。\n更省事的做法：在「QCE 设置」里选好 QCE 所在文件夹。'
+      : '可以选择 QCE 的启动文件（napiLoader.bat 或 QQChatExporter.exe）让检索器帮你启动；也可以直接在浏览器里试着打开 QCE 网页。\n更省事的做法：在「QCE 设置」里选好 QCE 所在文件夹。';
+    const c = await uiChoice('没有找到正在运行的 QCE', pickTip,
       [{ key: '', label: '取消' }, { key: 'web', label: '直接打开网页' }, { key: 'pick', label: '选择启动文件', cls: 'primary' }]);
     if (c === 'pick') {
       const p = await api('/api/pick_qce_launcher', {});
@@ -2335,21 +2385,26 @@ async function startScan(opts) {
   const prevFolder = lastScannedFolder;
   const prevRoots = currentRoots.slice();
   const prevKind = currentLibKind;
+  const prevLibId = currentLibId;
   let rootsToSend = Array.isArray(opts.roots) ? opts.roots.slice() : [];
   let kindToSend = opts.kind || '';
+  let libIdToSend = opts.library_id || '';
   if (!rootsToSend.length) {
     const matchingFav = folderFavs.find(f => normPath(f.path) === normPath(folder) && Array.isArray(f.roots) && f.roots.length > 0);
     if (matchingFav) {
       rootsToSend = matchingFav.roots.slice();
       kindToSend = kindToSend || matchingFav.kind || 'qq_all';
+      libIdToSend = libIdToSend || matchingFav.library_id || '';
     } else if (currentRoots.length > 0 && (folder === '全部 QQ 账号' || normPath(folder) === normPath(prevFolder))) {
       rootsToSend = currentRoots.slice();
       kindToSend = kindToSend || currentLibKind;
+      libIdToSend = libIdToSend || currentLibId;
     } else if (folder === '全部 QQ 账号') {
       kindToSend = kindToSend || 'qq_all';
     }
   }
-  const switchingCandidate = normPath(folder) !== normPath(prevFolder) || !sameRootsArray(rootsToSend, prevRoots);
+  const switchingCandidate = normPath(folder) !== normPath(prevFolder) || !sameRootsArray(rootsToSend, prevRoots) || (!!libIdToSend && !!prevLibId && libIdToSend !== prevLibId);
+  if (switchingCandidate) cancelNativeDrag('library-switch', { resetPageVersion: true });
   if (isMac && !isScanning && switchingCandidate) saveLastState();
   isScanning = true;
   const payload = {
@@ -2361,19 +2416,25 @@ async function startScan(opts) {
   };
   if (rootsToSend.length) payload.roots = rootsToSend;
   if (kindToSend) payload.kind = kindToSend;
+  if (libIdToSend) payload.library_id = libIdToSend;
   const r = await api('/api/scan', payload);
   if (r.error) {
     // 后台没接受（例如文件夹已经不在了）：路径框退回正在看的图库，界面状态不变（审查 B11）
     isScanning = false;
-    if (prevFolder) { $('folderInput').value = prevFolder; currentRoots = prevRoots; currentLibKind = prevKind; }
+    if (prevFolder) { $('folderInput').value = prevFolder; currentRoots = prevRoots; currentLibKind = prevKind; currentLibId = prevLibId; }
     updateFolderFavButton(); renderMonthSelect();
     return toast(r.error + (r.error.indexOf('不存在') >= 0 ? '\n（U 盘拔掉了或文件夹被移走了？可以在「已有图库」里删掉它）' : ''), 'err', { timeout: 9000 });
   }
   const scannedFolder = r.folder || folder;
   const scannedRoots = Array.isArray(r.roots) ? r.roots : rootsToSend;
-  const switchedLibrary = normPath(scannedFolder) !== normPath(prevFolder) || !sameRootsArray(scannedRoots, prevRoots);
+  const scannedLibId = r.library_id || libIdToSend || resolveLibraryId(scannedFolder, '');
+  const switchedLibrary = (prevLibId && scannedLibId)
+    ? (prevLibId !== scannedLibId)
+    : (normPath(scannedFolder) !== normPath(prevFolder) || !sameRootsArray(scannedRoots, prevRoots));
   if (switchedLibrary) {
     currentItems = []; totalMatched = 0; currentPage = 1;
+    libSortNormal = ''; libSortStar = '';
+    clearAllDrillSnapshots();
     $('grid').innerHTML = ''; $('pager').style.display = 'none'; $('selBar').style.display = 'none';
     $('emptyHint').style.display = 'block';
     $('emptyHint').textContent = prevFolder ? '正在切换并扫描图库，请稍候…' : '正在扫描图库，请稍候…';
@@ -2382,9 +2443,11 @@ async function startScan(opts) {
   lastScannedFolder = scannedFolder;
   currentRoots = scannedRoots;
   currentLibKind = r.library_kind || kindToSend || '';
+  currentLibId = scannedLibId;
   $('folderInput').value = scannedFolder;
+  cancelNativeDrag(switchedLibrary ? 'library-switch' : 'rescan', { resetPageVersion: switchedLibrary });
   clearSelection();
-  if (isMac && switchedLibrary && prevFolder) restoreLastStateEarly(scannedFolder, true);
+  if (isMac && switchedLibrary && prevFolder) restoreLastStateEarly(scannedFolder, true, scannedLibId);
   checkedIds.clear(); starKeepIds.clear(); onlyChecked = false; anchorIdx = -1; detailCache.clear(); sourceCache.clear(); renderMonthSelect(); // 重扫后记录 id 全部重新分配
   dismissNotice();
   if (Array.isArray(r.folder_favs)) { folderFavs = r.folder_favs; updateFolderFavButton(); } // 扫描过的图库自动加入「已有图库」
@@ -2411,6 +2474,7 @@ async function pollScanStatus() {
   if (st.fav_counts) favCounts = st.fav_counts;
   if (Array.isArray(st.roots)) currentRoots = st.roots;
   if (st.library_kind !== undefined) currentLibKind = st.library_kind || '';
+  if (st.library_id !== undefined) currentLibId = resolveLibraryId(st.folder || lastScannedFolder, st.library_id);
   applyLibraryMode(st.qq_library);
   updateSourceCounts(st.stats || {}); renderFavBar(); loadMonthFolders();
   if (firstLoadPending) { await loadFacets(); await firstLoadQuery(); } // 打开页面后的第一次：保留还原的页码，载完后选中上次那张图
@@ -2424,17 +2488,61 @@ async function pollScanStatus() {
 let restorePending = true;      // 还原之前不覆盖存档
 let firstLoadPending = false;   // 第一次显示图库：保留还原的页码，显示后选中上次那张图
 let pendingSelPath = '', famCheckPending = false;
-function libraryStateKey(folder) { return 'tf_library_state:' + normPath(folder); }
+let libSortNormal = '', libSortStar = '';
+function resolveLibraryId(folder, preferredId) {
+  if (preferredId) return String(preferredId);
+  if (folder && Array.isArray(folderFavs)) {
+    const f = folderFavs.find(x => normPath(x.path) === normPath(folder) && x.library_id);
+    if (f && f.library_id) return String(f.library_id);
+  }
+  return '';
+}
+function libraryStateKey(folder, libraryId) {
+  if (libraryId) return 'tf_library_state:id:' + libraryId;
+  return 'tf_library_state:' + normPath(folder);
+}
+function readPerLibraryState(folder, libraryId) {
+  if (libraryId) {
+    const byId = lsGet(libraryStateKey(folder, libraryId));
+    if (byId) return byId;
+    if (folder) {
+      const legacy = lsGet(libraryStateKey(folder, ''));
+      if (legacy) { lsSet(libraryStateKey(folder, libraryId), legacy); return legacy; }
+    }
+    return null;
+  }
+  return folder ? lsGet(libraryStateKey(folder, '')) : null;
+}
 function saveLastState() {
   if (restorePending || !lastScannedFolder) return;
+  const curSort = $('sortSelect').value;
+  if (starOnly) libSortStar = curSort;
+  else if (curSort && curSort.indexOf('star_') !== 0) libSortNormal = curSort;
+  const selPath = selectedItem && !selectedItem.drop ? selectedItem.path : (firstLoadPending ? pendingSelPath : '');
   const st = {
+    library_id: currentLibId || '',
     folder: lastScannedFolder, source: $('sourceFilter').value, family: $('modelFilter').value, account: $('accountFilter').value, group: $('groupFilter').value,
     subdir: $('subdirFilter').value, prompt: $('promptInput').value, scope: $('scopeSelect').value, qq: $('qqInput').value,
-    page: currentPage, sel: selectedItem && !selectedItem.drop ? selectedItem.path : (firstLoadPending ? pendingSelPath : '')
+    page: currentPage, sel: selPath
   };
-  const state = JSON.stringify(isMac ? { ...currentPresetState(), ...st } : st);
+  let payload = st;
+  if (isMac) {
+    const preset = currentPresetState();
+    payload = {
+      ...preset,
+      ...st,
+      date_from: preset.dateFrom,
+      date_to: preset.dateTo,
+      fav_only: preset.fav,
+      starred_only: preset.star,
+      selectedPath: selPath,
+      sort_normal: libSortNormal || (starOnly ? '' : curSort),
+      sort_star: libSortStar || (starOnly ? curSort : '')
+    };
+  }
+  const state = JSON.stringify(payload);
   lsSet('tf_last_state', state);
-  if (isMac) lsSet(libraryStateKey(lastScannedFolder), state);
+  if (isMac) lsSet(libraryStateKey(lastScannedFolder, currentLibId), state);
 }
 // 下拉框里还没有这个值（列表还没载入）：先加一个临时选项，让控件马上显示上次的选择
 function setSelectEarly(id, value, label) {
@@ -2444,16 +2552,23 @@ function setSelectEarly(id, value, label) {
   sel.value = value;
   if (id === 'subdirFilter' || id === 'accountFilter') sel.style.display = '';
 }
-function restoreLastStateEarly(lastFolder, switching = false) {
+function restoreLastStateEarly(lastFolder, switching = false, libraryId = '') {
   restorePending = false;
+  const libId = libraryId || resolveLibraryId(lastFolder, '');
   let s = null;
   try {
-    const perLibrary = isMac && lastFolder ? lsGet(libraryStateKey(lastFolder)) : null;
+    const perLibrary = isMac && (lastFolder || libId) ? readPerLibraryState(lastFolder, libId) : null;
     s = JSON.parse(perLibrary || lsGet('tf_last_state') || 'null');
   } catch (e) { s = null; }
-  if (switching && (!s || normPath(s.folder) !== normPath(lastFolder))) s = { folder: lastFolder, sort: 'new' };
+  let matchById = !!(libId && s && s.library_id && s.library_id === libId);
+  let matchByPath = !!(lastFolder && s && normPath(s.folder) === normPath(lastFolder));
+  if (switching && (!s || (!matchById && !matchByPath))) {
+    s = { library_id: libId, folder: lastFolder, origin: 'all', date: '', dateFrom: '', dateTo: '', fav: false, star: false, sort: 'new', sort_normal: 'new', sort_star: 'star_new' };
+    matchById = !!libId;
+    matchByPath = !!lastFolder;
+  }
   if (!s) return;
-  const same = !!lastFolder && normPath(s.folder) === normPath(lastFolder); // 同一个图库才还原和图库有关的（模型、群、子文件夹、页码、选中的图）
+  const same = matchById || matchByPath; // 同一个图库才还原和图库有关的（模型、群、子文件夹、页码、选中的图）
   restoreSelect('sourceFilter', s.source || 'all');
   $('promptInput').value = s.prompt || ''; restoreSelect('scopeSelect', s.scope || 'pos');
   if (!same) return;
@@ -2462,17 +2577,29 @@ function restoreLastStateEarly(lastFolder, switching = false) {
   setSelectEarly('groupFilter', s.group || '', s.group === 'unknown' ? '（来源未知）' : '群 ' + (s.group || ''));
   setSelectEarly('subdirFilter', s.subdir || '', s.subdir === '.' ? '（只看最外层的图）' : s.subdir);
   $('qqInput').value = s.qq || '';
-  if (isMac && s.sort) {
-    restoreSelect('originFilter', s.origin || 'all');
-    $('dateFilter').value = s.date || '';
-    $('dateFrom').value = s.dateFrom || '';
-    $('dateTo').value = s.dateTo || '';
-    $('dateCustom').style.display = s.date === 'custom' ? 'inline' : 'none';
-    favOnly = !!s.fav; starOnly = !!s.star;
-    updateStarOnlyButton(); applyStarSortMode(); restoreSelect('sortSelect', s.sort);
+  if (isMac) {
+    if ('origin' in s) restoreSelect('originFilter', s.origin || 'all');
+    if ('date' in s || 'dateFrom' in s || 'date_from' in s || 'dateTo' in s || 'date_to' in s) {
+      restoreSelect('dateFilter', s.date || '');
+      $('dateFrom').value = s.date_from ?? s.dateFrom ?? '';
+      $('dateTo').value = s.date_to ?? s.dateTo ?? '';
+      $('dateCustom').style.display = $('dateFilter').value === 'custom' ? 'inline' : 'none';
+    }
+    if ('fav' in s || 'fav_only' in s) favOnly = !!(s.fav_only ?? s.fav);
+    if ('star' in s || 'starred_only' in s) starOnly = !!(s.starred_only ?? s.star);
+    libSortNormal = s.sort_normal || (!starOnly && s.sort && s.sort.indexOf('star_') !== 0 ? s.sort : '');
+    libSortStar = s.sort_star || (starOnly && s.sort ? s.sort : '');
+    updateStarOnlyButton();
+    applyStarSortMode();
+    if (s.sort) {
+      restoreSelect('sortSelect', s.sort);
+      if (starOnly) libSortStar = $('sortSelect').value;
+      else if ($('sortSelect').value.indexOf('star_') !== 0) libSortNormal = $('sortSelect').value;
+    }
   }
   currentPage = Math.max(1, parseInt(s.page, 10) || 1);
-  pendingSelPath = s.sel || ''; famCheckPending = !!s.family; firstLoadPending = true;
+  pendingSelPath = s.selectedPath ?? s.sel ?? ''; famCheckPending = !!s.family; firstLoadPending = true;
+  syncPrevDrillValues();
 }
 // 第一次显示图库：用还原的条件和页码查询；还原的模型系列在新列表里已经没有了（升级后改名）就回到全部模型（审查 B15）
 async function firstLoadQuery() {
@@ -2488,6 +2615,7 @@ async function firstLoadQuery() {
     if (pendingSelPath) selectByPath(pendingSelPath);
     pendingSelPath = '';
   }
+  syncPrevDrillValues();
 }
 function selectByPath(path) {
   const idx = currentItems.findIndex(x => x.path === path);
@@ -2523,12 +2651,139 @@ function applyAnimStatus(st) {
   if (changed && !first && $('sourceFilter').value === 'anim' && !isScanning && !pageDragging) runQuery({ keepScroll: true });
 }
 
-function filterByQq(qq) { document.getElementById('qqInput').value = qq; renderFavBar(); resetPageAndQuery(); }
-function filterByCardQq(idx) { const it = currentItems[idx]; if (it && it.sender_qq) filterByQq(it.sender_qq); }
-function filterBySelectedQq() { if (selectedItem && selectedItem.sender_qq) filterByQq(selectedItem.sender_qq); }
-function filterByCardModel(idx) { const it = currentItems[idx]; if (it && it.family) setModelFilter(it.family); }
-function filterBySelectedModel() { if (selectedItem && selectedItem.family) setModelFilter(selectedItem.family); }
-function onQqInput() { renderFavBar(); scheduleQuery(); }
+const DRILL_DIMS = ['qq', 'model', 'group', 'similar'];
+const drillSnapshots = { qq: null, model: null, group: null, similar: null };
+let prevDrillValues = { qq: '', model: '', group: '', similar: false };
+let pendingDrillExits = { qq: false, model: false, group: false, similar: false };
+
+function drillDimValue(dim) {
+  if (dim === 'qq') return $('qqInput').value.trim();
+  if (dim === 'model') return $('modelFilter').value;
+  if (dim === 'group') return $('groupFilter').value;
+  if (dim === 'similar') return !!similarState;
+  return '';
+}
+function isDrillActive(dim, val) {
+  return dim === 'similar' ? !!val : Boolean(val);
+}
+function drillLibraryId() {
+  return currentLibId || (currentLibKind + '|' + normPath(lastScannedFolder));
+}
+function drillBaseKey(dim) {
+  const dr = getDateRange();
+  return JSON.stringify({
+    source: $('sourceFilter').value,
+    family: dim === 'model' ? '' : $('modelFilter').value,
+    account: $('accountFilter').value,
+    group: dim === 'group' ? '' : $('groupFilter').value,
+    origin: $('originFilter').value,
+    subdir: $('subdirFilter').value,
+    date: $('dateFilter').value,
+    date_from: dr.date_from,
+    date_to: dr.date_to,
+    prompt: $('promptInput').value,
+    scope: $('scopeSelect').value,
+    qq: dim === 'qq' ? '' : $('qqInput').value.trim(),
+    fav: favOnly,
+    star: starOnly,
+    sort: $('sortSelect').value,
+    only_checked: onlyChecked ? Array.from(checkedIds).sort((a, b) => a - b) : [],
+    page_size: pageSize,
+    similar: dim === 'similar' ? '' : (similarState ? String(similarState.id) : '')
+  });
+}
+function pickDrillAnchorItem(preferredItem) {
+  if (preferredItem && !preferredItem.drop && currentItems.some(x => x.id === preferredItem.id)) return preferredItem;
+  if (selectedItem && !selectedItem.drop && currentItems.some(x => x.id === selectedItem.id)) return selectedItem;
+  const wrap = document.querySelector('.gallery-wrap'), grid = $('grid');
+  if (wrap && grid) {
+    const wt = wrap.getBoundingClientRect().top;
+    for (const el of grid.querySelectorAll('.card')) {
+      const r = el.getBoundingClientRect();
+      if (r.bottom > wt + 1) {
+        const it = cardItem(el);
+        if (it) return it;
+      }
+    }
+  }
+  return currentItems[0] || preferredItem || selectedItem || null;
+}
+function captureDrillSnapshot(dim, preferredItem) {
+  if (drillSnapshots[dim] || !lastScannedFolder) return;
+  const wrap = document.querySelector('.gallery-wrap');
+  const anchor = pickDrillAnchorItem(preferredItem);
+  const targetLogicalId = anchor && anchor.id ? anchor.id : 0;
+  const targetPath = anchor && anchor.path ? anchor.path : '';
+  let cardViewportOffset = null;
+  if (wrap && targetLogicalId) {
+    const el = document.querySelector(`#grid .card[data-id='${targetLogicalId}']`);
+    if (el) cardViewportOffset = el.getBoundingClientRect().top - wrap.getBoundingClientRect().top;
+  }
+  const fallbackScrollTop = wrap ? wrap.scrollTop : 0;
+  const maxScroll = wrap ? Math.max(0, wrap.scrollHeight - wrap.clientHeight) : 0;
+  const fallbackScrollRatio = maxScroll > 0 ? fallbackScrollTop / maxScroll : 0;
+  drillSnapshots[dim] = {
+    libraryId: drillLibraryId(),
+    baseKey: drillBaseKey(dim),
+    targetLogicalId,
+    targetPath,
+    fallbackPage: Math.max(1, currentPage),
+    cardViewportOffset,
+    fallbackScrollTop,
+    fallbackScrollRatio
+  };
+}
+function consumeDrillSnapshot(dim) {
+  const snap = drillSnapshots[dim];
+  drillSnapshots[dim] = null;
+  pendingDrillExits[dim] = false;
+  if (!snap) return null;
+  if (snap.libraryId !== drillLibraryId() || snap.baseKey !== drillBaseKey(dim)) return null;
+  return snap;
+}
+function syncPrevDrillValues() {
+  for (const dim of DRILL_DIMS) {
+    prevDrillValues[dim] = drillDimValue(dim);
+    pendingDrillExits[dim] = false;
+  }
+}
+function clearAllDrillSnapshots() {
+  for (const dim of DRILL_DIMS) {
+    drillSnapshots[dim] = null;
+    prevDrillValues[dim] = drillDimValue(dim);
+    pendingDrillExits[dim] = false;
+  }
+}
+
+function filterByQq(qq, anchorItem) {
+  const nextVal = String(qq || '').trim();
+  if (!isDrillActive('qq', prevDrillValues.qq) && isDrillActive('qq', nextVal) && !drillSnapshots.qq) {
+    captureDrillSnapshot('qq', anchorItem);
+  }
+  document.getElementById('qqInput').value = nextVal;
+  prevDrillValues.qq = nextVal;
+  pendingDrillExits.qq = false;
+  renderFavBar(); resetPageAndQuery();
+}
+function filterByCardQq(idx) { const it = currentItems[idx]; if (it && it.sender_qq) filterByQq(it.sender_qq, it); }
+function filterBySelectedQq() { if (selectedItem && selectedItem.sender_qq) filterByQq(selectedItem.sender_qq, selectedItem); }
+function filterByCardModel(idx) { const it = currentItems[idx]; if (it && it.family) setModelFilter(it.family, it); }
+function filterBySelectedModel() { if (selectedItem && selectedItem.family) setModelFilter(selectedItem.family, selectedItem); }
+function onQqInput() {
+  const nowVal = $('qqInput').value.trim();
+  const wasActive = isDrillActive('qq', prevDrillValues.qq);
+  const nowActive = isDrillActive('qq', nowVal);
+  if (!wasActive && nowActive && !drillSnapshots.qq) {
+    captureDrillSnapshot('qq');
+    pendingDrillExits.qq = false;
+  } else if (wasActive && !nowActive) {
+    pendingDrillExits.qq = true;
+  } else if (nowActive) {
+    pendingDrillExits.qq = false;
+  }
+  prevDrillValues.qq = nowVal;
+  renderFavBar(); scheduleQuery();
+}
 // 输入框右边的 ×：清空后照常触发输入处理（重新查询、刷新 QQ 收藏栏），光标留在框里
 function clearInput(id) {
   const el = $(id); if (!el) return;
@@ -2544,15 +2799,53 @@ function resetFilters() {
   onlyChecked = false;
   $('dateFilter').value = ''; lsSet('tf_date', ''); $('dateCustom').style.display = 'none';
   $('presetSelect').value = '';
+  similarState = null;
+  clearAllDrillSnapshots();
   renderFavBar(); resetPageAndQuery();
 }
 function scheduleQuery() { if (queryTimer) clearTimeout(queryTimer); queryTimer = setTimeout(resetPageAndQuery, 220); }
-function resetPageAndQuery() { similarState = null; currentPage = 1; clearSelection(); runQuery({ resetAnchor: true }); } // 改了筛选条件就退出「找相似图」
+function resetPageAndQuery() {
+  const hadSimilar = !!similarState;
+  similarState = null;
+  let restoreSnap = null;
+  for (const dim of ['qq', 'model', 'group']) {
+    const curVal = drillDimValue(dim);
+    const prevVal = prevDrillValues[dim];
+    const wasActive = isDrillActive(dim, prevVal);
+    const nowActive = isDrillActive(dim, curVal);
+    if (!wasActive && nowActive && !drillSnapshots[dim]) {
+      captureDrillSnapshot(dim);
+      pendingDrillExits[dim] = false;
+    } else if ((wasActive && !nowActive) || (pendingDrillExits[dim] && !nowActive)) {
+      const candidate = consumeDrillSnapshot(dim);
+      if (candidate && !restoreSnap) restoreSnap = candidate;
+    }
+    prevDrillValues[dim] = curVal;
+    pendingDrillExits[dim] = false;
+  }
+  if (hadSimilar && drillSnapshots.similar) {
+    drillSnapshots.similar = null;
+    prevDrillValues.similar = false;
+    pendingDrillExits.similar = false;
+  }
+  if (restoreSnap) {
+    currentPage = restoreSnap.fallbackPage;
+    clearSelection();
+    runQuery({
+      resetAnchor: true,
+      jumpId: restoreSnap.targetLogicalId || undefined,
+      drillRestore: restoreSnap
+    });
+    return;
+  }
+  currentPage = 1; clearSelection(); runQuery({ resetAnchor: true });
+} // 改了筛选条件就退出「找相似图」
 
 let querySeq = 0;
 // opts.jumpDate / opts.jumpId：让后台算出这一天 / 这张图在第几页
 async function runQuery(opts) {
   opts = opts || {};
+  stopScrollKeep();
   const seq = ++querySeq;
   const params = getFilterParams(); params.page = currentPage; params.page_size = pageSize;
   if (similarState) { params.similar_to = similarState.id; params.similar_scope = similarState.scope || 'all'; params.similar_threshold = similarState.threshold; params.similar_rot = similarState.rot; params.similar_flip = similarState.flip; }
@@ -2565,6 +2858,7 @@ async function runQuery(opts) {
   const prevPage = currentPage;
   totalMatched = res.total || 0; currentItems = res.items || [];
   if (res.page) currentPage = res.page; // 后台会把超出范围的页码夹回来（数据变少后不会停在空页，审查 F3）
+  if (activeNativeDrag && (currentPage !== prevPage || !currentItems.some(x => x.id === activeNativeDrag.id))) cancelNativeDrag('query-change');
   if (currentPage !== prevPage || opts.resetAnchor) anchorIdx = -1; // Shift 连选的起点不跨页（审查 F6）
   if (selectedItem) {
     const refreshed = currentItems.find(x => x.id === selectedItem.id);
@@ -2627,8 +2921,24 @@ function renderGrid(opts) {
   const sortVal2 = $('sortSelect').value;
   $('jumpDate').disabled = !(sortVal2 === 'new' || sortVal2 === 'old');
   refreshCheckedUI();
+  let drillAnchor = null;
+  if (opts.drillRestore) {
+    const dr = opts.drillRestore;
+    let idx = dr.targetLogicalId ? currentItems.findIndex(x => x.id === dr.targetLogicalId) : -1;
+    if (idx < 0 && dr.targetPath) idx = currentItems.findIndex(x => x.path === dr.targetPath);
+    if (idx >= 0) {
+      const card = document.querySelector(`#grid .card[data-id='${currentItems[idx].id}']`);
+      selectCard(idx, card, { suppressScrollIntoView: true });
+      if (dr.cardViewportOffset !== null && dr.cardViewportOffset !== undefined) {
+        drillAnchor = { targetId: currentItems[idx].id, off: dr.cardViewportOffset };
+      }
+    } else {
+      currentPage = Math.max(1, Math.min(totalPages, currentPage));
+      drillAnchor = { fallbackRatio: dr.fallbackScrollRatio || 0, fallbackTop: dr.fallbackScrollTop || 0 };
+    }
+  }
   if (isMasonry()) layoutMasonry();
-  keepScrollAfterRender(anchor);
+  keepScrollAfterRender(drillAnchor || anchor);
 }
 // 双击卡片看大图；双击落在勾选框 / 星标 / 发送者 / 模型名上时不算（快速点两下勾选框以前会弹出大图，审查 F7）
 function onCardDblClick(e, idx, el) {
@@ -2636,13 +2946,15 @@ function onCardDblClick(e, idx, el) {
   openCardInLightbox(idx, el);
 }
 
-function selectCard(idx, cardEl) {
+function selectCard(idx, cardEl, opts) {
   if (dropMode) { if (dropSaved) dropSaved.item = currentItems[idx] || null; return; } // 正在看拖进来的图：关大图后再显示这次选中的（审查 B13）
-  selectedItem = currentItems[idx];
+  const nextItem = currentItems[idx];
+  if (activeNativeDrag && (!nextItem || activeNativeDrag.id !== nextItem.id)) cancelNativeDrag('selection-change');
+  selectedItem = nextItem;
   document.querySelectorAll('.card.active').forEach(c => c.classList.remove('active'));
   if (cardEl) cardEl.classList.add('active');
   renderSidePanel(selectedItem);
-  if (cardEl) cardEl.scrollIntoView({ block: 'nearest' });
+  if (cardEl && !(opts && opts.suppressScrollIntoView)) cardEl.scrollIntoView({ block: 'nearest' });
   saveLastState();
   if (lbOpen) lbRender();
 }
@@ -2719,6 +3031,7 @@ function gotoPage(n) {
   if (!(n >= 1)) { $('pageInput').value = String(currentPage); return; }
   n = Math.min(total, Math.max(1, Math.floor(n)));
   if (n === currentPage) { $('pageInput').value = String(currentPage); return; }
+  cancelNativeDrag('page-change');
   currentPage = n; runQuery(); document.querySelector('.gallery-wrap').scrollTop = 0;
 }
 async function jumpToDate() {
@@ -2750,11 +3063,15 @@ async function copyPrompt() {
 // ===== 视图偏好（排序 / 目录过滤）=====
 function restoreSelect(id, val) { const sel = document.getElementById(id); if (val && Array.from(sel.options).some(o => o.value === val)) sel.value = val; }
 function onViewPrefChange() {
+  const v = document.getElementById('sortSelect').value;
+  if (starOnly) libSortStar = v;
+  else if (v && v.indexOf('star_') !== 0) libSortNormal = v;
   lsSet('tf_origin', document.getElementById('originFilter').value);
-  lsSet(starOnly ? 'tf_sort_star' : 'tf_sort', document.getElementById('sortSelect').value);
+  lsSet(starOnly ? 'tf_sort_star' : 'tf_sort', v);
+  saveLastState();
   resetPageAndQuery();
 }
-function toggleFavOnly() { favOnly = !favOnly; lsSet('tf_fav_only', favOnly ? '1' : '0'); renderFavBar(); resetPageAndQuery(); }
+function toggleFavOnly() { favOnly = !favOnly; lsSet('tf_fav_only', favOnly ? '1' : '0'); saveLastState(); renderFavBar(); resetPageAndQuery(); }
 
 // ===== 模型名下拉统计 + 目录计数 =====
 async function loadFacets() {
@@ -2848,11 +3165,17 @@ function renderModelOptions(keep) {
 }
 // 切换来源：模型列表跟着换；原来选的系列在新来源里没有就回到「全部模型」
 function onSourceChange() { renderModelOptions(); resetPageAndQuery(); }
-function setModelFilter(family) {
+function setModelFilter(family, anchorItem) {
   const sel = document.getElementById('modelFilter');
+  if (!isDrillActive('model', prevDrillValues.model) && family && !drillSnapshots.model && !sel.disabled) {
+    captureDrillSnapshot('model', anchorItem);
+  }
   if (sel.disabled) { document.getElementById('sourceFilter').value = 'all'; }
   renderModelOptions(family);
-  sel.value = family; resetPageAndQuery();
+  sel.value = family;
+  prevDrillValues.model = sel.value;
+  pendingDrillExits.model = false;
+  resetPageAndQuery();
 }
 
 function normPath(p) {
@@ -2869,6 +3192,34 @@ function normPath(p) {
 const dragPrep = { timer: 0, card: null, seq: 0 };
 const dragInfoCache = new Map();
 let pageDragging = false;
+let nativeDragSeq = 0;
+let activeNativeDrag = null;
+function getNativeDragHandlers() {
+  if (!window.kokomiDesktop) return { post: null, cancel: null };
+  return {
+    post: window.webkit?.messageHandlers?.kokomiGridDrag || null,
+    cancel: window.webkit?.messageHandlers?.kokomiGridDragCancel || null
+  };
+}
+function postNativeDrag(it, source) {
+  const { post } = getNativeDragHandlers();
+  if (!post || !it || !it.id || it.drop) return false;
+  const seq = ++nativeDragSeq;
+  const pv = Number.isInteger(lastDataVersion) && lastDataVersion >= 0 ? lastDataVersion : 0;
+  activeNativeDrag = { dragSeq: seq, id: it.id, source: source, pageVersion: pv };
+  post.postMessage({ id: it.id, dragSeq: seq, source: source, pageVersion: pv });
+  return true;
+}
+function cancelNativeDrag(reason, opts) {
+  const had = activeNativeDrag;
+  activeNativeDrag = null;
+  const { cancel } = getNativeDragHandlers();
+  if (!cancel || !had) return;
+  const pv = Number.isInteger(lastDataVersion) && lastDataVersion >= 0 ? lastDataVersion : 0;
+  const payload = { dragSeq: had.dragSeq, pageVersion: pv, reason: String(reason || 'cancelled') };
+  if (opts && opts.resetPageVersion) payload.resetPageVersion = true;
+  try { cancel.postMessage(payload); } catch (e) {}
+}
 function cardItem(card) { const id = Number(card && card.dataset.id); return currentItems.find(x => x.id === id) || null; }
 function absUrl(u) { return new URL(u, location.href).href; }
 function guessMimeByName(name) { const n = String(name || '').toLowerCase(); return n.endsWith('.png') ? 'image/png' : (n.endsWith('.webp') ? 'image/webp' : 'image/jpeg'); }
@@ -2926,7 +3277,7 @@ function initDragOut() {
     if (!it) { e.preventDefault(); return; }
     if (nativeDrag) {
       e.preventDefault();
-      nativeDrag.postMessage(it.id);
+      postNativeDrag(it, 'grid');
       return;
     }
     pageDragging = true;
@@ -2942,7 +3293,12 @@ function initDragOut() {
   });
   const side = document.getElementById('sideImg');
   side.addEventListener('dragstart', e => {
-    if (!selectedItem) return;
+    if (!selectedItem) { e.preventDefault(); return; }
+    if (nativeDrag) {
+      e.preventDefault();
+      postNativeDrag(selectedItem, 'side');
+      return;
+    }
     pageDragging = true;
     setDragOutData(e.dataTransfer, selectedItem, true);
   });
@@ -2952,6 +3308,10 @@ function initDragOut() {
   // 拖动中卡片被重绘时原元素收不到 dragend，标记会一直卡着导致「拖出原图」失效（审查 F8）：在文档上兜底复位
   document.addEventListener('dragend', endDrag, true);
   document.addEventListener('mousedown', endDrag, true);
+  if (nativeDrag) {
+    window.addEventListener('pagehide', () => cancelNativeDrag('pagehide'));
+    window.addEventListener('beforeunload', () => cancelNativeDrag('beforeunload'));
+  }
   // 拖到本页自己身上松手时不要让浏览器跳转去打开那张图
   document.addEventListener('dragover', e => { if (pageDragging) { e.preventDefault(); e.dataTransfer.dropEffect = 'none'; } });
   document.addEventListener('drop', e => { if (pageDragging) e.preventDefault(); });
@@ -3256,8 +3616,14 @@ async function loadSources(it) {
 }
 function filterByGroup(id) {
   const sel = document.getElementById('groupFilter');
+  if (!isDrillActive('group', prevDrillValues.group) && id && !drillSnapshots.group) {
+    captureDrillSnapshot('group', selectedItem);
+  }
   if (!Array.from(sel.options).some(o => o.value === id)) { const o = document.createElement('option'); o.value = id; o.text = id; sel.add(o); }
-  sel.value = id; resetPageAndQuery();
+  sel.value = id;
+  prevDrillValues.group = sel.value;
+  pendingDrillExits.group = false;
+  resetPageAndQuery();
 }
 
 // ===== 日期筛选 / 分组 =====
@@ -3275,6 +3641,7 @@ function onDateFilterChange() {
   const v = document.getElementById('dateFilter').value;
   document.getElementById('dateCustom').style.display = v === 'custom' ? 'inline' : 'none';
   lsSet('tf_date', v); lsSet('tf_date_from', document.getElementById('dateFrom').value); lsSet('tf_date_to', document.getElementById('dateTo').value);
+  saveLastState();
   resetPageAndQuery();
 }
 
@@ -3325,15 +3692,27 @@ function updateStarOnlyButton() {
   $('starOnlyText').textContent = `只看星标${n !== null ? ' ' + n : ''}`;
 }
 let starKeepIds = new Set();
-function toggleStarOnly() { starOnly = !starOnly; starKeepIds.clear(); lsSet('tf_star_only', starOnly ? '1' : '0'); updateStarOnlyButton(); applyStarSortMode(); resetPageAndQuery(); }
+function toggleStarOnly() {
+  const curSort = $('sortSelect').value;
+  if (starOnly) libSortStar = curSort;
+  else if (curSort && curSort.indexOf('star_') !== 0) libSortNormal = curSort;
+  starOnly = !starOnly; starKeepIds.clear(); lsSet('tf_star_only', starOnly ? '1' : '0');
+  updateStarOnlyButton(); applyStarSortMode(); saveLastState(); resetPageAndQuery();
+}
 // 只看星标时的排序（v2.7）：多出「最近加星标 / 最早加星标」两项，默认最近加星标；也能选图片本身的新旧或体积。
 // 两种模式各记各的排序：平时 tf_sort，只看星标时 tf_sort_star
 function updateStarSortOptions() { document.querySelectorAll('#sortSelect .star-sort').forEach(o => { o.hidden = !starOnly; o.disabled = !starOnly; }); }
 function applyStarSortMode() {
   updateStarSortOptions();
   const sel = $('sortSelect');
-  if (starOnly) { sel.value = 'star_new'; restoreSelect('sortSelect', lsGet('tf_sort_star') || 'star_new'); }
-  else { sel.value = 'new'; restoreSelect('sortSelect', lsGet('tf_sort') || 'new'); if (sel.value.indexOf('star_') === 0) sel.value = 'new'; }
+  if (starOnly) {
+    sel.value = 'star_new';
+    restoreSelect('sortSelect', (isMac && libSortStar) ? libSortStar : (lsGet('tf_sort_star') || 'star_new'));
+  } else {
+    sel.value = 'new';
+    restoreSelect('sortSelect', (isMac && libSortNormal) ? libSortNormal : (lsGet('tf_sort') || 'new'));
+    if (sel.value.indexOf('star_') === 0) sel.value = 'new';
+  }
 }
 async function setStarred(ids, starred) {
   if (!ids.length) return;
@@ -3680,7 +4059,13 @@ let similarState = null; // { id, name, level }
 function startSimilar(it) {
   if (!it) return;
   if (lbOpen) closeLightbox();
+  const anchorTarget = it.drop ? pickDrillAnchorItem(null) : it;
+  if (!similarState && !drillSnapshots.similar) {
+    captureDrillSnapshot('similar', anchorTarget);
+  }
   similarState = { id: it.id, name: it.name, scope: (similarState && similarState.scope) || 'all', ...similarPrefs() };
+  prevDrillValues.similar = true;
+  pendingDrillExits.similar = false;
   currentPage = 1; clearSelection();
   runQuery({ resetAnchor: true }).then(() => { // 选中「本图」，右边信息栏显示它
     const i = currentItems.findIndex(x => x.is_target);
@@ -3688,7 +4073,24 @@ function startSimilar(it) {
   });
   const g = document.querySelector('.gallery-wrap'); if (g) g.scrollTop = 0;
 }
-function exitSimilar() { if (!similarState) return; similarState = null; currentPage = 1; runQuery({ resetAnchor: true }); }
+function exitSimilar() {
+  if (!similarState) return;
+  similarState = null;
+  prevDrillValues.similar = false;
+  pendingDrillExits.similar = false;
+  const restoreSnap = consumeDrillSnapshot('similar');
+  if (restoreSnap) {
+    currentPage = restoreSnap.fallbackPage;
+    clearSelection();
+    runQuery({
+      resetAnchor: true,
+      jumpId: restoreSnap.targetLogicalId || undefined,
+      drillRestore: restoreSnap
+    });
+    return;
+  }
+  currentPage = 1; runQuery({ resetAnchor: true });
+}
 // 相似度阈值（百分比，默认 90）和「查找已旋转 / 已翻转」（默认勾选）：记在本机浏览器里
 function similarPrefs() {
   const t = parseInt(lsGet('tf_sim_threshold') || '90', 10);
@@ -4152,18 +4554,21 @@ async function qceCancel() {
 }
 
 // ---------- 设置 ----------
+function applyMacQceModalCopy() {
+  $('qceInstallLabel').textContent = 'QCE 安装目录';
+  $('qceDirInput').placeholder = '选择包含 launcher-user.sh 的文件夹';
+  $('qceGroupLabel').textContent = '要更新的群';
+  $('qceAutoCloseLabel').textContent = '更新完自动关闭由检索器启动的 QCE，并恢复本次退出的普通 QQ';
+  $('qceAutoControlLabel').textContent = '实验功能：让检索器自动开关 QCE';
+  $('qceAutoControlHint').textContent = '需要退出桌面 QQ 时会先询问。关闭此功能时，手动启动 QCE 并登录后仍可一键更新。';
+}
 async function openQceSettings() {
   const cfg = await api('/api/config');
   const st = qceStatus || await api('/api/qce/status');
   document.getElementById('qceDirInput').value = cfg.qce_dir || '';
   document.getElementById('qceExportDirInput').value = cfg.qce_export_dir || '';
   if (isMac) {
-    $('qceInstallLabel').textContent = 'QCE 安装目录';
-    $('qceDirInput').placeholder = '选择包含 launcher-user.sh 的文件夹';
-    $('qceGroupLabel').textContent = '要更新的群';
-    $('qceAutoCloseLabel').textContent = '更新完自动关闭由检索器启动的 QCE，并恢复本次退出的普通 QQ';
-    $('qceAutoControlLabel').textContent = '实验功能：让检索器自动开关 QCE';
-    $('qceAutoControlHint').textContent = '需要退出桌面 QQ 时会先询问。关闭此功能时，手动启动 QCE 并登录后仍可一键更新。';
+    applyMacQceModalCopy();
     $('qceModal').querySelector('details').open = !st.configured;
   }
   restoreSelect('qceNewDays', String(typeof st.new_group_days === 'number' ? st.new_group_days : 30));
@@ -4423,9 +4828,14 @@ async function onPresetSelect() {
   $('promptInput').value = p.prompt || ''; restoreSelect('scopeSelect', p.scope || 'pos');
   $('qqInput').value = p.qq || '';
   favOnly = !!p.fav; lsSet('tf_fav_only', favOnly ? '1' : '0');
-  starOnly = !!p.star; lsSet('tf_star_only', starOnly ? '1' : '0'); updateStarOnlyButton(); applyStarSortMode();
+  starOnly = !!p.star; lsSet('tf_star_only', starOnly ? '1' : '0');
+  libSortNormal = (p.sort && p.sort.indexOf('star_') !== 0) ? p.sort : '';
+  libSortStar = (p.sort && p.sort.indexOf('star_') === 0) ? p.sort : '';
+  updateStarOnlyButton(); applyStarSortMode();
   if (p.sort && (starOnly || p.sort.indexOf('star_') !== 0)) { restoreSelect('sortSelect', p.sort); lsSet(starOnly ? 'tf_sort_star' : 'tf_sort', $('sortSelect').value); }
   if (qqLibMode === false) { $('qqInput').value = ''; $('accountFilter').value = ''; $('groupFilter').value = ''; $('originFilter').value = 'all'; favOnly = false; } // 非 QQ 图库：隐藏的条件不套用
+  similarState = null;
+  clearAllDrillSnapshots();
   renderFavBar(); resetPageAndQuery();
   toast(`已套用「${p.name}」`, 'ok', { timeout: 2000 });
 }
