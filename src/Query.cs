@@ -151,11 +151,28 @@ namespace TiefseeFilterApp
             long safeTicks = ClampUtcTicks(fileMtimeUtcTicks);
             DateTime local = new DateTime(safeTicks, DateTimeKind.Utc).ToLocalTime();
             if (local.Year == targetYear && local.Month == targetMonth) return false;
-            int maxDay = DateTime.DaysInMonth(targetYear, targetMonth);
-            int day = Math.Min(local.Day, maxDay);
-            DateTime resolvedLocal = new DateTime(targetYear, targetMonth, day, 0, 0, 0, DateTimeKind.Local).AddTicks(local.TimeOfDay.Ticks);
+            int ymLocal = local.Year * 12 + local.Month;
+            int ymTarget = targetYear * 12 + targetMonth;
+            DateTime resolvedLocal;
+            if (ymLocal > ymTarget)
+            {
+                int maxDay = DateTime.DaysInMonth(targetYear, targetMonth);
+                resolvedLocal = new DateTime(targetYear, targetMonth, maxDay, 23, 59, 59, DateTimeKind.Local);
+            }
+            else
+            {
+                resolvedLocal = new DateTime(targetYear, targetMonth, 1, 0, 0, 0, DateTimeKind.Local);
+            }
             resolvedUtcTicks = resolvedLocal.ToUniversalTime().Ticks;
             return true;
+        }
+
+        private static string TimeSourceOf(ImageRecord r)
+        {
+            if (r != null && IsValidChatTimeTicks(r.chat_time)) return "chat";
+            long qqTicks;
+            if (r != null && TryResolveQqMonthDisplayTicks(r.path, r.mtime, out qqTicks)) return "qq_month";
+            return "mtime";
         }
 
         private static long ResolveDisplayTime(ImageRecord r)
@@ -566,6 +583,7 @@ namespace TiefseeFilterApp
                 { "origin_tag", r.origin_tag }, { "prompt", PromptPreview(r.prompt) }, { "prompt_len", (r.prompt ?? "").Length },
                 { "mtime", r.mtime.ToString() }, { "file_mtime", r.mtime.ToString() }, { "display_time", displayTicks.ToString() }, { "size", r.size },
                 { "date", new DateTime(safeDisplayTicks, DateTimeKind.Utc).ToLocalTime().ToString("yyyy-MM-dd HH:mm") },
+                { "time_source", TimeSourceOf(r) },
                 { "starred", IsRecordStarred(r, starSnap) }
             };
         }
