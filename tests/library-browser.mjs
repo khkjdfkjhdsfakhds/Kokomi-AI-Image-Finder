@@ -1,14 +1,338 @@
 import assert from 'node:assert/strict';
-import { copyFileSync } from 'node:fs';
+import { copyFileSync, readdirSync, unlinkSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { withChrome } from './chrome.mjs';
 
-const [url, home, scrollLibOrSlice, newImageSrc] = process.argv.slice(2);
-const slice = (scrollLibOrSlice === '--qq-privacy' || scrollLibOrSlice === '--multi-account') ? scrollLibOrSlice : '';
+const [url, home, scrollLibOrSlice, newImageSrc, extraArg, arg5, arg6] = process.argv.slice(2);
+const slice = (scrollLibOrSlice === '--qq-privacy' || scrollLibOrSlice === '--multi-account' || scrollLibOrSlice === '--per-library-filters' || scrollLibOrSlice === '--return-position') ? scrollLibOrSlice : '';
 const scrollLib = slice ? '' : scrollLibOrSlice;
 const singleFolderArg = slice === '--multi-account' ? newImageSrc : '';
+const libBArg = slice === '--per-library-filters' ? extraArg : '';
 await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) => {
   await send('Page.navigate', { url });
+  if (slice === '--return-position') {
+    const oriDir = newImageSrc;
+    const targetName = extraArg;
+    const stagedDir = arg5;
+    const otherLib = arg6;
+    await wait('currentItems.length === 24 && !isScanning && document.querySelectorAll("#grid .card").length === 24', 'initial page 1 of 60-image library');
+    // Ensure masonry mode with fixed 3 columns so Page 2 has plenty of vertical scroll room
+    await evaluate(`(() => {
+      document.querySelector('#colsSelect').value = '3';
+      document.querySelector('#colsSelect').dispatchEvent(new Event('change'));
+    })()`);
+    const scrollToTargetOnPage = async (pageNum, name) => {
+      await evaluate(`gotoPage(${pageNum})`);
+      await wait(`currentPage === ${pageNum} && currentItems.some(x => x.name === ${JSON.stringify(name)}) && document.querySelectorAll("#grid .card").length === currentItems.length`, `page ${pageNum} rendered`);
+      await wait(`Array.from(document.querySelectorAll('#grid .card img')).every(img => img.complete)`, 'page images loaded');
+      const pos = await evaluate(`(() => {
+        layoutMasonry();
+        const wrap = document.querySelector('.gallery-wrap');
+        const it = currentItems.find(x => x.name === ${JSON.stringify(name)});
+        if (!it) return null;
+        const el = document.querySelector('#grid .card[data-id="' + it.id + '"]');
+        if (!el) return null;
+        const wt = wrap.getBoundingClientRect().top;
+        const targetOffset = 140;
+        const curTop = el.getBoundingClientRect().top - wt;
+        wrap.scrollTop = Math.max(0, Math.min(wrap.scrollHeight - wrap.clientHeight, wrap.scrollTop + curTop - targetOffset));
+        const afterTop = el.getBoundingClientRect().top - wt;
+        return { id: it.id, off: afterTop, scrollTop: wrap.scrollTop, page: currentPage };
+      })()`);
+      assert.ok(pos && pos.id > 0 && pos.scrollTop > 20, `expected scrolled target on page ${pageNum}: ${JSON.stringify(pos)}`);
+      return pos;
+    };
+    const assertRestored = async (expectedPage, pos, label) => {
+      await wait(`currentPage === ${expectedPage} && selectedItem && selectedItem.id === ${pos.id} && document.querySelector('#grid .card.active[data-id="${pos.id}"]')`, `${label}: page & selection restored`);
+      await wait(`Array.from(document.querySelectorAll('#grid .card img')).every(img => img.complete)`, `${label}: images settled`);
+      await evaluate('layoutMasonry()');
+      const after = await evaluate(`(() => {
+        const wrap = document.querySelector('.gallery-wrap');
+        const el = document.querySelector('#grid .card[data-id="${pos.id}"]');
+        return {
+          page: currentPage,
+          selectedId: selectedItem ? selectedItem.id : null,
+          activeId: Number(document.querySelector('#grid .card.active')?.dataset.id || 0),
+          off: el ? el.getBoundingClientRect().top - wrap.getBoundingClientRect().top : null,
+          scrollTop: wrap.scrollTop
+        };
+      })()`);
+      assert.equal(after.page, expectedPage, `${label}: page`);
+      assert.equal(after.selectedId, pos.id, `${label}: selectedItem`);
+      assert.equal(after.activeId, pos.id, `${label}: active card`);
+      assert.ok(after.off !== null && Math.abs(after.off - pos.off) <= 4, `${label}: viewport offset expected=${pos.off}, actual=${after.off}`);
+    };
+
+    // 1. QQ badge click + clear
+    let pos = await scrollToTargetOnPage(2, targetName);
+    await click(`#grid .card[data-id="${pos.id}"] .qq-badge`);
+    await wait('document.querySelector("#qqInput").value === "900000001" && currentPage === 1', 'QQ badge filtered');
+    await click('#qqInput + .clr-x');
+    await assertRestored(2, pos, 'QQ badge click + clear');
+
+    // 2. QQ A -> QQ B -> clear (consecutive same-dimension switch preserves original entry snapshot)
+    pos = await scrollToTargetOnPage(2, targetName);
+    await click(`#grid .card[data-id="${pos.id}"] .qq-badge`);
+    await wait('document.querySelector("#qqInput").value === "900000001" && currentPage === 1', 'QQ A filtered');
+    await evaluate(`(() => {
+      const inp = document.querySelector('#qqInput');
+      inp.value = '900000002';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await wait('document.querySelector("#qqInput").value === "900000002" && currentItems.length === 20', 'QQ B filtered');
+    await click('#qqInput + .clr-x');
+    await assertRestored(2, pos, 'QQ A -> QQ B -> clear');
+
+    // 3. Model filter + clear
+    pos = await scrollToTargetOnPage(2, targetName);
+    await click(`#grid .card[data-id="${pos.id}"] .card-model`);
+    await wait('document.querySelector("#modelFilter").value !== "" && currentPage === 1', 'Model filtered');
+    await evaluate(`(() => {
+      const m = document.querySelector('#modelFilter');
+      m.value = '';
+      m.dispatchEvent(new Event('change'));
+    })()`);
+    await assertRestored(2, pos, 'Model filter + clear');
+
+    // 4. Group filter + clear
+    await scrollToTargetOnPage(2, targetName);
+    await click(`#grid .card[data-id="${pos.id}"]`);
+    pos = await scrollToTargetOnPage(2, targetName);
+    await evaluate(`(() => {
+      const g = document.querySelector('#groupFilter');
+      g.value = '800000001';
+      g.dispatchEvent(new Event('change'));
+    })()`);
+    await wait('document.querySelector("#groupFilter").value === "800000001" && currentItems.length > 0 && currentPage === 1', 'Group filtered');
+    await evaluate(`(() => {
+      const g = document.querySelector('#groupFilter');
+      g.value = '';
+      g.dispatchEvent(new Event('change'));
+    })()`);
+    await assertRestored(2, pos, 'Group filter + clear');
+
+    // 5. Similar search + exit
+    await scrollToTargetOnPage(2, targetName);
+    await click(`#grid .card[data-id="${pos.id}"]`);
+    pos = await scrollToTargetOnPage(2, targetName);
+    await evaluate('startSimilar(selectedItem)');
+    await wait('!!similarState && !!document.querySelector("#similarBar .sb-exit") && currentPage === 1', 'Similar search active');
+    await click('#similarBar .sb-exit');
+    await assertRestored(2, pos, 'Similar search + exit');
+
+    // 6. Background new-image insertion during drill shifts target from Page 2 to Page 3, jump_id finds Page 3!
+    pos = await scrollToTargetOnPage(2, targetName);
+    const verBeforeInsert = await evaluate('lastDataVersion');
+    await click(`#grid .card[data-id="${pos.id}"] .qq-badge`);
+    await wait('document.querySelector("#qqInput").value === "900000001" && currentPage === 1', 'QQ filtered before live insert');
+    const stagedFiles = readdirSync(stagedDir).filter(f => f.endsWith('.png'));
+    const nowSec = Date.now() / 1000 + 600;
+    for (let j = 0; j < stagedFiles.length; j++) {
+      const dest = join(oriDir, stagedFiles[j]);
+      copyFileSync(join(stagedDir, stagedFiles[j]), dest);
+      utimesSync(dest, nowSec + j, nowSec + j);
+    }
+    await wait(`lastDataVersion > ${verBeforeInsert} && lastSourceStats.all >= 85`, 'watcher ingested 25 new images during drill');
+    await click('#qqInput + .clr-x');
+    await assertRestored(3, pos, 'Live insert shifts target to Page 3 and restores offset');
+
+    // 7. Deleted-card clamped fallback: drill from Page 4 (last page), delete all Page 4 items, exit clamps to Page 3 + proportional scroll
+    const totalPagesNow = await evaluate('totalPagesNow()');
+    assert.equal(totalPagesNow, 4, '85 items at 24/page = 4 pages');
+    await evaluate(`gotoPage(4)`);
+    await wait('currentPage === 4 && currentItems.length === 13', 'Page 4 rendered');
+    const page4Items = await evaluate('currentItems.map(x => ({ id: x.id, path: x.path, qq: x.sender_qq }))');
+    const p4Target = page4Items.find(x => x.qq) || page4Items[4];
+    const p4Anchor = await evaluate(`(() => {
+      layoutMasonry();
+      const wrap = document.querySelector('.gallery-wrap');
+      const maxS = Math.max(0, wrap.scrollHeight - wrap.clientHeight);
+      wrap.scrollTop = Math.round(maxS * 0.5);
+      return { scrollTop: wrap.scrollTop, maxS, ratio: maxS > 0 ? wrap.scrollTop / maxS : 0 };
+    })()`);
+    assert.ok(p4Anchor.scrollTop > 10, 'Page 4 scrolled before drill');
+    await click(`#grid .card[data-id="${p4Target.id}"] .qq-badge`);
+    await wait('document.querySelector("#qqInput").value !== "" && currentPage === 1', 'drilled from Page 4');
+    const verBeforeDelete = await evaluate('lastDataVersion');
+    for (const item of page4Items) unlinkSync(item.path);
+    await wait(`lastDataVersion > ${verBeforeDelete} && lastSourceStats.all === 72`, 'watcher removed deleted Page 4 items');
+    await click('#qqInput + .clr-x');
+    await wait('document.querySelector("#qqInput").value === "" && currentPage === 3 && totalPagesNow() === 3', 'clamped back to Page 3 after Page 4 disappeared');
+    const p3After = await evaluate(`(() => {
+      const wrap = document.querySelector('.gallery-wrap');
+      const maxS = Math.max(0, wrap.scrollHeight - wrap.clientHeight);
+      return { scrollTop: wrap.scrollTop, maxS, selected: selectedItem };
+    })()`);
+    assert.equal(p3After.selected, null, 'deleted card must not stay selected');
+    assert.ok(p3After.scrollTop > 10 && Math.abs((p3After.scrollTop / Math.max(1, p3After.maxS)) - p4Anchor.ratio) <= 0.15,
+      `proportional fallback scroll expected ratio ~${p4Anchor.ratio}, got ${JSON.stringify(p3After)}`);
+
+    // 8. User wheel cancels anchor adjustment + snapshots cleared on Reset / Preset / Library switch
+    pos = await scrollToTargetOnPage(3, targetName);
+    await click(`#grid .card[data-id="${pos.id}"] .card-model`);
+    await wait('document.querySelector("#modelFilter").value !== "" && currentPage === 1', 'model drill for wheel cancel');
+    await evaluate(`(() => {
+      const m = document.querySelector('#modelFilter');
+      m.value = '';
+      m.dispatchEvent(new Event('change'));
+    })()`);
+    await wait(`currentPage === 3 && selectedItem && selectedItem.id === ${pos.id}`, 'returned to Page 3');
+    await evaluate(`(() => {
+      const wrap = document.querySelector('.gallery-wrap');
+      wrap.dispatchEvent(new WheelEvent('wheel', { deltaY: -80, bubbles: true }));
+      wrap.scrollTop = 12;
+      layoutMasonry();
+    })()`);
+    await new Promise(r => setTimeout(r, 350));
+    assert.equal(await evaluate('document.querySelector(".gallery-wrap").scrollTop'), 12,
+      'user wheel must immediately cancel masonry anchor re-adjustment');
+
+    // Explicit snapshot clear checks: Reset button, Preset apply, Library switch
+    await click(`#grid .card[data-id="${pos.id}"] .qq-badge`);
+    await wait('document.querySelector("#qqInput").value !== ""');
+    await click('button[onclick="resetFilters()"]');
+    await wait('document.querySelector("#qqInput").value === "" && currentPage === 1', 'global reset goes to Page 1 without restoring drill snapshot');
+
+    // Preset apply clears snapshots
+    await evaluate(`(() => {
+      const inp = document.querySelector('#promptInput'); inp.value = 'prompt_'; inp.dispatchEvent(new Event('input'));
+    })()`);
+    await wait('currentItems.length > 0 && document.querySelector("#promptInput").value === "prompt_"');
+    await evaluate(`(() => { const s = document.querySelector('#presetSelect'); s.value = '__save'; s.dispatchEvent(new Event('change')); })()`);
+    await wait('!!document.querySelector("#choiceBody input[data-fid=name]")');
+    await evaluate(`document.querySelector('#choiceBody input[data-fid=name]').value = '测试返回预设'`);
+    await click('#choiceFoot button.primary');
+    await wait('document.querySelector("#presetSelect").textContent.includes("测试返回预设")');
+    await click('#promptInput + .clr-x');
+    await wait('document.querySelector("#promptInput").value === "" && totalMatched === 72');
+    pos = await scrollToTargetOnPage(3, targetName);
+    await click(`#grid .card[data-id="${pos.id}"] .qq-badge`);
+    await wait('document.querySelector("#qqInput").value !== ""');
+    await evaluate(`(() => { const s = document.querySelector('#presetSelect'); s.value = '0'; s.dispatchEvent(new Event('change')); })()`);
+    await wait('document.querySelector("#promptInput").value === "prompt_" && currentPage === 1');
+    await click('#qqInput + .clr-x');
+    await wait('document.querySelector("#qqInput").value === "" && totalMatched === 47 && currentPage === 1', 'preset apply cleared qq snapshot so clearing qq stays on Page 1');
+
+    // Library switch clears snapshots
+    await click('#promptInput + .clr-x');
+    await wait('document.querySelector("#promptInput").value === "" && totalMatched === 72');
+    pos = await scrollToTargetOnPage(3, targetName);
+    await click(`#grid .card[data-id="${pos.id}"] .qq-badge`);
+    await wait('document.querySelector("#qqInput").value !== ""');
+    await click('#ffTrigger');
+    await click(`.ff-item[title=${JSON.stringify(otherLib)}]`);
+    await wait('!isScanning && document.querySelector("#folderInput").value === ' + JSON.stringify(otherLib));
+    await click('#ffTrigger');
+    await click(`.ff-item[title=${JSON.stringify(oriDir.replace(/\/[^/]+\/Ori$/, ""))}]`);
+    await wait('!isScanning && document.querySelector("#folderInput").value.endsWith("nt_data/Pic") && document.querySelector("#qqInput").value !== ""', 'switched back to first library with qq filter retained');
+    await click('#qqInput + .clr-x');
+    await wait('document.querySelector("#qqInput").value === "" && currentPage === 1', 'library switch cleared qq drill snapshot so clearing qq stays on Page 1');
+
+    console.log('PASS Chrome drill-return position state machine across all 4 dimensions, live insert, clamped fallback, wheel cancel, and resets');
+    return;
+  }
+  if (slice === '--per-library-filters') {
+    await wait('currentItems.length === 4 && !isScanning && document.querySelector("#originFilter") && getComputedStyle(document.querySelector("#originFilter")).display !== "none"', 'initial QQ library A loaded');
+    // Set Library A non-star sort first, then enable starOnly (should remember non-star sort too) + origin + date + selection
+    await evaluate(`(() => {
+      const s = document.querySelector('#sortSelect');
+      s.value = 'size_asc';
+      s.dispatchEvent(new Event('change'));
+    })()`);
+    await wait('document.querySelector("#sortSelect").value === "size_asc"');
+    await evaluate(`(() => {
+      const o = document.querySelector('#originFilter');
+      o.value = 'ori';
+      o.dispatchEvent(new Event('change'));
+      const d = document.querySelector('#dateFilter');
+      d.value = '2';
+      d.dispatchEvent(new Event('change'));
+    })()`);
+    await wait('currentItems.length === 2 && currentItems.every(it => it.origin_tag === "ori")', 'Library A origin + recent 3 days filtered');
+    await click('#btnStarOnly');
+    await wait('starOnly === true && document.querySelector("#btnStarOnly").classList.contains("active") && document.querySelector("#sortSelect").value === "star_new" && currentItems.length === 2', 'Library A starOnly enabled');
+    const targetCardId = await evaluate('currentItems.find(it => it.name.startsWith("a2222")).id');
+    await click(`#grid .card[data-id="${targetCardId}"]`);
+    await wait('document.querySelector("#sideTitle").textContent === "a2222222222222222222222222222222.png"', 'Library A card selected');
+
+    // Switch to Library B and set distinct global-polluting filters
+    await click('#ffTrigger');
+    await click(`.ff-item[title=${JSON.stringify(libBArg)}]`);
+    await wait('currentItems.length === 2 && !isScanning && document.querySelector("#folderInput").value === ' + JSON.stringify(libBArg), 'switched to QQ library B');
+    await evaluate(`(() => {
+      const o = document.querySelector('#originFilter');
+      o.value = 'thumb';
+      o.dispatchEvent(new Event('change'));
+      const d = document.querySelector('#dateFilter');
+      d.value = '6';
+      d.dispatchEvent(new Event('change'));
+      const s = document.querySelector('#sortSelect');
+      s.value = 'size_desc';
+      s.dispatchEvent(new Event('change'));
+    })()`);
+    await wait('currentItems.length === 1 && currentItems[0].origin_tag === "thumb" && document.querySelector("#sortSelect").value === "size_desc"', 'Library B distinct filters active');
+
+    // Switch back to Library A, then force a real Page.reload()
+    await click('#ffTrigger');
+    await click(`.ff-item[title=${JSON.stringify(newImageSrc)}]`);
+    await wait('!isScanning && document.querySelector("#folderInput").value === ' + JSON.stringify(newImageSrc) + ' && document.querySelector("#sideTitle").textContent === "a2222222222222222222222222222222.png"', 'switched back to Library A');
+
+    await send('Page.reload');
+    await wait('!isScanning && typeof currentItems !== "undefined" && document.querySelectorAll("#grid .card").length === 2 && document.querySelector("#sideTitle")?.textContent === "a2222222222222222222222222222222.png"', 'Library A reloaded');
+    const retained = await evaluate(`({
+      origin: document.querySelector('#originFilter').value,
+      date: document.querySelector('#dateFilter').value,
+      sort: document.querySelector('#sortSelect').value,
+      starOnly: document.querySelector('#btnStarOnly').classList.contains('active'),
+      sideTitle: document.querySelector('#sideTitle').textContent,
+      names: currentItems.map(it => it.name)
+    })`);
+    assert.equal(retained.origin, 'ori', 'originFilter retained after Page.reload');
+    assert.equal(retained.date, '2', 'dateFilter retained after Page.reload');
+    assert.equal(retained.starOnly, true, 'starOnly retained after Page.reload');
+    assert.equal(retained.sort, 'star_new', 'star sort retained after Page.reload');
+    assert.equal(retained.sideTitle, 'a2222222222222222222222222222222.png', 'selected card retained after Page.reload');
+    assert.deepEqual(retained.names.slice().sort(), [
+      'a1111111111111111111111111111111.png',
+      'a2222222222222222222222222222222.png'
+    ]);
+
+    // Turning starOnly off must restore Library A's non-star sort ('size_asc'), not Library B's ('size_desc')
+    await click('#btnStarOnly');
+    await wait('starOnly === false && !document.querySelector("#btnStarOnly").classList.contains("active")', 'starOnly toggled off');
+    assert.equal(await evaluate('document.querySelector("#sortSelect").value'), 'size_asc',
+      'applyStarSortMode must preserve per-library non-star sort instead of falling back to Library B global tf_sort');
+
+    // Verify macOS copy has no Windows-specific UI residue (while offline banner / modals are inspected)
+    const macUiCopy = await evaluate(`(() => {
+      setConnState(false);
+      const out = {
+        btnTiefseeTitle: document.querySelector('#btnTiefsee')?.title || '',
+        btnTiefseeText: document.querySelector('#btnTiefsee')?.textContent || '',
+        sideOpenTitle: document.querySelector('#sideDdOpen .split-main')?.title || '',
+        sideOpenPopTitles: Array.from(document.querySelectorAll('#sideDdOpen .side-pop button')).map(b => b.title + '|' + b.textContent).join(' ; '),
+        lbExternalTitle: document.querySelector('#lbExternal')?.title || '',
+        lbExternalText: document.querySelector('#lbExternal')?.textContent || '',
+        qceGuideTitle: document.querySelector('button[onclick*="openGuide(\\'qce\\')"]')?.title || '',
+        qceModalText: document.querySelector('#qceModal')?.textContent || '',
+        qceDirPlaceholder: document.querySelector('#qceDirInput')?.placeholder || '',
+        helpHtml: document.querySelector('#helpModal')?.innerHTML || '',
+        helpText: document.querySelector('#helpModal')?.textContent || '',
+        bannerText: document.querySelector('#appBanners')?.textContent || '',
+        selTip: document.querySelector('.sel-tip')?.textContent || ''
+      };
+      setConnState(true);
+      return out;
+    })()`);
+    for (const [k, v] of Object.entries(macUiCopy)) {
+      assert.doesNotMatch(v, /Windows|Tiefsee\.exe|Tiefsee4|开始菜单|资源管理器|napiLoader\.bat|launcher\.bat|D:\\\\QCE|两个版本有什么区别/, `macOS copy leakage in ${k}: ${v}`);
+    }
+    assert.doesNotMatch(macUiCopy.helpText, /\bCtrl\b/, 'helpModal must show ⌘ instead of Ctrl on macOS');
+    assert.match(macUiCopy.helpHtml, /khkjdfkjhdsfakhds\/Kokomi-AI-Image-Finder/, 'helpModal must link to macOS fork repository');
+    assert.doesNotMatch(macUiCopy.bannerText, /开始菜单/, 'offline banner must not tell macOS users to open Start Menu');
+    console.log('PASS Chrome per-library filter retention across switch, Page.reload, and macOS copy cleanup');
+    return;
+  }
   if (slice === '--multi-account') {
     await wait('document.querySelectorAll("#grid .card").length === 1 && currentItems[0].name === "single_only.png"', 'initial single folder');
     await evaluate('openGuide("qq")');

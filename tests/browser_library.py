@@ -1,12 +1,13 @@
 """Launch the library-state regression in an isolated Chrome profile."""
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
-from host import backend, wait_for
-from images import scan
+from host import backend, request, wait_for
+from images import picture, scan
 from library import make_libraries, png
 from qq import FULL_DISK_ACCESS_PANE, qq_discovery_backend, qq_pic, unreadable_qq_directory
 
@@ -76,12 +77,177 @@ def test_multi_account_browser(binary):
                             url, str(home), "--multi-account", str(single)], timeout=75, check=True)
 
 
+def test_per_library_filters(binary):
+    if os.environ.get("KOKOMI_SKIP_BROWSER") == "1":
+        print("SKIP per-library filter retention check (no local Chromium executable)")
+        return
+    from datetime import datetime, timedelta
+    with tempfile.TemporaryDirectory(prefix="kokomi-lib-filters-") as temp:
+        home = Path(temp).resolve()
+        qq_base = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ"
+        now = datetime.now()
+        # Use a safe day inside current month or previous month; if day < 12, use now for recent and 12 days ago in prev month?
+        # Wait: Ori/Thumb inside a YYYY-MM folder resolves display_time using YYYY-MM + day from file mtime (clamped to month).
+        # To ensure 'dateFilter=2' (last 3 days) reliably separates today from >10 days ago regardless of day-of-month,
+        # place today's files in current YYYY-MM and old file in a past YYYY-MM folder!
+        cur_month = now.strftime("%Y-%m")
+        old_month = (now.replace(day=1) - timedelta(days=35)).strftime("%Y-%m")
+        pic_a = qq_base / "nt_qq_testacct01/nt_data/Pic"
+        pic_b = qq_base / "nt_qq_testacct02/nt_data/Pic"
+        (pic_a / cur_month / "Ori").mkdir(parents=True)
+        (pic_a / cur_month / "Thumb").mkdir(parents=True)
+        (pic_a / old_month / "Ori").mkdir(parents=True)
+        (pic_b / cur_month / "Ori").mkdir(parents=True)
+        (pic_b / cur_month / "Thumb").mkdir(parents=True)
+
+        a1 = pic_a / cur_month / "Ori/a1111111111111111111111111111111.png"
+        a2 = pic_a / cur_month / "Ori/a2222222222222222222222222222222.png"
+        a3 = pic_a / old_month / "Ori/a3333333333333333333333333333333.png"
+        a4 = pic_a / cur_month / "Thumb/a4444444444444444444444444444444_720.png"
+        png(a1, {"Software": "NovelAI", "Description": "alpha one"})
+        png(a2, {"Software": "NovelAI", "Description": "alpha two", "Unused": "x" * 200})
+        png(a3, {"Software": "NovelAI", "Description": "alpha old", "Unused": "x" * 400})
+        png(a4, {"Software": "NovelAI", "Description": "alpha thumb"})
+
+        b1 = pic_b / cur_month / "Ori/b1111111111111111111111111111111.png"
+        b2 = pic_b / cur_month / "Thumb/b2222222222222222222222222222222_720.png"
+        png(b1, {"Software": "NovelAI", "Description": "beta ori"})
+        png(b2, {"Software": "NovelAI", "Description": "beta thumb"})
+
+        now_ts = now.timestamp()
+        old_ts = (now - timedelta(days=40)).timestamp()
+        for p in (a1, a2, a4, b1, b2):
+            os.utime(p, (now_ts, now_ts))
+        os.utime(a3, (old_ts, old_ts))
+
+        data = home / "state"
+        with backend(binary, home, data) as (_, url, _):
+            assert scan(url, pic_b)
+            recs_a = scan(url, pic_a)
+            assert request(url, "/api/star", {"ids": [
+                recs_a["a1111111111111111111111111111111.png"]["id"],
+                recs_a["a2222222222222222222222222222222.png"]["id"],
+                recs_a["a3333333333333333333333333333333.png"]["id"],
+            ]})["ok"]
+            subprocess.run(["node", str(Path(__file__).with_name("library-browser.mjs")),
+                            url, str(home), "--per-library-filters", str(pic_a.resolve()), str(pic_b.resolve())],
+                           timeout=75, check=True)
+
+
+def test_return_position(binary):
+    if os.environ.get("KOKOMI_SKIP_BROWSER") == "1":
+        print("SKIP filter-return position check (no local Chromium executable)")
+        return
+    import hashlib
+    from datetime import datetime, timedelta
+    from PIL import Image
+    from PIL.PngImagePlugin import PngInfo
+    with tempfile.TemporaryDirectory(prefix="kokomi-return-pos-") as temp:
+        home = Path(temp).resolve()
+        qq_base = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ"
+        pic = qq_base / "nt_qq_testacct03/nt_data/Pic"
+        other_lib = home / "辅助切换库"
+        other_lib.mkdir(parents=True)
+        png(other_lib / "other.png", {"Software": "NovelAI", "Description": "other"})
+
+        now = datetime.now()
+        cur_month = now.strftime("%Y-%m")
+        ori_dir = pic / cur_month / "Ori"
+        ori_dir.mkdir(parents=True)
+
+        # Create 50 images with varied aspect ratios for masonry + distinct models + QCE sender/group metadata
+        qce_dir = home / "qce_exports"
+        qce_dir.mkdir()
+        msgs_g1 = []
+        msgs_g2 = []
+        base_pic = picture()
+        base_ts = (now - timedelta(hours=30)).timestamp()
+
+        for i in range(60):
+            md5 = hashlib.md5(f"retpos-{i}".encode()).hexdigest()
+            img_path = ori_dir / f"{md5}.png"
+            w, h = (260, 260) if i % 3 == 0 else ((260, 380) if i % 3 == 1 else (360, 240))
+            if i in (21, 22):
+                # Visually identical content for similarity search test
+                im = base_pic.resize((256, 256))
+            else:
+                im = Image.new("RGB", (w, h), ((i * 37) % 255, (i * 73) % 255, (i * 113) % 255))
+            info = PngInfo()
+            src_model = "nai-diffusion-4-5-full" if i % 2 == 0 else "nai-diffusion-3"
+            meta = {"Software": "NovelAI", "Source": src_model, "Description": f"prompt_{i}", "Comment": json.dumps({"prompt": f"prompt_{i}"})}
+            for k, v in meta.items():
+                info.add_itxt(k, v)
+            im.save(img_path, pnginfo=info)
+            ts = base_ts + i * 60  # newest is i=59 (index 0); i=21 is index 38 (row 4 of Page 2 when pageSize=24, cols=3)
+            os.utime(img_path, (ts, ts))
+            msg_ts = int(ts)
+            if i < 40:
+                msgs_g1.append({
+                    "id": f"m1-{i}", "timestamp": msg_ts,
+                    "sender": {"uin": "900000001", "nickname": "SenderA"},
+                    "content": {"elements": [{"type": "image", "data": {"md5": md5, "filename": f"{md5}.png"}}]}
+                })
+            else:
+                msgs_g2.append({
+                    "id": f"m2-{i}", "timestamp": msg_ts,
+                    "sender": {"uin": "900000002", "nickname": "SenderB"},
+                    "content": {"elements": [{"type": "image", "data": {"md5": md5, "filename": f"{md5}.png"}}]}
+                })
+
+        (qce_dir / "g1.json").write_text(json.dumps({
+            "chatInfo": {"type": "group", "peerUid": "800000001", "name": "GroupAlpha"},
+            "messages": msgs_g1
+        }), encoding="utf-8")
+        (qce_dir / "g2.json").write_text(json.dumps({
+            "chatInfo": {"type": "group", "peerUid": "800000002", "name": "GroupBeta"},
+            "messages": msgs_g2
+        }), encoding="utf-8")
+        qce_old_ts = (now - timedelta(seconds=15)).timestamp()
+        os.utime(qce_dir / "g1.json", (qce_old_ts, qce_old_ts))
+        os.utime(qce_dir / "g2.json", (qce_old_ts, qce_old_ts))
+
+        # Stage 25 newer images for live background insertion test
+        staged_dir = home / "staged_new"
+        staged_dir.mkdir()
+        for j in range(25):
+            md5 = hashlib.md5(f"staged-{j}".encode()).hexdigest()
+            p = staged_dir / f"{md5}.png"
+            png(p, {"Software": "NovelAI", "Source": "nai-diffusion-4-5-full", "Description": f"staged_{j}"})
+            future_ts = (now + timedelta(minutes=10 + j)).timestamp()
+            os.utime(p, (future_ts, future_ts))
+
+        data = home / "state"
+        data.mkdir()
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "qce_export_dir": str(qce_dir),
+            "page_size": 24, "sim_index": True
+        }))
+        with backend(binary, home, data) as (_, url, _):
+            sync_res = request(url, "/api/sync_qce_now", {})
+            assert sync_res.get("files") == 2, sync_res
+            assert request(url, "/api/sync_health")["images"] == 60
+            scan(url, other_lib)
+            scan(url, pic)
+            # Wait for similarity hashes so startSimilar returns results
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and st.get("sim_total", 0) >= 60 and st.get("sim_done", 0) >= 60, seconds=25)
+            target_md5 = hashlib.md5(b"retpos-21").hexdigest()
+            subprocess.run(["node", str(Path(__file__).with_name("library-browser.mjs")),
+                            url, str(home), "--return-position", str(ori_dir), f"{target_md5}.png", str(staged_dir), str(other_lib.resolve())],
+                           timeout=110, check=True)
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     if sys.argv[2:] == ["--qq-privacy"]:
         test_qq_privacy(binary)
+    elif sys.argv[2:] == ["--per-library-filters"]:
+        test_per_library_filters(binary)
+    elif sys.argv[2:] == ["--return-position"]:
+        test_return_position(binary)
     else:
         if os.environ.get("KOKOMI_SKIP_BROWSER") != "1":
             test_qq_privacy(binary)
             test_multi_account_browser(binary)
+            test_per_library_filters(binary)
+            test_return_position(binary)
         test(binary)
