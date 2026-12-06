@@ -5,7 +5,9 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace TiefseeFilterApp;
 
@@ -15,8 +17,44 @@ internal static partial class Program
     private const string MacLibSystem = "/usr/lib/libSystem.B.dylib";
     private const int MacBsdInfoFlavor = 3, MacBsdInfoSize = 136, MacProcessZombie = 5;
     private static readonly object MacQceControlLock = new();
+    private static readonly object MacLauncherLock = new();
     private static MacProcess _macQceLauncher;
     private static string _macQceLaunchDir = "", _macQqToRestore = "";
+    private static int _macLauncherSeq;
+    private static bool _macLauncherExited;
+    private static int _macLauncherExitCode;
+    private static bool _macLauncherNeedQr;
+    private static string _macLauncherQrPath = "", _macLauncherQrUrl = "", _macLauncherError = "", _macLauncherHint = "";
+    private static int _macDetectedBridgePort;
+
+    private static readonly Regex AnsiEscapeRe = new(@"\x1B\[[0-9;?]*[ -/]*[@-~]", RegexOptions.Compiled);
+    private static readonly Regex BridgePortRe = new(@"(?:bridge\s+ready\s+on\s+port\s+|NapCat\s+bridge:\s*https?://(?:127\.0\.0\.1|localhost):)(\d{2,5})", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex UrlExtractRe = new(@"(https?://[^\s""'<>]+)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex QrPngPathRe = new(@"([/~][^\s""'<>]+?\.png)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    internal sealed record MacLauncherTelemetry(
+        int Seq, bool Exited, int ExitCode, bool NeedQr,
+        string QrPath, string QrUrl, string Error, string Hint, int BridgePort);
+
+    internal static MacLauncherTelemetry GetMacLauncherTelemetry()
+    {
+        lock (MacLauncherLock)
+        {
+            return new MacLauncherTelemetry(
+                _macLauncherSeq, _macLauncherExited, _macLauncherExitCode,
+                _macLauncherNeedQr, _macLauncherQrPath, _macLauncherQrUrl,
+                _macLauncherError, _macLauncherHint, _macDetectedBridgePort);
+        }
+    }
+
+    internal static void ClearMacLauncherQrOnReady()
+    {
+        lock (MacLauncherLock)
+        {
+            _macLauncherNeedQr = false;
+            _macLauncherError = "";
+        }
+    }
 
     // Darwin's struct proc_bsdinfo (sys/proc_info.h, arm64).
     [StructLayout(LayoutKind.Explicit, Size = 136)]
@@ -57,6 +95,61 @@ internal static partial class Program
     [DllImport(MacLibSystem, EntryPoint = "getxattr", SetLastError = true)]
     private static extern nint MacReadXattr(string path, string name, IntPtr value, nuint size, uint position, int options);
 
+    [DllImport(MacLibSystem, EntryPoint = "sysctl", SetLastError = true)]
+    private static extern int MacSysctl([In] int[] name, uint namelen, [Out] byte[] oldp, ref nuint oldlenp, IntPtr newp, nuint newlen);
+
+    private static List<string> ReadMacProcessArgs(int pid)
+    {
+        var args = new List<string>();
+        if (pid <= 1) return args;
+        try
+        {
+            int[] mib = new[] { 1 /* CTL_KERN */, 49 /* KERN_PROCARGS2 */, pid };
+            nuint len = 0;
+            if (MacSysctl(mib, 3, null, ref len, IntPtr.Zero, 0) != 0 || len < 4 || len > 262144)
+                return args;
+            nuint alloc = Math.Min((nuint)262144, len + 1024);
+            var buf = new byte[alloc];
+            len = alloc;
+            if (MacSysctl(mib, 3, buf, ref len, IntPtr.Zero, 0) != 0 || len < 4)
+                return args;
+            int total = (int)Math.Min(len, (nuint)buf.Length);
+            int argc = BitConverter.ToInt32(buf, 0);
+            if (argc < 0 || argc > 4096) return args;
+            int idx = Array.IndexOf<byte>(buf, 0, 4, total - 4);
+            if (idx < 0) return args;
+            string execPath = Encoding.UTF8.GetString(buf, 4, idx - 4);
+            if (!string.IsNullOrEmpty(execPath)) args.Add(execPath);
+            int pos = idx;
+            while (pos < total && buf[pos] == 0) pos++;
+            for (int i = 0; i < argc && pos < total; i++)
+            {
+                int nxt = Array.IndexOf<byte>(buf, 0, pos, total - pos);
+                if (nxt < 0) break;
+                string item = Encoding.UTF8.GetString(buf, pos, nxt - pos);
+                if (!string.IsNullOrEmpty(item)) args.Add(item);
+                pos = nxt + 1;
+            }
+        }
+        catch { }
+        return args;
+    }
+
+    private static bool IsMacProcessScopedToDir(MacProcess proc, string dir)
+    {
+        if (proc == null || string.IsNullOrEmpty(dir)) return false;
+        if (Within(proc.Executable, dir)) return true;
+        string prefix = dir + Path.DirectorySeparatorChar;
+        foreach (string arg in ReadMacProcessArgs(proc.Pid))
+        {
+            if (arg.Equals(dir, StringComparison.Ordinal) ||
+                arg.StartsWith(prefix, StringComparison.Ordinal) ||
+                arg.Contains(prefix, StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+
     private static MacProcess InspectMacProcess(int pid)
     {
         if (pid <= 1 || pid == Environment.ProcessId ||
@@ -93,7 +186,7 @@ internal static partial class Program
                 {
                     if (!int.TryParse(line, out int pid)) continue;
                     var proc = InspectMacProcess(pid);
-                    if (proc != null && Within(proc.Executable, root)) verified[pid] = proc;
+                    if (proc != null && (Within(proc.Executable, root) || IsMacProcessScopedToDir(proc, root))) verified[pid] = proc;
                 }
             }
             catch (IOException) { }
@@ -116,7 +209,8 @@ internal static partial class Program
                     foreach (int child in children.Take(count))
                     {
                         var proc = InspectMacProcess(child);
-                        if (proc == null || proc.Parent != parent.Pid || !Within(proc.Executable, root) ||
+                        if (proc == null || proc.Parent != parent.Pid ||
+                            (!Within(proc.Executable, root) && !IsMacProcessScopedToDir(proc, root)) ||
                             !verified.TryAdd(proc.Pid, proc)) continue;
                         pending.Enqueue(proc);
                     }
@@ -137,9 +231,45 @@ internal static partial class Program
             (proc.Executable == launcher.Executable || IsQceRuntime(proc.Executable, dir) ||
              proc.Executable is "/bin/sh" or "/bin/bash" or "/bin/zsh");
 
+    private static HashSet<int> CollectLauncherDescendantPids(List<MacProcess> snapshot, string dir)
+    {
+        var result = new HashSet<int>();
+        if (!(_macQceLauncher is { } launcher) || _macQceLaunchDir != dir) return result;
+        var rootProc = snapshot.FirstOrDefault(p => launcher.SameInstance(p));
+        if (rootProc == null) return result;
+        var byParent = snapshot.GroupBy(p => p.Parent).ToDictionary(g => g.Key, g => g.ToList());
+        var queue = new Queue<MacProcess>();
+        queue.Enqueue(rootProc);
+        result.Add(rootProc.Pid);
+        while (queue.Count > 0 && result.Count < 256)
+        {
+            var cur = queue.Dequeue();
+            if (!byParent.TryGetValue(cur.Pid, out var children)) continue;
+            foreach (var child in children)
+            {
+                if ((child.Seconds, child.Microseconds).CompareTo((cur.Seconds, cur.Microseconds)) >= 0 && result.Add(child.Pid))
+                    queue.Enqueue(child);
+            }
+        }
+        return result;
+    }
+
+    private static bool IsQceNodeProcess(MacProcess proc, string dir, HashSet<int> launcherDescendants)
+    {
+        if (proc == null || string.IsNullOrEmpty(dir)) return false;
+        string name = Path.GetFileName(proc.Executable);
+        if (!string.Equals(name, "node", StringComparison.OrdinalIgnoreCase)) return false;
+        return Within(proc.Executable, dir) || IsMacProcessScopedToDir(proc, dir) || launcherDescendants.Contains(proc.Pid);
+    }
+
     private static List<MacProcess> MacQceProcesses(QceInfo info, List<MacProcess> snapshot)
-        => snapshot.Where(p => IsMacQceLauncher(p, info.Dir) ||
-            IsQceRuntime(p.Executable, info.Dir) || IsQceServer(p.Executable, info.Dir)).ToList();
+    {
+        var descendants = CollectLauncherDescendantPids(snapshot, info.Dir);
+        return snapshot.Where(p => IsMacQceLauncher(p, info.Dir) ||
+            IsQceRuntime(p.Executable, info.Dir) ||
+            IsQceServer(p.Executable, info.Dir) ||
+            IsQceNodeProcess(p, info.Dir, descendants)).ToList();
+    }
 
     private static List<MacProcess> MacPlainQqProcesses(QceInfo info, List<MacProcess> snapshot)
     {
@@ -207,11 +337,11 @@ internal static partial class Program
         return error != noAttribute && error != unsupported;
     }
 
-    private static Dictionary<string, object> StartQce(bool closeQq, bool keepQq, bool jobOwned = false)
+    private static Dictionary<string, object> StartQce(bool closeQq, bool keepQq, bool jobOwned = false, string quickLoginUin = "")
     {
         lock (MacQceControlLock)
         {
-            if ((!QceAutoControlOn && !jobOwned) || MacQcePort == 0)
+            if (!QceAutoControlOn || MacQcePort == 0)
                 return new() { { "error", "当前未启用 QCE 自动开关。" } };
             var info = DetectQce(_config.qce_dir);
             if (info.Edition != "macos")
@@ -237,23 +367,48 @@ internal static partial class Program
                 return new() { { "error", "普通 QQ 仍在运行，请先完全退出 QQ。" } };
 
             _macQqToRestore = plain.FirstOrDefault()?.Executable ?? "";
+            string cleanQuickUin = (quickLoginUin ?? "").Trim();
+            if (cleanQuickUin.Length == 0)
+            {
+                var stateAll = LoadQceExportStateAll();
+                cleanQuickUin = (GetEffectiveQceAccountConfig(stateAll.LastSelfUin, stateAll).quick_login_uin ?? "").Trim();
+            }
             try
             {
                 var start = new ProcessStartInfo(info.Launcher)
                 {
                     WorkingDirectory = info.Dir, UseShellExecute = false,
-                    RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
+                    RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
                 };
+                if (PureQqRe.IsMatch(cleanQuickUin))
+                {
+                    start.ArgumentList.Add("-q");
+                    start.ArgumentList.Add(cleanQuickUin);
+                }
                 start.Environment["NAPCAT_QQ_PATH"] = info.QqPath;
                 start.Environment["QCE_NO_AUTO_OPEN"] = "1";
                 var process = new Process { StartInfo = start, EnableRaisingEvents = true };
                 process.Start();
                 _macQceLaunchDir = info.Dir;
                 _macQceLauncher = InspectMacProcess(process.Id);
+                int seq;
+                lock (MacLauncherLock)
+                {
+                    seq = ++_macLauncherSeq;
+                    _macLauncherExited = false;
+                    _macLauncherExitCode = 0;
+                    _macLauncherNeedQr = false;
+                    _macLauncherQrPath = "";
+                    _macLauncherQrUrl = "";
+                    _macLauncherError = "";
+                    _macLauncherHint = "";
+                    _macDetectedBridgePort = 0;
+                }
                 process.StandardInput.Close();
-                _ = DrainMacLauncher(process);
+                _ = DrainMacLauncher(process, seq);
                 return new() { { "ok", true }, { "started", true }, { "closed_qq", plain.Count > 0 },
-                    { "msg", "正在启动 QCE。首次登录请查看 QCE 日志或按官方说明从终端运行启动器。" } };
+                    { "msg", "正在启动 QCE。首次登录请查看实时扫码提示或 QCE 日志。" } };
             }
             catch (Exception ex) when (ex is IOException or InvalidOperationException or System.ComponentModel.Win32Exception)
             {
@@ -263,17 +418,108 @@ internal static partial class Program
         }
     }
 
-    private static async System.Threading.Tasks.Task DrainMacLauncher(Process process)
+    private static void ProcessMacLauncherLine(int seq, string rawLine, bool isStderr)
+    {
+        if (string.IsNullOrWhiteSpace(rawLine)) return;
+        string clean = AnsiEscapeRe.Replace(rawLine, "");
+        clean = CtrlCharsRe.Replace(clean, " ").Trim();
+        if (clean.Length == 0) return;
+        // Skip terminal QR ASCII block-art lines so they don't overwrite readable hints.
+        bool onlyQrArt = true;
+        foreach (char c in clean)
+        {
+            if (c != ' ' && c != '\t' && c != '█' && c != '▓' && c != '▒' && c != '░' && c != '▄' && c != '▀' &&
+                c != '┌' && c != '┐' && c != '└' && c != '┘' && c != '│' && c != '─')
+            {
+                onlyQrArt = false;
+                break;
+            }
+        }
+        if (onlyQrArt) return;
+        if (clean.Length > 240) clean = clean[..240];
+
+        string jobHint = null;
+        lock (MacLauncherLock)
+        {
+            if (seq != _macLauncherSeq) return;
+            var portMatch = BridgePortRe.Match(clean);
+            if (portMatch.Success && int.TryParse(portMatch.Groups[1].Value, out int bport) && bport is >= 1024 and <= 65535)
+                _macDetectedBridgePort = bport;
+
+            bool qrMention = clean.Contains("二维码", StringComparison.Ordinal) ||
+                             clean.Contains("扫码", StringComparison.Ordinal) ||
+                             clean.Contains("qrcode", StringComparison.OrdinalIgnoreCase) ||
+                             clean.Contains("qr code", StringComparison.OrdinalIgnoreCase) ||
+                             clean.Contains("ptlogin2.qq.com", StringComparison.OrdinalIgnoreCase);
+            if (qrMention)
+            {
+                _macLauncherNeedQr = true;
+                var urlMatch = UrlExtractRe.Match(clean);
+                if (urlMatch.Success) _macLauncherQrUrl = urlMatch.Groups[1].Value;
+                var pngMatch = QrPngPathRe.Match(clean);
+                if (pngMatch.Success) _macLauncherQrPath = pngMatch.Groups[1].Value;
+                _macLauncherHint = clean;
+                jobHint = "等待扫码登录 QQ：" + clean + (_macLauncherQrUrl.Length > 0 && !clean.Contains(_macLauncherQrUrl, StringComparison.Ordinal) ? "（" + _macLauncherQrUrl + "）" : "");
+            }
+            else
+            {
+                bool errMention = clean.Contains("[Error]", StringComparison.OrdinalIgnoreCase) ||
+                                  clean.Contains("FATAL", StringComparison.OrdinalIgnoreCase) ||
+                                  clean.Contains("Permission denied", StringComparison.OrdinalIgnoreCase) ||
+                                  clean.Contains("Operation not permitted", StringComparison.OrdinalIgnoreCase) ||
+                                  (isStderr && (clean.Contains("Error", StringComparison.OrdinalIgnoreCase) || clean.Contains("失败", StringComparison.Ordinal)));
+                if (errMention)
+                {
+                    _macLauncherError = clean;
+                    _macLauncherHint = clean;
+                    jobHint = clean;
+                }
+                else if (!_macLauncherNeedQr)
+                {
+                    _macLauncherHint = clean;
+                    jobHint = "正在启动 QCE：" + clean;
+                }
+            }
+        }
+        if (jobHint != null) UpdateActiveStartingJobMessage(jobHint);
+    }
+
+    private static async Task ReadMacLauncherStream(StreamReader reader, int seq, bool isStderr)
+    {
+        try
+        {
+            while (true)
+            {
+                string line = await reader.ReadLineAsync();
+                if (line == null) break;
+                ProcessMacLauncherLine(seq, line, isStderr);
+            }
+        }
+        catch (IOException) { }
+        catch (ObjectDisposedException) { }
+    }
+
+    private static async Task DrainMacLauncher(Process process, int seq)
     {
         using (process)
         {
             try
             {
-                await System.Threading.Tasks.Task.WhenAll(
-                    process.StandardOutput.BaseStream.CopyToAsync(Stream.Null),
-                    process.StandardError.BaseStream.CopyToAsync(Stream.Null));
+                await Task.WhenAll(
+                    ReadMacLauncherStream(process.StandardOutput, seq, false),
+                    ReadMacLauncherStream(process.StandardError, seq, true));
+                await process.WaitForExitAsync();
+                lock (MacLauncherLock)
+                {
+                    if (seq == _macLauncherSeq)
+                    {
+                        _macLauncherExitCode = process.ExitCode;
+                        _macLauncherExited = true;
+                    }
+                }
             }
             catch (IOException) { }
+            catch (InvalidOperationException) { }
         }
     }
 
@@ -312,6 +558,15 @@ internal static partial class Program
             if (reopenQq && !TryRestoreMacQq(_macQqToRestore.Length > 0 ? _macQqToRestore : info.QqPath))
                 return new() { { "ok", true }, { "reopened", false }, { "msg", "已关闭 QCE，请手动重新打开普通 QQ。" } };
             _macQqToRestore = "";
+            lock (MacLauncherLock)
+            {
+                _macLauncherNeedQr = false;
+                _macLauncherQrPath = "";
+                _macLauncherQrUrl = "";
+                _macLauncherError = "";
+                _macLauncherHint = "";
+                _macDetectedBridgePort = 0;
+            }
             return new() { { "ok", true }, { "reopened", reopenQq },
                 { "msg", reopenQq ? "已关闭 QCE，并重新打开普通 QQ。" : "已关闭 QCE。" } };
         }

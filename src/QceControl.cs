@@ -318,11 +318,80 @@ namespace TiefseeFilterApp
 
         private static bool QceApiReady(int timeoutMs)
         {
-            return TryProbeQceAccount(timeoutMs, out _, out _, out _);
+            bool dummyOnline; string dummyUin, dummyNick;
+            return TryProbeQceAccount(timeoutMs, out dummyOnline, out dummyUin, out dummyNick);
+        }
+
+        private static string ResolveEffectiveSelfUin(bool apiUp, string liveSelfUin, string explicitAccountUin, QceExportStateData stateAll)
+        {
+            if (!string.IsNullOrEmpty(liveSelfUin) && PureQqRe.IsMatch(liveSelfUin)) return liveSelfUin;
+            if (!string.IsNullOrEmpty(explicitAccountUin) && PureQqRe.IsMatch(explicitAccountUin)) return explicitAccountUin;
+            if (apiUp) return "";
+            if (stateAll != null && !string.IsNullOrEmpty(stateAll.LastSelfUin) && PureQqRe.IsMatch(stateAll.LastSelfUin))
+                return stateAll.LastSelfUin;
+            return "";
+        }
+
+        private static QceAccountConfig CloneTopLevelAccountConfig()
+        {
+            return new QceAccountConfig
+            {
+                groups = new List<string>(_config.qce_export_groups ?? new List<string>()),
+                groups_set = _config.qce_groups_set,
+                include_friends = _config.qce_include_friends,
+                friends = new List<string>(_config.qce_export_friends ?? new List<string>()),
+                new_group_days = _config.qce_new_group_days >= 0 ? _config.qce_new_group_days : 30,
+                quick_login_uin = _config.qce_quick_login_uin ?? ""
+            };
+        }
+
+        private static QceAccountConfig CloneAccountConfig(QceAccountConfig src)
+        {
+            if (src == null) return new QceAccountConfig();
+            return new QceAccountConfig
+            {
+                groups = new List<string>(src.groups ?? new List<string>()),
+                groups_set = src.groups_set,
+                include_friends = src.include_friends,
+                friends = new List<string>(src.friends ?? new List<string>()),
+                new_group_days = src.new_group_days >= 0 ? src.new_group_days : 30,
+                quick_login_uin = src.quick_login_uin ?? ""
+            };
+        }
+
+        private static void MirrorAccountConfigToTopLevel(QceAccountConfig acct)
+        {
+            if (acct == null) return;
+            _config.qce_export_groups = new List<string>(acct.groups ?? new List<string>());
+            _config.qce_groups_set = acct.groups_set;
+            _config.qce_include_friends = acct.include_friends;
+            _config.qce_export_friends = new List<string>(acct.friends ?? new List<string>());
+            _config.qce_new_group_days = acct.new_group_days >= 0 ? acct.new_group_days : 30;
+            _config.qce_quick_login_uin = acct.quick_login_uin ?? "";
+        }
+
+        private static QceAccountConfig GetEffectiveQceAccountConfig(string effectiveSelfUin, QceExportStateData stateAll, bool hadUnclaimedWithoutOwner = false)
+        {
+            if (!string.IsNullOrEmpty(effectiveSelfUin))
+            {
+                QceAccountConfig acct;
+                if (_config.qce_accounts != null && _config.qce_accounts.TryGetValue(effectiveSelfUin, out acct) && acct != null)
+                    return acct;
+                if (_config.qce_accounts != null && _config.qce_accounts.Count > 0)
+                    return new QceAccountConfig();
+                if (stateAll != null && (stateAll.Accounts.Count > 0 && !stateAll.Accounts.ContainsKey(effectiveSelfUin)))
+                    return new QceAccountConfig();
+                if (stateAll != null && !string.IsNullOrEmpty(stateAll.LastSelfUin) && !string.Equals(stateAll.LastSelfUin, effectiveSelfUin, StringComparison.Ordinal))
+                    return new QceAccountConfig();
+                if (hadUnclaimedWithoutOwner || (stateAll != null && stateAll.Unclaimed.Groups.Count > 0 && string.IsNullOrEmpty(stateAll.LastSelfUin)))
+                    return new QceAccountConfig();
+                return CloneTopLevelAccountConfig();
+            }
+            return CloneTopLevelAccountConfig();
         }
 
         // ---------- 状态 ----------
-        private static Dictionary<string, object> GetQceStatus()
+        private static Dictionary<string, object> GetQceStatus(string explicitAccountUin = "")
         {
             var info = DetectQce(_config.qce_dir);
             var procs = ScanQqProcesses();
@@ -357,21 +426,186 @@ namespace TiefseeFilterApp
             }
             int unmatchedAi;
             lock (_stateLock) { unmatchedAi = _unmatchedAiCount; }
-            int backfillCount = CountQceBackfillTargets(uin, apiOk);
+            var stateAll = LoadQceExportStateAll();
+            bool probeUp = apiOk;
+#if MACOS
+            probeUp = apiOk && online;
+            if (online) ClearMacLauncherQrOnReady();
+            var telemetry = GetMacLauncherTelemetry();
+#endif
+            long jsonlBytes, resBytes;
+            bool jsonlWarn, resWarn;
+            int resFiles;
+            InspectQceStorage(out jsonlBytes, out jsonlWarn, out resFiles, out resBytes, out resWarn);
+            string cleanExplicit = PureQqRe.IsMatch((explicitAccountUin ?? "").Trim()) ? explicitAccountUin.Trim() : "";
+            string effectiveSelfUin = ResolveEffectiveSelfUin(probeUp, uin, cleanExplicit, stateAll);
+            var acctCfg = GetEffectiveQceAccountConfig(effectiveSelfUin, stateAll);
+            int backfillCount = CountQceBackfillTargets(effectiveSelfUin, probeUp, acctCfg, stateAll);
             return new Dictionary<string, object>
             {
                 { "configured", info.Exists && info.Edition != "unknown" }, { "dir", info.Dir }, { "edition", info.Edition },
                 { "qce_version", info.QceVersion }, { "napcat_version", info.NapcatVersion }, { "accounts", info.Accounts },
                 { "qq_path_known", info.QqPath.Length > 0 && File.Exists(info.QqPath) }, { "token_found", TryReadQceToken().Length > 0 },
                 { "port_up", portUp }, { "api_ok", apiOk }, { "api_error", apiError }, { "uin", uin }, { "nick", nick },
+                { "effective_uin", effectiveSelfUin }, { "quick_login_uin", acctCfg.quick_login_uin ?? "" },
 #if MACOS
                 { "online", online },
+                { "need_qr", !online && telemetry.NeedQr },
+                { "qr_path", !online ? telemetry.QrPath : "" },
+                { "qr_url", !online ? telemetry.QrUrl : "" },
+                { "launcher_error", !online ? telemetry.Error : "" },
+                { "launcher_hint", telemetry.Hint },
+                { "bridge_port", telemetry.BridgePort },
 #endif
+                { "resources_jsonl_bytes", jsonlBytes },
+                { "resources_jsonl_warn", jsonlWarn },
+                { "resources_dir_files", resFiles },
+                { "resources_dir_bytes", resBytes },
+                { "resources_dir_warn", resWarn },
                 { "injected_qq", procs.Injected.Count }, { "plain_qq", procs.Plain.Count },
                 { "running", apiOk || procs.Injected.Count > 0 }, { "export_dir", _config.qce_export_dir ?? "" },
-                { "auto_close", _config.qce_auto_close }, { "new_group_days", _config.qce_new_group_days }, { "job", job }, { "auto_control", QceAutoControlOn },
-                { "include_friends", _config.qce_include_friends }, { "unmatched_ai_count", unmatchedAi }, { "backfill_count", backfillCount }
+                { "auto_close", _config.qce_auto_close }, { "new_group_days", acctCfg.new_group_days }, { "job", job }, { "auto_control", QceAutoControlOn },
+                { "include_friends", acctCfg.include_friends }, { "unmatched_ai_count", unmatchedAi }, { "backfill_count", backfillCount }
             };
+        }
+
+        private const long ResourcesJsonlWarnBytes = 50L * 1024 * 1024;
+        private static readonly object _resourcesTrimLock = new object();
+
+        private static string ResolveSafeQceBaseDir()
+        {
+#if MACOS
+            return LocalMacQcePath(DefaultQceBaseDir);
+#else
+            return Directory.Exists(DefaultQceBaseDir) ? DefaultQceBaseDir : "";
+#endif
+        }
+
+        private static void InspectQceStorage(out long jsonlBytes, out bool jsonlWarn, out int resFiles, out long resBytes, out bool resWarn)
+        {
+            jsonlBytes = 0; jsonlWarn = false; resFiles = 0; resBytes = 0; resWarn = false;
+            try
+            {
+                string baseDir = ResolveSafeQceBaseDir();
+                if (string.IsNullOrEmpty(baseDir) || !Directory.Exists(baseDir)) return;
+                string jsonlPath = Path.Combine(baseDir, "resources.jsonl");
+                if (File.Exists(jsonlPath) && (File.GetAttributes(jsonlPath) & FileAttributes.ReparsePoint) == 0)
+                {
+                    jsonlBytes = new FileInfo(jsonlPath).Length;
+                    jsonlWarn = jsonlBytes > ResourcesJsonlWarnBytes;
+                }
+                string resDir = Path.Combine(baseDir, "resources");
+                if (Directory.Exists(resDir) && (File.GetAttributes(resDir) & FileAttributes.ReparsePoint) == 0)
+                {
+                    var stack = new Stack<string>();
+                    stack.Push(resDir);
+                    while (stack.Count > 0)
+                    {
+                        string cur = stack.Pop();
+                        foreach (string fp in Directory.GetFiles(cur))
+                        {
+                            var fi = new FileInfo(fp);
+                            if ((fi.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                            resFiles++;
+                            resBytes += fi.Length;
+                        }
+                        foreach (string sub in Directory.GetDirectories(cur))
+                        {
+                            if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0) continue;
+                            stack.Push(sub);
+                        }
+                    }
+                    resWarn = resFiles > 0 || resBytes > 0;
+                }
+            }
+            catch { }
+        }
+
+        private static Dictionary<string, object> TrimQceResourcesLog(Dictionary<string, object> body)
+        {
+            lock (_qceJobLock)
+            {
+                if (_qceJob.Running)
+                    return new Dictionary<string, object> { { "error", "正在导出聊天记录，请等任务结束后再清理日志。" } };
+            }
+            lock (_resourcesTrimLock)
+            {
+                long resBytes; bool resWarn; int resFiles;
+                long dummyJsonlBytes; bool dummyJsonlWarn;
+                InspectQceStorage(out dummyJsonlBytes, out dummyJsonlWarn, out resFiles, out resBytes, out resWarn);
+
+                string baseDir = ResolveSafeQceBaseDir();
+                if (string.IsNullOrEmpty(baseDir) || !Directory.Exists(baseDir))
+                    return new Dictionary<string, object> { { "ok", true }, { "trimmed", false }, { "before_bytes", 0L }, { "after_bytes", 0L }, { "resources_dir_files", resFiles }, { "resources_dir_bytes", resBytes }, { "msg", "未找到 QCE 数据目录，无需清理。" } };
+                string jsonlPath = Path.Combine(baseDir, "resources.jsonl");
+#if MACOS
+                string verifiedJsonl = LocalMacQcePath(jsonlPath);
+                if (string.IsNullOrEmpty(verifiedJsonl) || !File.Exists(verifiedJsonl))
+                    return new Dictionary<string, object> { { "ok", true }, { "trimmed", false }, { "before_bytes", 0L }, { "after_bytes", 0L }, { "resources_dir_files", resFiles }, { "resources_dir_bytes", resBytes }, { "msg", "resources.jsonl 不存在，无需清理。" } };
+                jsonlPath = verifiedJsonl;
+#else
+                if (!File.Exists(jsonlPath))
+                    return new Dictionary<string, object> { { "ok", true }, { "trimmed", false }, { "before_bytes", 0L }, { "after_bytes", 0L }, { "resources_dir_files", resFiles }, { "resources_dir_bytes", resBytes }, { "msg", "resources.jsonl 不存在，无需清理。" } };
+#endif
+                if ((File.GetAttributes(jsonlPath) & FileAttributes.ReparsePoint) != 0)
+                    return new Dictionary<string, object> { { "error", "resources.jsonl 为符号链接，已拒绝清理。" } };
+
+                long beforeBytes = new FileInfo(jsonlPath).Length;
+                bool clearAll = GetBodyBool(body, "clear", false);
+                int keepMb = clearAll ? 0 : Math.Max(0, Math.Min(20, GetBodyInt(body, "keep_mb", 5)));
+                long keepBytes = (long)keepMb * 1024L * 1024L;
+                if (!clearAll && beforeBytes <= keepBytes)
+                {
+                    return new Dictionary<string, object>
+                    {
+                        { "ok", true }, { "trimmed", false }, { "before_bytes", beforeBytes }, { "after_bytes", beforeBytes },
+                        { "resources_dir_files", resFiles }, { "resources_dir_bytes", resBytes },
+                        { "msg", "resources.jsonl 体积正常，无需清理。" }
+                    };
+                }
+
+                string tmp = jsonlPath + ".trim.tmp";
+                try
+                {
+                    using (var outFs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+                    {
+                        if (keepBytes > 0)
+                        {
+                            using (var inFs = new FileStream(jsonlPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                            {
+                                long startPos = Math.Max(0, beforeBytes - keepBytes);
+                                inFs.Seek(startPos, SeekOrigin.Begin);
+                                if (startPos > 0)
+                                {
+                                    int b;
+                                    while ((b = inFs.ReadByte()) >= 0 && b != '\n') { }
+                                }
+                                byte[] buf = new byte[65536];
+                                int read;
+                                while ((read = inFs.Read(buf, 0, buf.Length)) > 0)
+                                    outFs.Write(buf, 0, read);
+                            }
+                        }
+                        outFs.Flush(true);
+                    }
+                    ReplaceFileAtomic(tmp, jsonlPath, false);
+                }
+                catch (Exception ex)
+                {
+                    try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                    return new Dictionary<string, object> { { "error", "清理 resources.jsonl 失败：" + ex.Message } };
+                }
+
+                long afterBytes = File.Exists(jsonlPath) ? new FileInfo(jsonlPath).Length : 0;
+                InspectQceStorage(out dummyJsonlBytes, out dummyJsonlWarn, out resFiles, out resBytes, out resWarn);
+                string msg = string.Format(CultureInfo.InvariantCulture, "已安全清理 resources.jsonl（{0:F1} MB → {1:F1} MB）", beforeBytes / (1024.0 * 1024.0), afterBytes / (1024.0 * 1024.0));
+                LogInfo(msg);
+                return new Dictionary<string, object>
+                {
+                    { "ok", true }, { "trimmed", true }, { "before_bytes", beforeBytes }, { "after_bytes", afterBytes },
+                    { "resources_dir_files", resFiles }, { "resources_dir_bytes", resBytes }, { "msg", msg }
+                };
+            }
         }
 
         // ---------- 开关 ----------
@@ -493,35 +727,37 @@ namespace TiefseeFilterApp
 
         private static void SaveQceExportState(QceExportStateData state)
         {
-            try
-            {
-                var payload = new Dictionary<string, object> { { "version", 1 }, { "groups", state.Groups }, { "friends", state.Friends } };
-                if (!string.IsNullOrEmpty(state.LastSelfUin)) payload["last_self_uin"] = state.LastSelfUin;
-                WriteFileAtomic(QceStatePath, NewJson().Serialize(payload));
-            }
-            catch (Exception ex) { LogError("保存 QCE 导出进度失败", ex); }
+            lock (_qceStateLock) { SaveQceExportStateLocked(state); }
         }
 
-        private static string FriendStateKey(string selfUin, string peerKey)
+        private static Dictionary<string, object> LookupGroupCheckpoint(QceExportStateData stateAll, string selfUin, string code)
         {
-            return !string.IsNullOrEmpty(selfUin) ? selfUin + ":" + peerKey : peerKey;
+            if (stateAll == null || string.IsNullOrEmpty(code)) return null;
+            Dictionary<string, object> st;
+            stateAll.GetGroupsMap(selfUin, false).TryGetValue(code, out st);
+            return st;
         }
 
         private static Dictionary<string, object> LookupFriendCheckpoint(QceExportStateData stateAll, string selfUin, params string[] keys)
         {
             if (stateAll == null || keys == null) return null;
+            var friendsMap = stateAll.GetFriendsMap(selfUin, false);
             foreach (string k in keys)
             {
                 if (string.IsNullOrEmpty(k)) continue;
                 Dictionary<string, object> st;
-                if (!string.IsNullOrEmpty(selfUin))
+                if (friendsMap.TryGetValue(k, out st)) return st;
+                if (!string.IsNullOrEmpty(selfUin) && friendsMap.TryGetValue(selfUin + ":" + k, out st)) return st;
+            }
+            foreach (var kv in friendsMap)
+            {
+                string uid = JStr(kv.Value, "uid");
+                string uin = JStr(kv.Value, "uin");
+                foreach (string k in keys)
                 {
-                    if (stateAll.Friends.TryGetValue(selfUin + ":" + k, out st)) return st;
-                    if (stateAll.Friends.TryGetValue(k, out st) && string.Equals(JStr(st, "self_uin"), selfUin, StringComparison.Ordinal)) return st;
-                }
-                else
-                {
-                    if (stateAll.Friends.TryGetValue(k, out st) && string.IsNullOrEmpty(JStr(st, "self_uin"))) return st;
+                    if (string.IsNullOrEmpty(k)) continue;
+                    if (string.Equals(uid, k, StringComparison.OrdinalIgnoreCase) || string.Equals(uin, k, StringComparison.OrdinalIgnoreCase))
+                        return kv.Value;
                 }
             }
             return null;
@@ -530,13 +766,97 @@ namespace TiefseeFilterApp
         private static Dictionary<string, object> LookupFriendCheckpointForDisplay(QceExportStateData stateAll, string peerKey)
         {
             if (stateAll == null || string.IsNullOrEmpty(peerKey)) return null;
-            var st = LookupFriendCheckpoint(stateAll, stateAll.LastSelfUin, peerKey);
-            if (st != null) return st;
-            if (stateAll.Friends.TryGetValue(peerKey, out st)) return st;
-            string suffix = ":" + peerKey;
-            foreach (var kv in stateAll.Friends)
-                if (kv.Key.EndsWith(suffix, StringComparison.Ordinal)) return kv.Value;
-            return null;
+            if (!string.IsNullOrEmpty(stateAll.LastSelfUin))
+            {
+                var st = LookupFriendCheckpoint(stateAll, stateAll.LastSelfUin, peerKey);
+                if (st != null) return st;
+            }
+            foreach (string uin in stateAll.Accounts.Keys)
+            {
+                var st = LookupFriendCheckpoint(stateAll, uin, peerKey);
+                if (st != null) return st;
+            }
+            return LookupFriendCheckpoint(stateAll, "", peerKey);
+        }
+
+        private static void ClaimUnclaimedAndMergeAliases(QceExportStateData stateAll, string selfUin, ICollection<string> liveGroupCodes, List<QceFriendInfo> liveFriends)
+        {
+            if (stateAll == null || string.IsNullOrEmpty(selfUin)) return;
+            lock (_qceStateLock)
+            {
+                bool changed = false;
+                if (liveGroupCodes != null && liveGroupCodes.Count > 0 && stateAll.Unclaimed.Groups.Count > 0)
+                {
+                    var liveSet = new HashSet<string>(liveGroupCodes, StringComparer.OrdinalIgnoreCase);
+                    var acctGroups = stateAll.GetGroupsMap(selfUin, true);
+                    foreach (string code in stateAll.Unclaimed.Groups.Keys.ToList())
+                    {
+                        if (!liveSet.Contains(code)) continue;
+                        Dictionary<string, object> st = stateAll.Unclaimed.Groups[code];
+                        stateAll.Unclaimed.Groups.Remove(code);
+                        if (st != null)
+                        {
+                            NormalizeMigratedCheckpointDict(st, true);
+                            st["self_uin"] = selfUin;
+                            if (!acctGroups.ContainsKey(code)) acctGroups[code] = st;
+                        }
+                        changed = true;
+                    }
+                }
+                if (liveFriends != null && liveFriends.Count > 0)
+                {
+                    var acctFriends = stateAll.GetFriendsMap(selfUin, true);
+                    foreach (var fi in liveFriends)
+                    {
+                        if (fi == null || string.IsNullOrEmpty(fi.Key)) continue;
+                        var candKeys = new List<string>();
+                        foreach (string cand in new[] { fi.Key, fi.Uin, fi.Uid })
+                        {
+                            if (string.IsNullOrEmpty(cand)) continue;
+                            if (!candKeys.Contains(cand, StringComparer.OrdinalIgnoreCase)) candKeys.Add(cand);
+                            string prefixed = selfUin + ":" + cand;
+                            if (!candKeys.Contains(prefixed, StringComparer.OrdinalIgnoreCase)) candKeys.Add(prefixed);
+                        }
+                        Dictionary<string, object> merged = null;
+                        bool touchedThisFriend = false;
+                        foreach (string ck in candKeys)
+                        {
+                            Dictionary<string, object> uncSt;
+                            if (stateAll.Unclaimed.Friends.TryGetValue(ck, out uncSt))
+                            {
+                                stateAll.Unclaimed.Friends.Remove(ck);
+                                NormalizeMigratedCheckpointDict(uncSt, true);
+                                merged = MergeFriendCheckpointDicts(merged, uncSt, selfUin, fi.Key, fi.Uid, fi.Uin, fi.Name);
+                                touchedThisFriend = true;
+                            }
+                        }
+                        var matchingAcctKeys = new List<string>();
+                        foreach (string ak in acctFriends.Keys.ToList())
+                        {
+                            var ad = acctFriends[ak];
+                            string auid = JStr(ad, "uid"), auin = JStr(ad, "uin");
+                            bool match = candKeys.Contains(ak, StringComparer.OrdinalIgnoreCase)
+                                || (!string.IsNullOrEmpty(auid) && candKeys.Contains(auid, StringComparer.OrdinalIgnoreCase))
+                                || (!string.IsNullOrEmpty(auin) && candKeys.Contains(auin, StringComparer.OrdinalIgnoreCase));
+                            if (match) matchingAcctKeys.Add(ak);
+                        }
+                        if (matchingAcctKeys.Count > 1 || (matchingAcctKeys.Count == 1 && !string.Equals(matchingAcctKeys[0], fi.Key, StringComparison.OrdinalIgnoreCase)) || touchedThisFriend)
+                        {
+                            foreach (string ak in matchingAcctKeys)
+                            {
+                                merged = MergeFriendCheckpointDicts(merged, acctFriends[ak], selfUin, fi.Key, fi.Uid, fi.Uin, fi.Name);
+                                acctFriends.Remove(ak);
+                            }
+                            if (merged != null)
+                            {
+                                acctFriends[fi.Key] = merged;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if (changed) SaveQceExportStateLocked(stateAll);
+            }
         }
 
         private static long GetStateLong(IDictionary<string, object> st, string key, long defVal)
@@ -585,33 +905,56 @@ namespace TiefseeFilterApp
             return GetStateLatestDone(st) <= 0;
         }
 
-        private static int CountQceBackfillTargets(string liveSelfUin, bool apiOk)
+        private static int CountQceBackfillTargets(string effectiveSelfUin, bool apiOk, QceAccountConfig acctCfg, QceExportStateData stateAll)
         {
-            var state = LoadQceExportStateAll();
-            string effectiveSelfUin = apiOk ? liveSelfUin : state.LastSelfUin;
+            if (stateAll == null) stateAll = LoadQceExportStateAll();
+            if (acctCfg == null) acctCfg = GetEffectiveQceAccountConfig(effectiveSelfUin, stateAll);
             int count = 0;
-            foreach (string code in DefaultQceExportGroups())
+            foreach (string code in DefaultQceExportGroupsForAccount(effectiveSelfUin, acctCfg, stateAll, null))
             {
-                Dictionary<string, object> st;
-                state.Groups.TryGetValue(code, out st);
+                var st = LookupGroupCheckpoint(stateAll, effectiveSelfUin, code);
                 if (NeedsQceBackfill(st)) count++;
             }
-            if (_config.qce_include_friends && _config.qce_export_friends != null)
+            if (acctCfg.include_friends && acctCfg.friends != null)
             {
-                foreach (string f in _config.qce_export_friends)
+                foreach (string f in acctCfg.friends)
                 {
                     if (string.IsNullOrEmpty(f)) continue;
-                    var st = LookupFriendCheckpoint(state, effectiveSelfUin, f);
+                    var st = LookupFriendCheckpoint(stateAll, effectiveSelfUin, f);
                     if (NeedsQceBackfill(st)) count++;
                 }
             }
             return count;
         }
 
+        private static List<string> DefaultQceExportGroupsForAccount(string effectiveSelfUin, QceAccountConfig acctCfg, QceExportStateData stateAll, ICollection<string> liveGroupCodes)
+        {
+            if (acctCfg != null && acctCfg.groups_set)
+                return new List<string>(acctCfg.groups ?? new List<string>());
+            if (_config.qce_accounts != null && _config.qce_accounts.Count > 0)
+            {
+                if (string.IsNullOrEmpty(effectiveSelfUin) || !_config.qce_accounts.ContainsKey(effectiveSelfUin))
+                    return new List<string>();
+            }
+            if (stateAll != null && !string.IsNullOrEmpty(effectiveSelfUin) && stateAll.Accounts.Count > 0 && !stateAll.Accounts.ContainsKey(effectiveSelfUin))
+                return new List<string>();
+            if (stateAll != null && stateAll.Unclaimed.Groups.Count > 0 && string.IsNullOrEmpty(stateAll.LastSelfUin))
+                return new List<string>();
+            List<string> archiveGroups;
+            lock (_srcLock) { EnsureDirectoriesLoadedLocked(); archiveGroups = _groups.Keys.Where(k => k > 0).Select(k => k.ToString(CultureInfo.InvariantCulture)).ToList(); }
+            if (liveGroupCodes != null)
+            {
+                var liveSet = new HashSet<string>(liveGroupCodes, StringComparer.OrdinalIgnoreCase);
+                archiveGroups = archiveGroups.Where(g => liveSet.Contains(g)).ToList();
+            }
+            return archiveGroups;
+        }
+
         private static List<string> DefaultQceExportGroups()
         {
-            if (_config.qce_groups_set) return new List<string>(_config.qce_export_groups ?? new List<string>());
-            lock (_srcLock) { EnsureDirectoriesLoadedLocked(); return _groups.Keys.Where(k => k > 0).Select(k => k.ToString(CultureInfo.InvariantCulture)).ToList(); }
+            var stateAll = LoadQceExportStateAll();
+            var acctCfg = GetEffectiveQceAccountConfig(stateAll.LastSelfUin, stateAll);
+            return DefaultQceExportGroupsForAccount(stateAll.LastSelfUin, acctCfg, stateAll, null);
         }
 
         private static string FormatUnixMinute(long ts)
@@ -640,24 +983,29 @@ namespace TiefseeFilterApp
             item["last_error"] = lastErr;
         }
 
-        private static Dictionary<string, object> GetQceGroupsForUi(bool includeFriendsParam = false)
+        private static Dictionary<string, object> GetQceGroupsForUi(bool includeFriendsParam = false, string explicitAccountUin = "")
         {
-            var selected = new HashSet<string>(DefaultQceExportGroups());
             var stateAll = LoadQceExportStateAll();
-            var state = stateAll.Groups;
+            bool hadUnclaimedWithoutOwner = stateAll.Unclaimed.Groups.Count > 0 && string.IsNullOrEmpty(stateAll.LastSelfUin);
             var byCode = new Dictionary<string, Dictionary<string, object>>();
             string apiError = "";
-            bool apiUp = TryProbeQceAccount(1500, out _, out string liveSelfUin, out _);
-            string effectiveSelfUin = apiUp ? liveSelfUin : stateAll.LastSelfUin;
-            bool fetchFriends = includeFriendsParam || _config.qce_include_friends;
+            bool dummyOnline; string liveSelfUin, dummyNick;
+            bool apiUp = TryProbeQceAccount(1500, out dummyOnline, out liveSelfUin, out dummyNick);
+            string cleanExplicit = PureQqRe.IsMatch((explicitAccountUin ?? "").Trim()) ? explicitAccountUin.Trim() : "";
+            string effectiveSelfUin = ResolveEffectiveSelfUin(apiUp, liveSelfUin, cleanExplicit, stateAll);
+            var preAcctCfg = GetEffectiveQceAccountConfig(effectiveSelfUin, stateAll, hadUnclaimedWithoutOwner);
+            bool fetchFriends = includeFriendsParam || preAcctCfg.include_friends;
             var friendsList = new List<QceFriendInfo>();
+            bool groupsFetched = false;
+            bool friendsFetched = false;
             if (apiUp)
             {
                 try
                 {
                     foreach (var kv in FetchQceGroups())
                         byCode[kv.Key] = new Dictionary<string, object> { { "code", kv.Key }, { "name", FirstNonEmpty(JStr(kv.Value, "groupName"), JStr(kv.Value, "name"), kv.Key) }, { "members", ToInvariantString(JGet(kv.Value, "memberCount")) }, { "in_qce", true } };
-                    if (fetchFriends) friendsList = FetchQceFriends();
+                    groupsFetched = true;
+                    if (fetchFriends) { friendsList = FetchQceFriends(); friendsFetched = true; }
                 }
                 catch (Exception ex)
                 {
@@ -667,6 +1015,12 @@ namespace TiefseeFilterApp
 #endif
                 }
             }
+            if (apiUp && !string.IsNullOrEmpty(effectiveSelfUin))
+                ClaimUnclaimedAndMergeAliases(stateAll, effectiveSelfUin, groupsFetched ? (ICollection<string>)byCode.Keys : null, friendsFetched ? friendsList : null);
+
+            var acctCfg = GetEffectiveQceAccountConfig(effectiveSelfUin, stateAll, hadUnclaimedWithoutOwner);
+            var selected = new HashSet<string>(DefaultQceExportGroupsForAccount(effectiveSelfUin, acctCfg, stateAll, groupsFetched ? (ICollection<string>)byCode.Keys : null));
+            var state = stateAll.GetGroupsMap(effectiveSelfUin, false);
             lock (_srcLock)
             {
                 EnsureDirectoriesLoadedLocked();
@@ -695,11 +1049,12 @@ namespace TiefseeFilterApp
             var res = new Dictionary<string, object>
             {
                 { "api_up", apiUp }, { "api_error", apiError }, { "groups", list },
-                { "include_friends", _config.qce_include_friends }
+                { "include_friends", acctCfg.include_friends }, { "new_group_days", acctCfg.new_group_days },
+                { "quick_login_uin", acctCfg.quick_login_uin ?? "" }, { "self_uin", effectiveSelfUin }
             };
             if (fetchFriends)
             {
-                var selectedFriends = new HashSet<string>(_config.qce_export_friends ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
+                var selectedFriends = new HashSet<string>(acctCfg.friends ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
                 var byFriend = new Dictionary<string, Dictionary<string, object>>(StringComparer.OrdinalIgnoreCase);
                 foreach (var f in friendsList)
                 {
@@ -766,39 +1121,79 @@ namespace TiefseeFilterApp
 #else
             if (body.ContainsKey("export_dir")) { string ed = GetBodyStr(body, "export_dir", "").Trim(); if (ed.Length > 0) _config.qce_export_dir = ed; }
 #endif
+            string explicitAccountUin = GetBodyStr(body, "account_uin", "").Trim();
+            string cleanExplicit = PureQqRe.IsMatch(explicitAccountUin) ? explicitAccountUin : "";
+            if (body.ContainsKey("quick_login_uin"))
+            {
+                string qUin = GetBodyStr(body, "quick_login_uin", "").Trim();
+                if (qUin.Length > 0 && !PureQqRe.IsMatch(qUin))
+                    return new Dictionary<string, object> { { "error", "快速登录 QQ 号格式不对（需 5–12 位数字）。" } };
+            }
+            bool dummyOnline; string liveSelfUin, dummyNick;
+            bool apiUp = TryProbeQceAccount(1500, out dummyOnline, out liveSelfUin, out dummyNick);
+            var stateAll = LoadQceExportStateAll();
+            string effectiveSelfUin = ResolveEffectiveSelfUin(apiUp, liveSelfUin, cleanExplicit, stateAll);
+            QceAccountConfig acct = null;
+            if (!string.IsNullOrEmpty(effectiveSelfUin))
+            {
+                if (_config.qce_accounts == null) _config.qce_accounts = new Dictionary<string, QceAccountConfig>();
+                if (!_config.qce_accounts.TryGetValue(effectiveSelfUin, out acct) || acct == null)
+                {
+                    acct = CloneAccountConfig(GetEffectiveQceAccountConfig(effectiveSelfUin, stateAll));
+                    _config.qce_accounts[effectiveSelfUin] = acct;
+                }
+            }
+
             if (body.ContainsKey("groups"))
             {
                 var groups = new List<string>();
                 var arr = JGet(body, "groups") as IList;
                 if (arr != null) foreach (object o in arr) { string s = ToInvariantString(o); if (PureQqRe.IsMatch(s) && !groups.Contains(s)) groups.Add(s); }
-                _config.qce_export_groups = groups;
-                _config.qce_groups_set = true;
+                if (acct != null) { acct.groups = groups; acct.groups_set = true; }
+                else { _config.qce_export_groups = groups; _config.qce_groups_set = true; }
             }
             if (body.ContainsKey("qce_include_friends") || body.ContainsKey("include_friends"))
-                _config.qce_include_friends = GetBodyBool(body, body.ContainsKey("qce_include_friends") ? "qce_include_friends" : "include_friends", false);
+            {
+                bool inc = GetBodyBool(body, body.ContainsKey("qce_include_friends") ? "qce_include_friends" : "include_friends", false);
+                if (acct != null) acct.include_friends = inc; else _config.qce_include_friends = inc;
+            }
             if (body.ContainsKey("friends"))
             {
                 var friends = new List<string>();
                 var farr = JGet(body, "friends") as IList;
                 if (farr != null) foreach (object o in farr) { string s = ToInvariantString(o).Trim(); if (s.Length > 0 && !friends.Contains(s)) friends.Add(s); }
-                _config.qce_export_friends = friends;
+                if (acct != null) acct.friends = friends; else _config.qce_export_friends = friends;
             }
-            if (body.ContainsKey("new_group_days")) _config.qce_new_group_days = Math.Max(0, GetBodyInt(body, "new_group_days", 30));
+            if (body.ContainsKey("new_group_days"))
+            {
+                int nd = Math.Max(0, GetBodyInt(body, "new_group_days", 30));
+                if (acct != null) acct.new_group_days = nd; else _config.qce_new_group_days = nd;
+            }
+            if (body.ContainsKey("quick_login_uin"))
+            {
+                string qUin = GetBodyStr(body, "quick_login_uin", "").Trim();
+                if (acct != null) acct.quick_login_uin = qUin; else _config.qce_quick_login_uin = qUin;
+            }
+            if (acct != null && (apiUp || string.IsNullOrEmpty(cleanExplicit) || effectiveSelfUin == stateAll.LastSelfUin))
+                MirrorAccountConfigToTopLevel(acct);
             if (body.ContainsKey("auto_close")) _config.qce_auto_close = GetBodyBool(body, "auto_close", false);
             if (body.ContainsKey("auto_control")) _config.qce_auto_control = GetBodyBool(body, "auto_control", false);
             SaveConfig();
             var info = DetectQce(_config.qce_dir);
-            var result = new Dictionary<string, object> { { "ok", true }, { "edition", info.Edition }, { "qce_version", info.QceVersion }, { "napcat_version", info.NapcatVersion }, { "accounts", info.Accounts } };
+            var activeAcct = acct ?? CloneTopLevelAccountConfig();
+            var result = new Dictionary<string, object> { { "ok", true }, { "edition", info.Edition }, { "qce_version", info.QceVersion }, { "napcat_version", info.NapcatVersion }, { "accounts", info.Accounts }, { "self_uin", effectiveSelfUin } };
 #if MACOS
             result["export_dir"] = _config.qce_export_dir;
             result["auto_control"] = QceAutoControlOn;
-            result["include_friends"] = _config.qce_include_friends;
+            result["include_friends"] = activeAcct.include_friends;
+            result["new_group_days"] = activeAcct.new_group_days;
+            result["quick_login_uin"] = activeAcct.quick_login_uin ?? "";
 #endif
             return result;
         }
 
         // ---------- 一键更新：（必要时启动 QCE）→ 按群/好友分块导出新消息 → 即时同步 →（可选）关闭 ----------
-        private static Dictionary<string, object> StartQceUpdate(bool closeQq, bool keepQq, List<string> groups, List<string> friends = null, string mode = "")
+        private static Dictionary<string, object> StartQceUpdate(bool closeQq, bool keepQq, List<string> groups, List<string> friends = null, string mode = "", string explicitAccountUin = "", string quickLoginUin = "")
         {
             lock (_qceJobLock) { if (_qceJob.Running) return new Dictionary<string, object> { { "error", "已有一个更新任务在进行中" } }; }
             string qceDirectory = _config.qce_dir;
@@ -813,9 +1208,16 @@ namespace TiefseeFilterApp
             bool isBackfill = normMode == "backfill";
             bool semiAuto = normMode == "incremental" || isBackfill;
 
+            bool dummyOnline; string liveSelfUin, dummyNick;
+            bool apiUp = TryProbeQceAccount(1500, out dummyOnline, out liveSelfUin, out dummyNick);
+            var stateAll = LoadQceExportStateAll();
+            string cleanExplicit = PureQqRe.IsMatch((explicitAccountUin ?? "").Trim()) ? explicitAccountUin.Trim() : "";
+            string effectiveSelfUin = ResolveEffectiveSelfUin(apiUp, liveSelfUin, cleanExplicit, stateAll);
+            var acctCfg = GetEffectiveQceAccountConfig(effectiveSelfUin, stateAll);
+
             bool hasExplicit = (groups != null && groups.Count > 0) || (friends != null && friends.Count > 0);
-            var targetGroups = hasExplicit ? (groups ?? new List<string>()) : DefaultQceExportGroups();
-            var targetFriends = hasExplicit ? (friends ?? new List<string>()) : (_config.qce_include_friends ? new List<string>(_config.qce_export_friends ?? new List<string>()) : new List<string>());
+            var targetGroups = hasExplicit ? (groups ?? new List<string>()) : DefaultQceExportGroupsForAccount(effectiveSelfUin, acctCfg, stateAll, null);
+            var targetFriends = hasExplicit ? (friends ?? new List<string>()) : (acctCfg.include_friends ? new List<string>(acctCfg.friends ?? new List<string>()) : new List<string>());
 
             var targets = new List<QceTarget>();
             foreach (string g in targetGroups)
@@ -824,23 +1226,18 @@ namespace TiefseeFilterApp
                 if (!string.IsNullOrEmpty(f)) targets.Add(new QceTarget { IsFriend = true, ConfigKey = f, StateKey = f, PeerUid = f, PeerUin = f, Name = f });
 
             if (targets.Count == 0)
-                return new Dictionary<string, object> { { "error", _config.qce_include_friends ? "还没有要导出的群或好友：请在「QCE 设置」里勾选" : "还没有要导出的群：请在「QCE 设置」里勾选" } };
-
-            bool apiUp = TryProbeQceAccount(1500, out _, out string liveSelfUin, out _);
+                return new Dictionary<string, object> { { "error", acctCfg.include_friends ? "还没有要导出的群或好友：请在「QCE 设置」里勾选" : "还没有要导出的群：请在「QCE 设置」里勾选" } };
 
             if (isBackfill)
             {
-                var stateAll = LoadQceExportStateAll();
                 targets = targets.Where(t =>
                 {
                     if (!t.IsFriend)
-                    {
-                        Dictionary<string, object> st;
-                        stateAll.Groups.TryGetValue(t.StateKey, out st);
-                        return NeedsQceBackfill(st);
-                    }
-                    if (!apiUp) return true; // QCE not started yet: resolve logged-in account once ready
-                    return NeedsQceBackfill(LookupFriendCheckpoint(stateAll, liveSelfUin, t.ConfigKey, t.PeerUid));
+                        return !apiUp && string.IsNullOrEmpty(effectiveSelfUin)
+                            ? true
+                            : NeedsQceBackfill(LookupGroupCheckpoint(stateAll, effectiveSelfUin, t.ConfigKey));
+                    if (!apiUp && string.IsNullOrEmpty(effectiveSelfUin)) return true;
+                    return NeedsQceBackfill(LookupFriendCheckpoint(stateAll, effectiveSelfUin, t.ConfigKey, t.PeerUid));
                 }).ToList();
                 if (targets.Count == 0)
                     return new Dictionary<string, object> { { "error", "没有需要补拉的缺失或断层会话" } };
@@ -849,8 +1246,8 @@ namespace TiefseeFilterApp
             if (!apiUp)
             {
 #if MACOS
-                if (!QceAutoControlOn && !semiAuto)
-                    return new Dictionary<string, object> { { "error", "请先手动启动 QCE 并登录 QQ，再一键更新。" } };
+                if (!QceAutoControlOn)
+                    return new Dictionary<string, object> { { "error", "未开启「自动开关 QCE」，无法自动启动 QCE 或关闭桌面 QQ。请先手动启动 QCE 并登录 QQ，或在「QCE 设置」里开启自动开关。" } };
 #endif
                 var procs = ScanQqProcesses();
                 if (procs.Injected.Count == 0 && procs.Plain.Count > 0 && !closeQq && !keepQq)
@@ -866,7 +1263,8 @@ namespace TiefseeFilterApp
 #endif
                 _qceJob = job;
             }
-            var th = new Thread(() => RunQceUpdate(job, info, !apiUp, closeQq, keepQq, targets, isBackfill, semiAuto)) { IsBackground = true, Name = "QceUpdate" };
+            string resolvedQuickLogin = PureQqRe.IsMatch((quickLoginUin ?? "").Trim()) ? quickLoginUin.Trim() : (acctCfg.quick_login_uin ?? "");
+            var th = new Thread(() => RunQceUpdate(job, info, !apiUp, closeQq, keepQq, targets, isBackfill, semiAuto, hasExplicit, resolvedQuickLogin)) { IsBackground = true, Name = "QceUpdate" };
             th.Start();
             return new Dictionary<string, object> { { "ok", true }, { "groups", targets.Count }, { "starting", !apiUp } };
         }
@@ -878,7 +1276,17 @@ namespace TiefseeFilterApp
             lock (_qceJobLock) { if (phase != null) job.Phase = phase; if (message != null) job.Message = message; }
         }
 
-        private static void RunQceUpdate(QceJob job, QceInfo info, bool needStart, bool closeQq, bool keepQq, List<QceTarget> targets, bool isBackfill, bool semiAuto)
+        private static void UpdateActiveStartingJobMessage(string message)
+        {
+            if (string.IsNullOrEmpty(message)) return;
+            lock (_qceJobLock)
+            {
+                if (_qceJob.Running && _qceJob.Phase == "starting")
+                    _qceJob.Message = message;
+            }
+        }
+
+        private static void RunQceUpdate(QceJob job, QceInfo info, bool needStart, bool closeQq, bool keepQq, List<QceTarget> targets, bool isBackfill, bool semiAuto, bool hasExplicit = false, string quickLoginUin = "")
         {
             var sw = Stopwatch.StartNew();
             try
@@ -887,7 +1295,7 @@ namespace TiefseeFilterApp
                 {
 #if MACOS
                     if (job.Cancel) { SetJob(job, "cancelled", "已取消一键更新"); return; }
-                    var r = StartQce(closeQq, keepQq, jobOwned: semiAuto);
+                    var r = StartQce(closeQq, keepQq, jobOwned: semiAuto, quickLoginUin: quickLoginUin);
 #else
                     var r = StartQce(closeQq, keepQq);
 #endif
@@ -906,34 +1314,112 @@ namespace TiefseeFilterApp
                         int.TryParse(Environment.GetEnvironmentVariable("KOKOMI_QCE_TEST_READY_ATTEMPTS"), out int fixtureAttempts) &&
                         fixtureAttempts is > 0 and <= 5)
                         readyAttempts = fixtureAttempts;
-#endif
+                    int totalWaitMs = readyAttempts * 2000;
+                    var waitWatch = Stopwatch.StartNew();
+                    DateTime? launcherExitedAt = null;
+                    DateTime? errorObservedAt = null;
+                    long lastProbeMs = -10000;
+                    bool ready = false;
+                    while (!job.Cancel && waitWatch.ElapsedMilliseconds < totalWaitMs)
+                    {
+                        var t = GetMacLauncherTelemetry();
+                        if (t.NeedQr)
+                        {
+                            string qrText = "等待扫码登录 QQ" + (t.Hint.Length > 0 ? "：" + t.Hint : "");
+                            if (t.QrUrl.Length > 0 && qrText.IndexOf(t.QrUrl, StringComparison.Ordinal) < 0)
+                                qrText += "（" + t.QrUrl + "）";
+                            SetJob(job, "starting", qrText);
+                        }
+                        else if (t.Hint.Length > 0)
+                        {
+                            SetJob(job, "starting", "正在启动 QCE：" + t.Hint);
+                        }
+
+                        long nowMs = waitWatch.ElapsedMilliseconds;
+                        if (nowMs - lastProbeMs >= 800 || IsQcePortOpen(80))
+                        {
+                            lastProbeMs = nowMs;
+                            if (QceApiReady(1200))
+                            {
+                                ClearMacLauncherQrOnReady();
+                                ready = true;
+                                break;
+                            }
+                        }
+
+                        if (t.Exited)
+                        {
+                            if (!string.IsNullOrEmpty(t.Error))
+                                throw new Exception(t.Error);
+                            if (t.ExitCode != 0 && ScanQqProcesses().Injected.Count == 0)
+                                throw new Exception("QCE 启动器提前退出（退出码 " + t.ExitCode + "）" + (t.Hint.Length > 0 ? "：" + t.Hint : ""));
+                            if (!launcherExitedAt.HasValue) launcherExitedAt = DateTime.UtcNow;
+                            if ((DateTime.UtcNow - launcherExitedAt.Value).TotalMilliseconds >= 1500 && ScanQqProcesses().Injected.Count == 0)
+                                throw new Exception("QCE 启动器已退出但服务未就绪" + (t.Hint.Length > 0 ? "：" + t.Hint : ""));
+                        }
+                        else if (!string.IsNullOrEmpty(t.Error))
+                        {
+                            if (!errorObservedAt.HasValue) errorObservedAt = DateTime.UtcNow;
+                            if ((DateTime.UtcNow - errorObservedAt.Value).TotalMilliseconds >= 1000 && ScanQqProcesses().Injected.Count == 0)
+                                throw new Exception(t.Error);
+                        }
+                        Thread.Sleep(200);
+                    }
+#else
                     bool ready = false;
                     for (int i = 0; i < readyAttempts && !job.Cancel; i++) { if (QceApiReady(1500)) { ready = true; break; } Thread.Sleep(2000); }
+#endif
                     if (!ready) throw new Exception(job.Cancel ? "已取消" : "等待 " + (readyAttempts * 2) + " 秒 QCE 仍未就绪：请确认 QQ 已登录，或在 QCE 网页检查状态");
                 }
 
+                bool activeOnline; string activeSelfUin, activeNick;
+                TryProbeQceAccount(1500, out activeOnline, out activeSelfUin, out activeNick);
+                var state = LoadQceExportStateAll();
+                var activeCfg = GetEffectiveQceAccountConfig(activeSelfUin, state);
+
                 var qceGroups = new Dictionary<string, string>();
-                if (targets.Any(t => !t.IsFriend))
+                bool needGroupList = needStart || targets.Any(t => !t.IsFriend) || !string.IsNullOrEmpty(activeSelfUin);
+                if (needGroupList)
                 {
                     SetJob(job, "exporting", "正在读取群列表…");
                     try { foreach (var kv in FetchQceGroups()) qceGroups[kv.Key] = FirstNonEmpty(JStr(kv.Value, "groupName"), JStr(kv.Value, "name"), kv.Key); }
                     catch (Exception ex) { LogWarn("获取 QCE 群列表失败，按已知群名导出：" + ex.Message); }
                 }
                 var qceFriends = new List<QceFriendInfo>();
-                if (targets.Any(t => t.IsFriend))
+                bool needFriendList = targets.Any(t => t.IsFriend) || (needStart && !hasExplicit && activeCfg.include_friends);
+                if (needFriendList)
                 {
                     SetJob(job, "exporting", "正在读取好友列表…");
                     try { qceFriends = FetchQceFriends(); }
                     catch (Exception ex) { LogWarn("获取 QCE 好友列表失败，按已知信息导出：" + ex.Message); }
                 }
 
-                TryProbeQceAccount(1500, out _, out string activeSelfUin, out _);
-                var state = LoadQceExportStateAll();
-                var latest = new Dictionary<long, long>();
-                lock (_srcLock)
+                if (!string.IsNullOrEmpty(activeSelfUin))
+                    ClaimUnclaimedAndMergeAliases(state, activeSelfUin, qceGroups.Count > 0 ? (ICollection<string>)qceGroups.Keys : null, qceFriends.Count > 0 ? qceFriends : null);
+
+                if (needStart && !hasExplicit && !string.IsNullOrEmpty(activeSelfUin))
                 {
-                    ScanAllSourceStatsLocked(out _, out _, latest, null);
+                    activeCfg = GetEffectiveQceAccountConfig(activeSelfUin, state);
+                    var rGroups = DefaultQceExportGroupsForAccount(activeSelfUin, activeCfg, state, qceGroups.Count > 0 ? (ICollection<string>)qceGroups.Keys : null);
+                    var rFriends = activeCfg.include_friends ? new List<string>(activeCfg.friends ?? new List<string>()) : new List<string>();
+                    var resolvedTargets = new List<QceTarget>();
+                    foreach (string g in rGroups)
+                        if (!string.IsNullOrEmpty(g)) resolvedTargets.Add(new QceTarget { IsFriend = false, ConfigKey = g, StateKey = g, PeerUid = g, PeerUin = g, Name = g });
+                    foreach (string f in rFriends)
+                        if (!string.IsNullOrEmpty(f)) resolvedTargets.Add(new QceTarget { IsFriend = true, ConfigKey = f, StateKey = f, PeerUid = f, PeerUin = f, Name = f });
+                    if (isBackfill)
+                    {
+                        resolvedTargets = resolvedTargets.Where(t =>
+                            !t.IsFriend
+                                ? NeedsQceBackfill(LookupGroupCheckpoint(state, activeSelfUin, t.ConfigKey))
+                                : NeedsQceBackfill(LookupFriendCheckpoint(state, activeSelfUin, t.ConfigKey, t.PeerUid))).ToList();
+                    }
+                    if (resolvedTargets.Count == 0)
+                        throw new Exception(isBackfill ? "当前账号没有需要补拉的缺失或断层会话" : "当前账号还没有要导出的群或好友：请在「QCE 设置」里勾选");
+                    targets = resolvedTargets;
+                    lock (_qceJobLock) { job.Total = targets.Count; }
                 }
+
                 string outDir = (_config.qce_export_dir ?? "").Trim();
                 if (string.IsNullOrEmpty(outDir)) outDir = DefaultQceExportsDir;
 
@@ -962,7 +1448,7 @@ namespace TiefseeFilterApp
                             target.Name = matched.Name;
                             peerKey = matched.Key;
                         }
-                        target.StateKey = FriendStateKey(activeSelfUin, peerKey);
+                        target.StateKey = peerKey;
                         if (isBackfill && needStart)
                         {
                             var friendSt = LookupFriendCheckpoint(state, activeSelfUin, peerKey, target.ConfigKey, target.PeerUid);
@@ -994,7 +1480,7 @@ namespace TiefseeFilterApp
 
                     try
                     {
-                        ExportTargetReverseChunked(job, target, activeSelfUin, outDir, state, latest, isBackfill, result);
+                        ExportTargetReverseChunked(job, target, activeSelfUin, outDir, state, activeCfg.new_group_days, isBackfill, result);
                     }
                     catch (Exception ex)
                     {
@@ -1123,33 +1609,48 @@ namespace TiefseeFilterApp
 
         private static void SaveTargetCheckpoint(QceExportStateData state, QceTarget target, ChunkRunProgress cp, bool historyComplete, string lastError)
         {
-            var map = target.IsFriend ? state.Friends : state.Groups;
-            bool hasGap = cp.HasPendingGap;
-            var entry = new Dictionary<string, object>
+            lock (_qceStateLock)
             {
-                { "name", target.Name },
-                { "earliest_done", cp.EarliestDone },
-                { "latest_done", cp.LatestDone },
-                { "last_end", cp.LatestDone },
-                { "history_complete", !hasGap && historyComplete },
-                { "last_error", lastError ?? "" },
-                { "last_export", cp.LastExport },
-                { "messages", cp.TotalMsgs },
-                { "file", cp.LastFile ?? "" }
-            };
-            if (target.IsFriend && !string.IsNullOrEmpty(cp.SelfUin))
-                entry["self_uin"] = cp.SelfUin;
-            if (hasGap)
-            {
-                entry["pending_gap_start"] = cp.PendingGapStart;
-                entry["pending_gap_end"] = cp.PendingGapEnd;
-                entry["pending_tail_end"] = cp.PendingTailEnd;
-                entry["gap_prior_complete"] = cp.GapPriorComplete;
+                var map = target.IsFriend ? state.GetFriendsMap(cp.SelfUin, true) : state.GetGroupsMap(cp.SelfUin, true);
+                bool hasGap = cp.HasPendingGap;
+                bool verifiedComplete = !hasGap && historyComplete;
+                var entry = new Dictionary<string, object>
+                {
+                    { "name", target.Name },
+                    { "earliest_done", cp.EarliestDone },
+                    { "latest_done", cp.LatestDone },
+                    { "last_end", cp.LatestDone },
+                    { "history_complete", verifiedComplete },
+                    { "history_complete_verified", verifiedComplete },
+                    { "last_error", lastError ?? "" },
+                    { "last_export", cp.LastExport },
+                    { "messages", cp.TotalMsgs },
+                    { "file", cp.LastFile ?? "" }
+                };
+                if (!string.IsNullOrEmpty(cp.SelfUin))
+                    entry["self_uin"] = cp.SelfUin;
+                if (target.IsFriend)
+                {
+                    if (!string.IsNullOrEmpty(target.PeerUid)) entry["uid"] = target.PeerUid;
+                    if (!string.IsNullOrEmpty(target.PeerUin)) entry["uin"] = target.PeerUin;
+                    foreach (string alias in new[] { target.ConfigKey, target.PeerUid, target.PeerUin, !string.IsNullOrEmpty(cp.SelfUin) ? cp.SelfUin + ":" + target.StateKey : "", !string.IsNullOrEmpty(cp.SelfUin) ? cp.SelfUin + ":" + target.PeerUid : "" })
+                    {
+                        if (!string.IsNullOrEmpty(alias) && !string.Equals(alias, target.StateKey, StringComparison.OrdinalIgnoreCase))
+                            map.Remove(alias);
+                    }
+                }
+                if (hasGap)
+                {
+                    entry["pending_gap_start"] = cp.PendingGapStart;
+                    entry["pending_gap_end"] = cp.PendingGapEnd;
+                    entry["pending_tail_end"] = cp.PendingTailEnd;
+                    entry["gap_prior_complete"] = cp.GapPriorComplete;
+                }
+                map[target.StateKey] = entry;
+                if (!string.IsNullOrEmpty(cp.SelfUin))
+                    state.LastSelfUin = cp.SelfUin;
+                SaveQceExportStateLocked(state);
             }
-            map[target.StateKey] = entry;
-            if (target.IsFriend && !string.IsNullOrEmpty(cp.SelfUin))
-                state.LastSelfUin = cp.SelfUin;
-            SaveQceExportState(state);
         }
 
         private static void ClearPendingGapAndPromoteTail(ChunkRunProgress cp)
@@ -1164,17 +1665,17 @@ namespace TiefseeFilterApp
         }
 
         private static void ExportTargetReverseChunked(QceJob job, QceTarget target, string activeSelfUin, string outDir, QceExportStateData state,
-            Dictionary<long, long> archiveLatest, bool isBackfill, Dictionary<string, object> result)
+            int newGroupDays, bool isBackfill, Dictionary<string, object> result)
         {
             Dictionary<string, object> st = null;
             if (target.IsFriend)
                 st = LookupFriendCheckpoint(state, activeSelfUin, target.ConfigKey, target.PeerUin, target.PeerUid);
             else
-                state.Groups.TryGetValue(target.StateKey, out st);
+                st = LookupGroupCheckpoint(state, activeSelfUin, target.StateKey);
 
             long prevEarliest = GetStateLong(st, "earliest_done", 0);
             long prevLatest = GetStateLatestDone(st);
-            bool prevComplete = GetStateBool(st, "history_complete", false);
+            bool prevComplete = GetStateBool(st, "history_complete", false) && GetStateBool(st, "history_complete_verified", false);
             string prevError = JStr(st, "last_error");
             long prevGapStart = GetStateLong(st, "pending_gap_start", 0);
             long prevGapEnd = GetStateLong(st, "pending_gap_end", 0);
@@ -1191,7 +1692,7 @@ namespace TiefseeFilterApp
                 PendingGapStart = hasPrevGap ? prevGapStart : 0,
                 PendingGapEnd = hasPrevGap ? prevGapEnd : 0,
                 PendingTailEnd = hasPrevGap ? prevTailEnd : 0,
-                GapPriorComplete = hasPrevGap ? GetStateBool(st, "gap_prior_complete", prevComplete) : prevComplete,
+                GapPriorComplete = hasPrevGap ? GetStateBool(st, "gap_prior_complete", false) : prevComplete,
                 SelfUin = activeSelfUin ?? "",
                 ActiveMidRunError = prevComplete ? "" : prevError,
                 TotalMsgs = GetStateInt(st, "messages", 0),
@@ -1207,7 +1708,7 @@ namespace TiefseeFilterApp
             {
                 long anchor = Math.Max(prevLatest, cp.PendingTailEnd);
                 if (anchor <= 0) anchor = now;
-                long desiredFloor = _config.qce_new_group_days > 0 ? Math.Max(0, anchor - _config.qce_new_group_days * 86400L) : 0;
+                long desiredFloor = (prevLatest == 0 && newGroupDays > 0) ? Math.Max(0, anchor - newGroupDays * 86400L) : 0;
                 result["range_from"] = formatRangeFrom(desiredFloor);
                 if (prevLatest == 0)
                 {
@@ -1217,7 +1718,7 @@ namespace TiefseeFilterApp
                 }
                 else
                 {
-                    if (prevEarliest == 0 || prevEarliest > desiredFloor)
+                    if (!cp.GapPriorComplete && (prevEarliest == 0 || prevEarliest > desiredFloor))
                     {
                         long oldEnd = prevEarliest == 0 ? prevLatest : prevEarliest;
                         cp.ContiguousBase = 0;
@@ -1228,12 +1729,12 @@ namespace TiefseeFilterApp
                     {
                         cp.ContiguousBase = cp.LatestDone;
                         cp.ActiveWindowStart = cp.PendingGapStart;
-                        RunReverseChunkWindow(job, target, outDir, state, cp, cp.PendingGapStart, cp.PendingGapEnd);
-                        if (!cp.HadFailure && !job.Cancel && cp.HasPendingGap)
+                        bool gapCompleted = RunReverseChunkWindow(job, target, outDir, state, cp, cp.PendingGapStart, cp.PendingGapEnd);
+                        if (gapCompleted && !cp.HadFailure && !job.Cancel && cp.HasPendingGap)
                             ClearPendingGapAndPromoteTail(cp);
                     }
                     if (!cp.HadFailure && !job.Cancel && !cp.HasPendingGap && cp.LatestDone > 0 &&
-                        (now - cp.LatestDone >= 600 || ((prevEarliest == 0 || prevEarliest <= desiredFloor) && !string.IsNullOrEmpty(prevError) && !cp.GapClearedThisRun)))
+                        (now - cp.LatestDone >= 600 || (cp.GapPriorComplete && !string.IsNullOrEmpty(prevError) && !cp.GapClearedThisRun)))
                     {
                         long tailStart = Math.Max(0, cp.LatestDone - 600);
                         cp.ContiguousBase = cp.LatestDone;
@@ -1242,7 +1743,7 @@ namespace TiefseeFilterApp
                     }
                 }
                 willMarkComplete = !cp.HadFailure && !job.Cancel && !cp.HasPendingGap &&
-                    (cp.ChunksSucceeded > 0 || cp.HitNoMoreFloor || (cp.EarliestDone > 0 && cp.EarliestDone <= desiredFloor));
+                    (cp.GapPriorComplete || cp.HitNoMoreFloor);
             }
             else
             {
@@ -1253,8 +1754,8 @@ namespace TiefseeFilterApp
                         result["range_from"] = formatRangeFrom(cp.PendingGapStart);
                         cp.ContiguousBase = cp.LatestDone;
                         cp.ActiveWindowStart = cp.PendingGapStart;
-                        RunReverseChunkWindow(job, target, outDir, state, cp, cp.PendingGapStart, cp.PendingGapEnd);
-                        if (!cp.HadFailure && !job.Cancel && cp.HasPendingGap)
+                        bool gapCompleted = RunReverseChunkWindow(job, target, outDir, state, cp, cp.PendingGapStart, cp.PendingGapEnd);
+                        if (gapCompleted && !cp.HadFailure && !job.Cancel && cp.HasPendingGap)
                             ClearPendingGapAndPromoteTail(cp);
                     }
                     if (!cp.HadFailure && !job.Cancel && !cp.HasPendingGap)
@@ -1270,25 +1771,12 @@ namespace TiefseeFilterApp
                 }
                 else
                 {
-                    long start = 0;
-                    long arch = 0, gcode;
-                    if (!target.IsFriend && long.TryParse(target.ConfigKey, out gcode)) archiveLatest.TryGetValue(gcode, out arch);
-                    if (arch > 0)
-                    {
-                        start = Math.Max(0, arch - 600);
-                        willMarkComplete = _config.qce_new_group_days > 0 && start <= now - _config.qce_new_group_days * 86400L;
-                    }
-                    else
-                    {
-                        start = _config.qce_new_group_days > 0 ? Math.Max(0, now - _config.qce_new_group_days * 86400L) : 0;
-                        willMarkComplete = true;
-                    }
+                    long start = newGroupDays > 0 ? Math.Max(0, now - newGroupDays * 86400L) : 0;
                     cp.ContiguousBase = 0;
                     cp.ActiveWindowStart = start;
                     result["range_from"] = formatRangeFrom(start);
                     RunReverseChunkWindow(job, target, outDir, state, cp, start, now);
-                    if (cp.HitNoMoreFloor && !cp.HadFailure && !job.Cancel && !cp.HasPendingGap)
-                        willMarkComplete = true;
+                    willMarkComplete = !cp.HadFailure && !job.Cancel && !cp.HasPendingGap && cp.HitNoMoreFloor;
                 }
             }
 
@@ -1351,7 +1839,7 @@ namespace TiefseeFilterApp
             lock (_qceJobLock) { job.Done++; job.Results.Add(result); }
         }
 
-        private static void RunReverseChunkWindow(QceJob job, QceTarget target, string outDir, QceExportStateData state,
+        private static bool RunReverseChunkWindow(QceJob job, QceTarget target, string outDir, QceExportStateData state,
             ChunkRunProgress cp, long rangeStart, long rangeEnd)
         {
             const long DaySec = 86400L;
@@ -1359,6 +1847,8 @@ namespace TiefseeFilterApp
             const long MinHistoryEpoch = 946684800L; // 2000-01-01
             long curEnd = rangeEnd;
             long maxSpan = MaxChunkSec;
+            int consecutiveEmptyChunks = 0;
+            long consecutiveEmptySpan = 0;
 
             while (curEnd > rangeStart && !job.Cancel)
             {
@@ -1378,8 +1868,26 @@ namespace TiefseeFilterApp
                 cp.LastStatus = status;
                 if (status == "completed" || status == "success")
                 {
-                    CommitChunkCompletion(outDir, state, target, cp, chunkStart, curEnd, msgCount, fileName, filePath);
+                    if (!CommitChunkCompletion(outDir, state, target, cp, chunkStart, curEnd, msgCount, fileName, filePath))
+                        return false;
+                    if (msgCount == 0)
+                    {
+                        consecutiveEmptyChunks++;
+                        consecutiveEmptySpan += (curEnd - chunkStart);
+                    }
+                    else
+                    {
+                        consecutiveEmptyChunks = 0;
+                        consecutiveEmptySpan = 0;
+                    }
                     curEnd = chunkStart;
+                    if (maxSpan < MaxChunkSec)
+                        maxSpan = Math.Min(MaxChunkSec, maxSpan * 2);
+                    if (rangeStart == 0 && consecutiveEmptyChunks >= 3 && consecutiveEmptySpan >= 90L * DaySec)
+                    {
+                        cp.HitNoMoreFloor = true;
+                        break;
+                    }
                     continue;
                 }
                 if (status == "cancelled" && job.Cancel) break;
@@ -1411,7 +1919,18 @@ namespace TiefseeFilterApp
                         cp.LastStatus = status;
                         if (status == "completed" || status == "success")
                         {
-                            CommitChunkCompletion(outDir, state, target, cp, subStart, curEnd, msgCount, fileName, filePath);
+                            if (!CommitChunkCompletion(outDir, state, target, cp, subStart, curEnd, msgCount, fileName, filePath))
+                                return false;
+                            if (msgCount == 0)
+                            {
+                                consecutiveEmptyChunks++;
+                                consecutiveEmptySpan += (curEnd - subStart);
+                            }
+                            else
+                            {
+                                consecutiveEmptyChunks = 0;
+                                consecutiveEmptySpan = 0;
+                            }
                             curEnd = subStart;
                             maxSpan = Math.Min(maxSpan, subSpan);
                             splitSucceeded = true;
@@ -1422,12 +1941,20 @@ namespace TiefseeFilterApp
                         {
                             cp.HadFailure = true;
                             cp.FatalErr = status == "timeout" ? "等待超过 60 分钟" : (taskErr.Length > 0 ? taskErr : "QCE 任务状态：" + status);
-                            return;
+                            return false;
                         }
                         lastFailedSpan = curEnd - subStart;
                     }
                     if (job.Cancel) break;
-                    if (splitSucceeded) continue;
+                    if (splitSucceeded)
+                    {
+                        if (rangeStart == 0 && consecutiveEmptyChunks >= 3 && consecutiveEmptySpan >= 90L * DaySec)
+                        {
+                            cp.HitNoMoreFloor = true;
+                            break;
+                        }
+                        continue;
+                    }
                     if (IsQceNoMoreMsgError(taskErr) && !outerWasRetryLimit) { cp.HitNoMoreFloor = true; break; }
                     cp.HadFailure = true;
                     string failMsg = status == "timeout" ? "等待超过 60 分钟" : (taskErr.Length > 0 ? taskErr : "QCE 任务状态：" + status);
@@ -1441,13 +1968,28 @@ namespace TiefseeFilterApp
                 cp.FatalErr = status == "timeout" ? "等待超过 60 分钟" : (taskErr.Length > 0 ? taskErr : "QCE 任务状态：" + status);
                 break;
             }
+            return !cp.HadFailure && !job.Cancel && curEnd <= rangeStart;
         }
 
-        private static void CommitChunkCompletion(string outDir, QceExportStateData state, QceTarget target, ChunkRunProgress cp,
+        private static bool CommitChunkCompletion(string outDir, QceExportStateData state, QceTarget target, ChunkRunProgress cp,
             long chunkStart, long chunkEnd, int msgCount, string fileName, string filePath)
         {
             string resolved = !string.IsNullOrEmpty(filePath) ? filePath : (!string.IsNullOrEmpty(fileName) && !string.IsNullOrEmpty(outDir) ? Path.Combine(outDir, fileName) : "");
-            if (!string.IsNullOrEmpty(resolved)) SyncSingleQceFile(resolved, true);
+            if (!string.IsNullOrEmpty(resolved))
+            {
+                if (!SyncSingleQceFile(resolved, true))
+                {
+                    cp.HadFailure = true;
+                    cp.FatalErr = "导出文件缺失或同步入库失败：" + Path.GetFileName(resolved);
+                    return false;
+                }
+            }
+            else if (msgCount > 0)
+            {
+                cp.HadFailure = true;
+                cp.FatalErr = "QCE 返回导出完成（" + msgCount + " 条消息），但未提供导出文件路径";
+                return false;
+            }
             cp.ChunksSucceeded++;
             cp.SessionMsgs += msgCount;
             cp.TotalMsgs += msgCount;
@@ -1478,6 +2020,7 @@ namespace TiefseeFilterApp
             cp.LastExport = UnixNow();
             if (!string.IsNullOrEmpty(fileName)) cp.LastFile = fileName;
             SaveTargetCheckpoint(state, target, cp, false, cp.ActiveMidRunError ?? "");
+            return true;
         }
 
         private static bool IsQceNoMoreMsgError(string err)

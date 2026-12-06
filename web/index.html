@@ -868,7 +868,7 @@
         <div class='fld-label'><span id='qceGroupLabel'>② 要更新的群（一键更新时逐个导出这些群的新消息）</span><span id='grpCount'></span></div>
         <div class='fld-row' style='margin-bottom:6px;'>
           <input type='text' id='grpSearch' placeholder='搜索群名 / 群号' oninput='renderQceGroups()' style='flex:1;' />
-          <button onclick='setAllQceGroups(true)'>全选</button><button onclick='setAllQceGroups(false)'>全不选</button><button id='btnModalBackfill' onclick='closeQceSettings(); qceUpdate("backfill")' title='补拉上次未完成或失败的群/好友历史记录'>补拉缺失/断层群</button><button class='icon' onclick='loadQceGroups()' title='重新读取群列表'><svg class='i'><use href='#i-refresh'/></svg></button>
+          <button onclick='setAllQceGroups(true)'>全选</button><button onclick='setAllQceGroups(false)'>全不选</button><button id='btnModalBackfill' onclick='modalBackfillQce()' title='先保存当前修改，再补拉上次未完成或失败的群/好友历史记录'>补拉缺失/断层群</button><button class='icon' onclick='loadQceGroups()' title='重新读取群列表'><svg class='i'><use href='#i-refresh'/></svg></button>
         </div>
         <div class='grp-list' id='grpList'><div class='grp-item'>加载中…</div></div>
         <div class='fld-label' id='grpTip' style='margin-top:4px;'></div>
@@ -881,7 +881,7 @@
         <div id='qceFriendsWrap' style='display:none;margin-top:6px;'>
           <div class='fld-row' style='margin-bottom:6px;'>
             <input type='text' id='friendSearch' placeholder='搜索好友昵称 / QQ 号' oninput='renderQceFriends()' style='flex:1;' />
-            <button onclick='setAllQceFriends(true)'>全选</button><button onclick='setAllQceFriends(false)'>全不选</button><button class='icon' onclick='loadQceGroups(true)' title='重新读取好友列表'><svg class='i'><use href='#i-refresh'/></svg></button>
+            <button onclick='setAllQceFriends(true)'>全选</button><button onclick='setAllQceFriends(false)'>全不选</button><button class='icon' onclick='loadQceGroups(true, { friendsOnly: true })' title='重新读取好友列表'><svg class='i'><use href='#i-refresh'/></svg></button>
           </div>
           <div class='grp-list' id='friendList'><div class='grp-item'>勾选上方开关后读取好友列表…</div></div>
         </div>
@@ -895,6 +895,7 @@
         <label class='chk'><input type='checkbox' id='qceAutoControl' /> <b id='qceAutoControlLabel'>实验功能：让检索器自动开关 QCE、一键更新聊天记录</b></label>
         <div class='warn-text' id='qceAutoControlHint'>打开后，「开启 / 关闭 QCE」和「一键更新」会由检索器自动结束并重新打开 QQ。这部分还没有在各种电脑上充分测试：从 QQ 里打开的程序（浏览器、文档等）可能被一起关掉、没保存的内容会丢；电脑上跑着 NapCat 机器人时可能被误关。<br>不打开也能用：自己运行 QCE，在 QCE 网页里导出聊天记录，检索器会自动导入。</div>
       </div>
+      <div id='qceStorageWarn' class='qce-detect bad' style='display:none;'></div>
       <details class='adv'>
         <summary id='qceExportsSummary'>高级：导出目录、手动导入</summary>
         <div class='fld-label' id='qceExportLabel' style='margin-top:8px;'>QCE 导出目录（一键更新把文件导出到这里，自动同步也监控这里）</div>
@@ -4502,7 +4503,7 @@ async function refreshQceStatus() {
   if (!job.running && job.finished_at && job.finished_at !== qceJobSeen) {
     qceJobSeen = job.finished_at;
     document.getElementById('syncHint').textContent = job.message || '';
-    const failed = (job.results || []).filter(r => r.status !== 'completed' && r.status !== 'success');
+    const failed = (job.results || []).filter(r => r.status === 'failed' || r.status === 'error');
     if (job.phase === 'error') uiAlert('一键更新没有完成', job.message || '');
     else if (job.phase !== 'cancelled' && failed.length) uiAlert('部分群没有导出成功', (job.message || '') + '\n\n' + failed.map(r => `· ${r.name}（${r.code}）：${r.error || r.status}`).join('\n'));
     bgSyncCheck();
@@ -4519,6 +4520,7 @@ function renderQceStatus(st) {
   let cls = '', label;
   if (!st.configured && !(isMac && st.api_ok)) { cls = 'warn'; label = 'QCE 未设置（点这里开始引导）'; }
   else if (qceBusy) { cls = 'busy'; label = qceBusy; }
+  else if (isMac && st.need_qr) { cls = 'warn'; label = 'QCE 等待扫码登录'; }
   else if (isMac && st.api_ok && !st.online) { cls = 'warn'; label = 'QCE 等待 QQ 登录'; }
   else if (st.api_ok) { cls = 'on'; label = 'QCE 运行中' + (st.nick || st.uin ? ' · ' + (st.nick || st.uin) : ''); }
   else if (st.port_up) { cls = 'warn'; label = 'QCE 连不上'; }
@@ -4562,15 +4564,19 @@ function renderQceStatus(st) {
   if (isMac) mh.textContent = st.online ? '可以直接更新选中的群。' : '完全退出桌面 QQ 后，在终端运行 ./launcher-user.sh 并登录，即可一键更新。';
   else if (st.configured && !auto) mh.innerHTML = `自己运行 QCE（双击 QCE 文件夹里的 ${esc(st.edition === 'framework' ? 'napiLoader.bat' : 'launcher-user.bat')}${st.edition === 'framework' ? '，先退出 QQ' : ''}），再点下面「打开 QCE 网页」导出聊天记录，检索器会自动导入。<br><span style='color:var(--faint)'>想让检索器自动开关 QCE、一键更新：QCE 设置 → 实验功能。</span>`;
   cancel.style.display = job.running ? '' : 'none';
-  jobEl.textContent = job.running ? (job.message || '处理中…') : '';
-  jobEl.title = job.running ? (job.message || '') : '';
+  const liveMsg = job.running
+    ? (job.message || (st.need_qr ? ('等待扫码登录：' + (st.launcher_hint || st.qr_url || st.qr_path || '')) : (st.launcher_hint || '处理中…')))
+    : (st.launcher_error ? ('启动提示：' + st.launcher_error) : (st.need_qr ? ('等待扫码登录：' + (st.launcher_hint || st.qr_url || st.qr_path || '')) : ''));
+  jobEl.textContent = liveMsg;
+  jobEl.title = liveMsg;
 
   // 收藏栏左侧的下拉按钮：只显示简短状态，更新进行中时显示进度
   const trig = document.getElementById('qceTrigger'), ttxt = document.getElementById('qceTriggerText');
   let short;
-  if (job.running) short = '更新中' + (job.total > 0 ? ` ${job.done || 0}/${job.total}` : '…');
+  if (job.running) short = st.need_qr ? '等待扫码' : ('更新中' + (job.total > 0 ? ` ${job.done || 0}/${job.total}` : '…'));
   else if (!st.configured && !(isMac && st.api_ok)) short = 'QCE 未设置';
   else if (qceBusy) short = qceBusy;
+  else if (isMac && st.need_qr) short = '等待扫码';
   else if (isMac && st.api_ok && !st.online) short = 'QCE 等待 QQ 登录';
   else if (st.api_ok) short = 'QCE 运行中';
   else if (st.port_up) short = 'QCE 连不上';
@@ -4705,9 +4711,32 @@ function applyMacQceModalCopy() {
   $('qceAutoControlLabel').textContent = '实验功能：让检索器自动开关 QCE';
   $('qceAutoControlHint').textContent = '需要退出桌面 QQ 时会先询问。关闭此功能时，手动启动 QCE 并登录后仍可一键更新。';
 }
+function renderQceStorageWarn(st) {
+  const box = document.getElementById('qceStorageWarn');
+  if (!box) return;
+  const parts = [];
+  if (st && st.resources_jsonl_warn) {
+    const mb = ((st.resources_jsonl_bytes || 0) / (1024 * 1024)).toFixed(1);
+    parts.push(`<div>QCE 资源索引日志 <code>resources.jsonl</code> 已达到 ${esc(mb)} MB（超过 50 MB 警戒线），建议安全轮转清理（保留近期尾段）。</div><div style='margin-top:6px;'><button id='btnTrimResourcesLog' type='button' onclick='trimQceResourcesLog()'>清理 QCE 资源索引日志</button></div>`);
+  }
+  if (st && st.resources_dir_warn) {
+    parts.push(`<div>检测到 <code>~/.qq-chat-exporter/resources</code> 目录残留了 ${st.resources_dir_files || 0} 个媒体文件（${st.resources_dir_bytes || 0} B），请保持跳过下载资源开启。</div>`);
+  }
+  if (parts.length) { box.innerHTML = parts.join(''); box.style.display = ''; }
+  else { box.innerHTML = ''; box.style.display = 'none'; }
+}
+async function trimQceResourcesLog() {
+  const r = await api('/api/qce/trim_resources_log', {});
+  if (r.error) return uiAlert('清理失败', r.error);
+  document.getElementById('syncHint').textContent = r.msg || '已清理 resources.jsonl';
+  const st = await api('/api/qce/status');
+  qceStatus = st;
+  renderQceStatus(st);
+  renderQceStorageWarn(st);
+}
 async function openQceSettings() {
-  const cfg = await api('/api/config');
-  const st = qceStatus || await api('/api/qce/status');
+  const [cfg, st] = await Promise.all([api('/api/config'), api('/api/qce/status')]);
+  qceStatus = st;
   document.getElementById('qceDirInput').value = cfg.qce_dir || '';
   document.getElementById('qceExportDirInput').value = cfg.qce_export_dir || '';
   if (isMac) {
@@ -4717,12 +4746,13 @@ async function openQceSettings() {
   restoreSelect('qceNewDays', String(typeof st.new_group_days === 'number' ? st.new_group_days : 30));
   document.getElementById('qceAutoClose').checked = !!st.auto_close;
   document.getElementById('qceAutoControl').checked = !!st.auto_control;
-  const incFriends = !!(cfg.qce_include_friends ?? st.include_friends);
+  const incFriends = !!(typeof st.include_friends === 'boolean' ? st.include_friends : cfg.qce_include_friends);
   document.getElementById('qceIncludeFriends').checked = incFriends;
   document.getElementById('friendSearch').value = '';
   document.getElementById('qceFriendsWrap').style.display = incFriends ? '' : 'none';
   qceFriends = []; qceFriendChecked = new Set(); qceFriendsLoaded = false;
   document.getElementById('grpSearch').value = '';
+  renderQceStorageWarn(st);
   document.getElementById('qceModal').style.display = 'flex';
   detectQceDirInput();
   loadQceGroups(incFriends);
@@ -4763,11 +4793,14 @@ function fmtUnixDay(sec) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-async function loadQceGroups(includeFriends) {
+async function loadQceGroups(includeFriends, opts) {
   const wantFriends = typeof includeFriends === 'boolean' ? includeFriends : !!document.getElementById('qceIncludeFriends')?.checked;
-  qceGroupsLoaded = false;
-  document.getElementById('grpList').innerHTML = "<div class='grp-item'>正在读取群列表…</div>";
-  document.getElementById('grpTip').textContent = '';
+  const friendsOnly = !!(opts && opts.friendsOnly && qceGroupsLoaded);
+  if (!friendsOnly) {
+    qceGroupsLoaded = false;
+    document.getElementById('grpList').innerHTML = "<div class='grp-item'>正在读取群列表…</div>";
+    document.getElementById('grpTip').textContent = '';
+  }
   if (wantFriends) {
     qceFriendsLoaded = false;
     document.getElementById('friendList').innerHTML = "<div class='grp-item'>正在读取好友列表…</div>";
@@ -4775,20 +4808,22 @@ async function loadQceGroups(includeFriends) {
   let r;
   try { r = await api(wantFriends ? '/api/qce/groups?include_friends=1' : '/api/qce/groups'); }
   catch (e) {
-    document.getElementById('grpList').innerHTML = "<div class='grp-item'>读取失败</div>";
+    if (!friendsOnly) document.getElementById('grpList').innerHTML = "<div class='grp-item'>读取失败</div>";
     if (wantFriends) document.getElementById('friendList').innerHTML = "<div class='grp-item'>读取失败</div>";
     return;
   }
-  qceGroups = r.groups || [];
-  qceGroupsApiUp = !!r.api_up;
-  qceGroupChecked = new Set(qceGroups.filter(g => g.checked).map(g => g.code));
-  qceGroupsLoaded = true;
-  const inQce = qceGroups.filter(g => g.in_qce).length;
-  document.getElementById('grpTip').textContent = (r.api_up
-    ? `QQ 里共有 ${inQce} 个群；标「档案」的群在图片来源档案里已有记录。`
-    : 'QCE 没在运行，只列出图片来源档案里已有记录的群；开启 QCE 后点 ↻ 可以看到 QQ 里的全部群。')
-    + (r.api_error ? '　读取 QQ 群列表失败：' + r.api_error : '');
-  renderQceGroups();
+  if (!friendsOnly) {
+    qceGroups = r.groups || [];
+    qceGroupsApiUp = !!r.api_up;
+    qceGroupChecked = new Set(qceGroups.filter(g => g.checked).map(g => g.code));
+    qceGroupsLoaded = true;
+    const inQce = qceGroups.filter(g => g.in_qce).length;
+    document.getElementById('grpTip').textContent = (r.api_up
+      ? `QQ 里共有 ${inQce} 个群；标「档案」的群在图片来源档案里已有记录。`
+      : 'QCE 没在运行，只列出图片来源档案里已有记录的群；开启 QCE 后点 ↻ 可以看到 QQ 里的全部群。')
+      + (r.api_error ? '　读取 QQ 群列表失败：' + r.api_error : '');
+    renderQceGroups();
+  }
   if (wantFriends) {
     qceFriends = r.friends || [];
     qceFriendChecked = new Set(qceFriends.filter(f => f.checked).map(f => f.code));
@@ -4825,7 +4860,7 @@ function setAllQceGroups(on) {
 function onToggleQceFriends() {
   const on = !!document.getElementById('qceIncludeFriends').checked;
   document.getElementById('qceFriendsWrap').style.display = on ? '' : 'none';
-  if (on && !qceFriendsLoaded) loadQceGroups(true);
+  if (on && !qceFriendsLoaded) loadQceGroups(true, { friendsOnly: true });
 }
 function renderQceFriends() {
   const q = (document.getElementById('friendSearch')?.value || '').trim().toLowerCase();
@@ -4850,7 +4885,8 @@ function setAllQceFriends(on) {
   document.querySelectorAll('#friendList input[type=checkbox]').forEach(el => { el.checked = on; onQceFriendCheck(el); });
 }
 
-async function saveQceSettings() {
+async function saveQceSettings(opts) {
+  const o = opts || {};
   const body = {
     qce_dir: document.getElementById('qceDirInput').value.trim(),
     export_dir: document.getElementById('qceExportDirInput').value.trim(),
@@ -4862,10 +4898,15 @@ async function saveQceSettings() {
   if (qceGroupsLoaded) body.groups = Array.from(qceGroupChecked);
   if (qceFriendsLoaded) body.friends = Array.from(qceFriendChecked);
   const r = await api('/api/qce/config', body);
-  if (r.error) return uiAlert('保存失败', r.error);
-  closeQceSettings();
-  document.getElementById('syncHint').textContent = 'QCE 设置已保存' + (r.edition && QCE_EDITION_NAME[r.edition] ? '（' + QCE_EDITION_NAME[r.edition] + '）' : '');
-  refreshQceStatus();
+  if (r.error) { await uiAlert('保存失败', r.error); return false; }
+  if (!o.keepModal) closeQceSettings();
+  if (!o.silentHint) document.getElementById('syncHint').textContent = 'QCE 设置已保存' + (r.edition && QCE_EDITION_NAME[r.edition] ? '（' + QCE_EDITION_NAME[r.edition] + '）' : '');
+  await refreshQceStatus();
+  return true;
+}
+async function modalBackfillQce() {
+  if (!(await saveQceSettings({ silentHint: true }))) return;
+  return qceUpdate('backfill');
 }
 
 // ===== 右上角同步提示：内容变化时显示，10 秒后淡出 =====
