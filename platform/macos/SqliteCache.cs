@@ -2412,6 +2412,28 @@ internal static partial class Program
             }
         }
 
+        private static void SqliteInvalidateSourcesArchiveMac()
+        {
+            lock (_cacheFileLock)
+            {
+                IntPtr db = EnsureCacheDbOpenedLocked();
+                SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+                bool committed = false;
+                try
+                {
+                    SqliteNative.ExecOrThrow(db, "DELETE FROM source_archive_file; DELETE FROM source_sighting;");
+                    SqliteNative.ExecOrThrow(db, "COMMIT;");
+                    committed = true;
+                    System.Threading.Interlocked.Increment(ref _macSourceArchiveGen);
+                }
+                finally
+                {
+                    if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
+                }
+                SqliteEnsureSourcesSyncedLocked(db, out _);
+            }
+        }
+
         private static void SqliteAppendSyncedSourceRowsMac(IReadOnlyList<string> rows, long prevSize, long newMtime, long newSize)
         {
             if (rows == null || rows.Count == 0) return;

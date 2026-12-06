@@ -2786,26 +2786,28 @@ internal static partial class Program
         }
     }
 
-    private static int SqliteRefreshSourceArchiveMac()
+    private static int SqliteRefreshSourceArchiveMac(bool allowClearMissing = false)
     {
         CaptureLibraryStateSnapshotMac(null, out string libKey, out _, out string curFolder, out string libKind, out var roots);
         if (string.IsNullOrEmpty(libKey)) return 0;
         bool hasArchive = HasSourceArchiveData();
         int changed = 0;
+        var candidates = new List<(int Id, long RepFileId, string RepPath, long RepSize, string QqMediaKey, string ContentMd5, bool HadContentMd5, string OldSender, long OldDisplay, long OldChat, long DisplayHint, long Mtime)>();
+        var md5s = new List<string>();
+        var fileCmd5Updates = new List<(long FileId, string ContentMd5)>();
+        var wantMapKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         lock (_cacheFileLock)
         {
             IntPtr db = EnsureCacheDbOpenedLocked();
-            var candidates = new List<(int Id, long RepFileId, string RepPath, long RepSize, string QqMediaKey, string ContentMd5, bool HadContentMd5, string OldSender, long OldDisplay, long OldChat, long DisplayHint, long Mtime)>();
-            var md5s = new List<string>();
-            var fileCmd5Updates = new List<(long FileId, string ContentMd5)>();
             using (var stmt = new SqliteStmtScope(db, @"
                 SELECT li.id, li.rep_file_id, li.rep_path, li.rep_size, li.qq_media_key, li.content_md5,
                        li.sender_qq, li.display_time, li.rep_chat_time, f.display_hint, li.rep_mtime, f.root_kind
                 FROM library_image li
                 JOIN file f ON f.file_id = li.rep_file_id
-                WHERE li.library_key = ?1 AND (li.qq_media_key != '' OR li.content_md5 != '' OR f.root_kind IN ('file', 'dataline'));"))
+                WHERE li.library_key = ?1 AND (li.qq_media_key != '' OR li.content_md5 != '' OR f.root_kind IN ('file', 'dataline') OR (?2 = 1 AND li.sender_qq != ''));"))
             {
                 SqliteNative.BindText(stmt.Stmt, 1, libKey);
+                SqliteNative.BindInt(stmt.Stmt, 2, allowClearMissing ? 1 : 0);
                 while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
                 {
                     int id = SqliteNative.ColumnInt(stmt.Stmt, 0);
@@ -2830,16 +2832,23 @@ internal static partial class Program
                     }
                     if (qmk.Length == 32) md5s.Add(qmk);
                     else if (cmd5.Length == 32) md5s.Add(cmd5);
-
+                    if (allowClearMissing && !string.IsNullOrEmpty(repPath))
+                    {
+                        foreach (string k in BuildWantKeysForPaths(new[] { repPath })) wantMapKeys.Add(k);
+                    }
                     candidates.Add((id, repFid, repPath, repSize, qmk, cmd5, hadCmd5, oldSender, oldDisplay, oldChat, displayHint, mtime));
                 }
             }
-            var updates = new List<(int Id, string NewSender, long NewDisplay, long NewChat, string ContentMd5)>();
+            Dictionary<string, string> qqMap = allowClearMissing && wantMapKeys.Count > 0
+                ? SqliteLoadQqMapForKeysLocked(db, CollectQqMapCandidates(roots), wantMapKeys, out _)
+                : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var emptyChunks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var updates = new List<(int Id, long RepFileId, string NewSender, long NewDisplay, long NewChat, string ContentMd5)>();
             var distinctMd5s = md5s.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             var fetchedSources = SqliteQuerySourcesForMd5sLocked(db, distinctMd5s, out int archGen, out bool srcFailed);
             lock (_srcLock)
             {
-                MergeFetchedSourcesIntoMemLocked(fetchedSources, distinctMd5s, archGen, false, srcFailed);
+                MergeFetchedSourcesIntoMemLocked(fetchedSources, distinctMd5s, archGen, allowClearMissing, srcFailed);
                 foreach (var c in candidates)
                 {
                     bool cmd5Added = !c.HadContentMd5 && !string.IsNullOrEmpty(c.ContentMd5);
@@ -2849,11 +2858,18 @@ internal static partial class Program
                         long newChat = TryGetEarliestChatTimeTicksForRecordLocked(c.QqMediaKey, c.ContentMd5, c.RepSize, c.RepPath);
                         long newDisplay = IsValidChatTimeTicks(newChat) ? newChat : (c.DisplayHint > 0 ? c.DisplayHint : c.Mtime);
                         if (newQq != c.OldSender || newDisplay != c.OldDisplay || newChat != c.OldChat || cmd5Added)
-                            updates.Add((c.Id, newQq, newDisplay, newChat, c.ContentMd5));
+                            updates.Add((c.Id, c.RepFileId, newQq, newDisplay, newChat, c.ContentMd5));
+                    }
+                    else if (allowClearMissing)
+                    {
+                        string mapped = ResolveSenderQq(c.RepPath, emptyChunks, qqMap);
+                        long newDisplay = c.DisplayHint > 0 ? c.DisplayHint : c.Mtime;
+                        if (mapped != c.OldSender || newDisplay != c.OldDisplay || c.OldChat != 0 || cmd5Added)
+                            updates.Add((c.Id, c.RepFileId, mapped, newDisplay, 0, c.ContentMd5));
                     }
                     else if (cmd5Added)
                     {
-                        updates.Add((c.Id, c.OldSender, c.OldDisplay, c.OldChat, c.ContentMd5));
+                        updates.Add((c.Id, c.RepFileId, c.OldSender, c.OldDisplay, c.OldChat, c.ContentMd5));
                     }
                 }
             }
@@ -2869,6 +2885,8 @@ internal static partial class Program
                     {
                         using var updStmt = new SqliteStmtScope(db,
                             "UPDATE library_image SET sender_qq = ?1, display_time = ?2, rep_chat_time = ?3, content_md5 = ?4 WHERE id = ?5;");
+                        using var fileStmt = new SqliteStmtScope(db,
+                            "UPDATE file SET sender_qq = ?1, chat_time = ?2 WHERE file_id = ?3;");
                         foreach (var u in updates)
                         {
                             SqliteNative.Reset(updStmt.Stmt);
@@ -2879,6 +2897,13 @@ internal static partial class Program
                             SqliteNative.BindText(updStmt.Stmt, 4, u.ContentMd5 ?? "");
                             SqliteNative.BindInt(updStmt.Stmt, 5, u.Id);
                             SqliteNative.StepDoneOrThrow(db, updStmt.Stmt);
+
+                            SqliteNative.Reset(fileStmt.Stmt);
+                            SqliteNative.ClearBindings(fileStmt.Stmt);
+                            SqliteNative.BindText(fileStmt.Stmt, 1, u.NewSender);
+                            SqliteNative.BindInt64(fileStmt.Stmt, 2, u.NewChat);
+                            SqliteNative.BindInt64(fileStmt.Stmt, 3, u.RepFileId);
+                            SqliteNative.StepDoneOrThrow(db, fileStmt.Stmt);
                         }
                     }
                     SetMetaTextLocked(db, "proj_sources_sig:" + libKey, srcFailed ? "" : GetExternalSourcesSigMac(roots));

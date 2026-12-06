@@ -61,5 +61,23 @@ await withChrome(join(home, 'chrome-qce-' + phase), async ({ send, evaluate, wai
     return;
   }
 
+  if (phase === 'modal_recleanse') {
+    await evaluate('openQceSettings()');
+    await wait('document.querySelector("#qceModal").style.display === "flex"', 'QCE modal open');
+    await wait('!!document.querySelector("#grpList input[data-code=\'910003\']")', 'group checkboxes loaded');
+    await wait('!!document.querySelector("#btnModalRecleanse")', 'recleanse button visible');
+    await evaluate(`(() => {
+      const g2 = document.querySelector("#grpList input[data-code='910002']");
+      if (g2.checked) g2.click();
+      const g3 = document.querySelector("#grpList input[data-code='910003']");
+      if (!g3.checked) g3.click();
+    })()`);
+    await click('#btnModalRecleanse');
+    await wait('document.querySelector("#qceModal").style.display === "none"', 'modal closed after recleanse click');
+    await wait('document.querySelector("#syncHint").textContent.includes("一键更新完成")', 'modal recleanse finished');
+    console.log('PASS Chrome #btnModalRecleanse auto-saves settings and runs transactional recleanse');
+    return;
+  }
+
   throw new Error('Unknown phase: ' + phase);
 });

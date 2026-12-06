@@ -42,6 +42,7 @@ namespace TiefseeFilterApp
 #endif
             public string Phase = "", Current = "", Message = "", CurrentTaskId = "";
             public int Total, Done, Failed, Messages;
+            public int ReplacedRows, CanonicalRows, UnmappedLegacyRows;
             public long StartedAt, FinishedAt;
             public List<object> Results = new List<object>();
         }
@@ -421,6 +422,7 @@ namespace TiefseeFilterApp
                 {
                     { "running", j.Running }, { "phase", j.Phase }, { "current", j.Current }, { "message", j.Message },
                     { "total", j.Total }, { "done", j.Done }, { "failed", j.Failed }, { "messages", j.Messages },
+                    { "replaced_rows", j.ReplacedRows }, { "canonical_rows", j.CanonicalRows }, { "unmapped_legacy_rows", j.UnmappedLegacyRows },
                     { "started_at", j.StartedAt }, { "finished_at", j.FinishedAt }, { "results", new List<object>(j.Results) }
                 };
             }
@@ -432,6 +434,9 @@ namespace TiefseeFilterApp
             probeUp = apiOk && online;
             if (online) ClearMacLauncherQrOnReady();
             var telemetry = GetMacLauncherTelemetry();
+            bool bridgeReady = false;
+            int statusBridgePort = telemetry.BridgePort;
+            if (online) ProbeMacQceBridgeStatus(uin, telemetry.BridgePort, out bridgeReady, out statusBridgePort);
 #endif
             long jsonlBytes, resBytes;
             bool jsonlWarn, resWarn;
@@ -455,7 +460,8 @@ namespace TiefseeFilterApp
                 { "qr_url", !online ? telemetry.QrUrl : "" },
                 { "launcher_error", !online ? telemetry.Error : "" },
                 { "launcher_hint", telemetry.Hint },
-                { "bridge_port", telemetry.BridgePort },
+                { "bridge_port", statusBridgePort },
+                { "bridge_ready", bridgeReady },
 #endif
                 { "resources_jsonl_bytes", jsonlBytes },
                 { "resources_jsonl_warn", jsonlWarn },
@@ -1206,7 +1212,8 @@ namespace TiefseeFilterApp
             if (!info.Exists || info.Edition == "unknown") return new Dictionary<string, object> { { "error", "请先在「QCE 设置」里选择有效的 QCE 目录" } };
             string normMode = (mode ?? "").Trim().ToLowerInvariant();
             bool isBackfill = normMode == "backfill";
-            bool semiAuto = normMode == "incremental" || isBackfill;
+            bool isRecleanse = normMode == "recleanse";
+            bool semiAuto = normMode == "incremental" || isBackfill || isRecleanse;
 
             bool dummyOnline; string liveSelfUin, dummyNick;
             bool apiUp = TryProbeQceAccount(1500, out dummyOnline, out liveSelfUin, out dummyNick);
@@ -1264,7 +1271,7 @@ namespace TiefseeFilterApp
                 _qceJob = job;
             }
             string resolvedQuickLogin = PureQqRe.IsMatch((quickLoginUin ?? "").Trim()) ? quickLoginUin.Trim() : (acctCfg.quick_login_uin ?? "");
-            var th = new Thread(() => RunQceUpdate(job, info, !apiUp, closeQq, keepQq, targets, isBackfill, semiAuto, hasExplicit, resolvedQuickLogin)) { IsBackground = true, Name = "QceUpdate" };
+            var th = new Thread(() => RunQceUpdate(job, info, !apiUp, closeQq, keepQq, targets, isBackfill, semiAuto, hasExplicit, resolvedQuickLogin, isRecleanse)) { IsBackground = true, Name = "QceUpdate" };
             th.Start();
             return new Dictionary<string, object> { { "ok", true }, { "groups", targets.Count }, { "starting", !apiUp } };
         }
@@ -1286,7 +1293,7 @@ namespace TiefseeFilterApp
             }
         }
 
-        private static void RunQceUpdate(QceJob job, QceInfo info, bool needStart, bool closeQq, bool keepQq, List<QceTarget> targets, bool isBackfill, bool semiAuto, bool hasExplicit = false, string quickLoginUin = "")
+        private static void RunQceUpdate(QceJob job, QceInfo info, bool needStart, bool closeQq, bool keepQq, List<QceTarget> targets, bool isBackfill, bool semiAuto, bool hasExplicit = false, string quickLoginUin = "", bool isRecleanse = false)
         {
             var sw = Stopwatch.StartNew();
             try
@@ -1424,6 +1431,7 @@ namespace TiefseeFilterApp
                 if (string.IsNullOrEmpty(outDir)) outDir = DefaultQceExportsDir;
 
                 BeginQceQqMapBatch();
+                bool bridgeCommittedAny = false;
                 try
                 {
                 foreach (var target in targets)
@@ -1480,7 +1488,8 @@ namespace TiefseeFilterApp
 
                     try
                     {
-                        ExportTargetReverseChunked(job, target, activeSelfUin, outDir, state, activeCfg.new_group_days, isBackfill, result);
+                        if (ExportTargetReverseChunked(job, target, activeSelfUin, outDir, state, activeCfg.new_group_days, isBackfill, result, isRecleanse))
+                            bridgeCommittedAny = true;
                     }
                     catch (Exception ex)
                     {
@@ -1500,9 +1509,12 @@ namespace TiefseeFilterApp
                     EndQceQqMapBatch();
                 }
 
-                SetJob(job, "syncing", "正在把新导出的记录同步进来源档案…");
-                if (job.Done > 0) Thread.Sleep(_devMode ? 200 : 1600);
-                var sr = SyncQceExportDir(true);
+                FlushDirectoriesIfDirty(true);
+                if (bridgeCommittedAny && !isRecleanse) ApplySourceArchiveToLoaded();
+
+                SetJob(job, "syncing", isRecleanse ? "已完成事务重洗并重建映射…" : "正在把新导出的记录同步进来源档案…");
+                if (job.Done > 0 && !isRecleanse) Thread.Sleep(_devMode ? 200 : 1600);
+                var sr = isRecleanse ? new Dictionary<string, object> { { "files", 0 } } : SyncQceExportDir(true);
                 string syncText = ToInvariantString(JGet(sr, "files")) == "0" ? "" : "，同步 " + ToInvariantString(JGet(sr, "files")) + " 个文件";
 
                 bool shouldAutoClose = _config.qce_auto_close || (semiAuto && job.StartedQce);
@@ -1586,6 +1598,8 @@ namespace TiefseeFilterApp
         {
             public long EarliestDone;
             public long LatestDone;
+            public long EarliestSeq;
+            public long LatestSeq;
             public long LastExport;
             public long PendingGapStart;
             public long PendingGapEnd;
@@ -1602,6 +1616,8 @@ namespace TiefseeFilterApp
             public string LastFile = "";
             public bool HitNoMoreFloor;
             public bool HadFailure;
+            public bool BridgeCommitted;
+            public string Transport = "";
             public string LastStatus = "";
             public string FatalErr = "";
             public bool HasPendingGap { get { return PendingGapEnd > 0 && PendingGapEnd > PendingGapStart; } }
@@ -1629,6 +1645,12 @@ namespace TiefseeFilterApp
                 };
                 if (!string.IsNullOrEmpty(cp.SelfUin))
                     entry["self_uin"] = cp.SelfUin;
+                if (cp.EarliestSeq > 0)
+                    entry["earliest_seq"] = cp.EarliestSeq;
+                if (cp.LatestSeq > 0)
+                    entry["latest_seq"] = cp.LatestSeq;
+                if (!string.IsNullOrEmpty(cp.Transport))
+                    entry["transport"] = cp.Transport;
                 if (target.IsFriend)
                 {
                     if (!string.IsNullOrEmpty(target.PeerUid)) entry["uid"] = target.PeerUid;
@@ -1664,8 +1686,8 @@ namespace TiefseeFilterApp
             cp.GapClearedThisRun = true;
         }
 
-        private static void ExportTargetReverseChunked(QceJob job, QceTarget target, string activeSelfUin, string outDir, QceExportStateData state,
-            int newGroupDays, bool isBackfill, Dictionary<string, object> result)
+        private static bool ExportTargetReverseChunked(QceJob job, QceTarget target, string activeSelfUin, string outDir, QceExportStateData state,
+            int newGroupDays, bool isBackfill, Dictionary<string, object> result, bool isRecleanse = false)
         {
             Dictionary<string, object> st = null;
             if (target.IsFriend)
@@ -1684,10 +1706,93 @@ namespace TiefseeFilterApp
             if (hasPrevGap && prevTailEnd < prevGapEnd) prevTailEnd = prevGapEnd;
             long now = UnixNow();
 
+            if (isRecleanse)
+            {
+                var rcp = new ChunkRunProgress
+                {
+                    SelfUin = activeSelfUin ?? "",
+                    LastFile = ""
+                };
+                var staging = new RecleanseStaging
+                {
+                    IsGroup = !target.IsFriend,
+                    GroupName = target.Name ?? "",
+                    IsFullRange = true,
+                    RangeStart = 0,
+                    RangeEnd = now
+                };
+                if (!target.IsFriend)
+                {
+                    long g;
+                    if (long.TryParse(target.PeerUid, out g) && g > 0) staging.Group = g;
+                }
+                else
+                {
+                    string rawUin = FirstNonEmpty(target.PeerUin, PureQqRe.IsMatch(target.ConfigKey) ? target.ConfigKey : "");
+                    long p;
+                    if (long.TryParse(rawUin, out p) && p >= 2) staging.Group = -p;
+                    else if (!string.IsNullOrEmpty(target.PeerUid)) staging.Group = DmPeerHashId(target.PeerUid);
+                }
+                long su;
+                if (!string.IsNullOrEmpty(activeSelfUin) && long.TryParse(activeSelfUin.Trim(), out su) && su > 0) staging.SelfUin = su;
+
+                result["range_from"] = "全部历史（重洗）";
+                RunReverseChunkWindow(job, target, outDir, state, rcp, 0, now, staging);
+                result["messages"] = rcp.SessionMsgs;
+                result["file"] = rcp.LastFile;
+
+                if (job.Cancel)
+                {
+                    result["status"] = rcp.LastStatus.Length > 0 ? rcp.LastStatus : "cancelled";
+                    lock (_qceJobLock) { job.Messages += rcp.SessionMsgs; job.Results.Add(result); }
+                    return false;
+                }
+                if (rcp.HadFailure)
+                {
+                    result["status"] = "failed";
+                    result["error"] = rcp.FatalErr;
+                    lock (_qceJobLock) { job.Failed++; job.Messages += rcp.SessionMsgs; job.Results.Add(result); }
+                    return false;
+                }
+
+                int replacedRows, canonicalRows, unmappedLegacyRows, changedRows;
+                if (!CommitRecleansePeerTransaction(staging, activeSelfUin, out replacedRows, out canonicalRows, out unmappedLegacyRows, out changedRows))
+                {
+                    result["status"] = "failed";
+                    result["error"] = "来源档案事务重洗提交失败";
+                    lock (_qceJobLock) { job.Failed++; job.Messages += rcp.SessionMsgs; job.Results.Add(result); }
+                    return false;
+                }
+
+                if (rcp.LatestDone <= 0) rcp.LatestDone = now;
+                if (rcp.EarliestDone <= 0) rcp.EarliestDone = now;
+                rcp.LastExport = now;
+                bool recleanseComplete = !rcp.HasPendingGap && rcp.HitNoMoreFloor;
+                SaveTargetCheckpoint(state, target, rcp, recleanseComplete, "");
+
+                result["status"] = "completed";
+                result["replaced_rows"] = replacedRows;
+                result["canonical_rows"] = canonicalRows;
+                result["unmapped_legacy_rows"] = unmappedLegacyRows;
+                result["changed_rows"] = changedRows;
+                lock (_qceJobLock)
+                {
+                    job.Done++;
+                    job.Messages += rcp.SessionMsgs;
+                    job.ReplacedRows += replacedRows;
+                    job.CanonicalRows += canonicalRows;
+                    job.UnmappedLegacyRows += unmappedLegacyRows;
+                    job.Results.Add(result);
+                }
+                return false;
+            }
+
             var cp = new ChunkRunProgress
             {
                 EarliestDone = prevEarliest,
                 LatestDone = prevLatest,
+                EarliestSeq = GetStateLong(st, "earliest_seq", 0),
+                LatestSeq = GetStateLong(st, "latest_seq", 0),
                 LastExport = GetStateLong(st, "last_export", 0),
                 PendingGapStart = hasPrevGap ? prevGapStart : 0,
                 PendingGapEnd = hasPrevGap ? prevGapEnd : 0,
@@ -1793,7 +1898,7 @@ namespace TiefseeFilterApp
                 }
                 result["status"] = cp.LastStatus.Length > 0 ? cp.LastStatus : "cancelled";
                 lock (_qceJobLock) { job.Messages += cp.SessionMsgs; job.Results.Add(result); }
-                return;
+                return cp.BridgeCommitted;
             }
 
             if (cp.HadFailure)
@@ -1802,7 +1907,7 @@ namespace TiefseeFilterApp
                 result["status"] = "failed";
                 result["error"] = cp.FatalErr;
                 lock (_qceJobLock) { job.Failed++; job.Messages += cp.SessionMsgs; job.Results.Add(result); }
-                return;
+                return cp.BridgeCommitted;
             }
 
             if (prevLatest == 0 && cp.ChunksSucceeded == 0 && cp.HitNoMoreFloor)
@@ -1814,7 +1919,7 @@ namespace TiefseeFilterApp
                 SaveTargetCheckpoint(state, target, cp, true, "");
                 result["status"] = "completed";
                 lock (_qceJobLock) { job.Done++; job.Results.Add(result); }
-                return;
+                return cp.BridgeCommitted;
             }
 
             if (cp.ChunksSucceeded > 0 || cp.GapClearedThisRun ||
@@ -1824,7 +1929,7 @@ namespace TiefseeFilterApp
                 SaveTargetCheckpoint(state, target, cp, willMarkComplete, saveErr);
                 result["status"] = "completed";
                 lock (_qceJobLock) { job.Done++; job.Messages += cp.SessionMsgs; job.Results.Add(result); }
-                return;
+                return cp.BridgeCommitted;
             }
 
             if (cp.HitNoMoreFloor)
@@ -1832,20 +1937,36 @@ namespace TiefseeFilterApp
                 result["status"] = "skipped";
                 result["error"] = prevLatest > 0 ? "该会话近期无新消息" : "该群近期无消息或建群时间较短（QCE 返回 no any more msg）";
                 lock (_qceJobLock) job.Results.Add(result);
-                return;
+                return cp.BridgeCommitted;
             }
 
             result["status"] = "completed";
             lock (_qceJobLock) { job.Done++; job.Results.Add(result); }
+            return cp.BridgeCommitted;
         }
 
         private static bool RunReverseChunkWindow(QceJob job, QceTarget target, string outDir, QceExportStateData state,
-            ChunkRunProgress cp, long rangeStart, long rangeEnd)
+            ChunkRunProgress cp, long rangeStart, long rangeEnd, RecleanseStaging recleanseStaging = null)
         {
             const long DaySec = 86400L;
             const long MaxChunkSec = 30L * DaySec;
             const long MinHistoryEpoch = 946684800L; // 2000-01-01
             long curEnd = rangeEnd;
+#if MACOS
+            long resumeFallbackEnd;
+            string fallbackReason;
+            if (TryRunMacQceBridgeWindow(job, target, state, cp, rangeStart, rangeEnd, recleanseStaging, out resumeFallbackEnd, out fallbackReason))
+            {
+                if (!cp.HadFailure && !job.Cancel)
+                    cp.Transport = string.IsNullOrEmpty(cp.Transport) ? "bridge" : cp.Transport;
+                return !cp.HadFailure && !job.Cancel;
+            }
+            if (cp.HadFailure || job.Cancel) return false;
+            if (!string.IsNullOrEmpty(fallbackReason))
+                LogWarn("QCE 桥接不可用，自动降级为标准 HTTP 导出（" + target.DisplayName + "）：" + fallbackReason);
+            curEnd = Math.Min(rangeEnd, resumeFallbackEnd);
+            if (curEnd <= rangeStart) return true;
+#endif
             long maxSpan = MaxChunkSec;
             int consecutiveEmptyChunks = 0;
             long consecutiveEmptySpan = 0;
@@ -1868,7 +1989,7 @@ namespace TiefseeFilterApp
                 cp.LastStatus = status;
                 if (status == "completed" || status == "success")
                 {
-                    if (!CommitChunkCompletion(outDir, state, target, cp, chunkStart, curEnd, msgCount, fileName, filePath))
+                    if (!CommitChunkCompletion(outDir, state, target, cp, chunkStart, curEnd, msgCount, fileName, filePath, recleanseStaging))
                         return false;
                     if (msgCount == 0)
                     {
@@ -1919,7 +2040,7 @@ namespace TiefseeFilterApp
                         cp.LastStatus = status;
                         if (status == "completed" || status == "success")
                         {
-                            if (!CommitChunkCompletion(outDir, state, target, cp, subStart, curEnd, msgCount, fileName, filePath))
+                            if (!CommitChunkCompletion(outDir, state, target, cp, subStart, curEnd, msgCount, fileName, filePath, recleanseStaging))
                                 return false;
                             if (msgCount == 0)
                             {
@@ -1972,12 +2093,15 @@ namespace TiefseeFilterApp
         }
 
         private static bool CommitChunkCompletion(string outDir, QceExportStateData state, QceTarget target, ChunkRunProgress cp,
-            long chunkStart, long chunkEnd, int msgCount, string fileName, string filePath)
+            long chunkStart, long chunkEnd, int msgCount, string fileName, string filePath, RecleanseStaging recleanseStaging = null)
         {
             string resolved = !string.IsNullOrEmpty(filePath) ? filePath : (!string.IsNullOrEmpty(fileName) && !string.IsNullOrEmpty(outDir) ? Path.Combine(outDir, fileName) : "");
             if (!string.IsNullOrEmpty(resolved))
             {
-                if (!SyncSingleQceFile(resolved, true))
+                bool syncedOk = recleanseStaging != null
+                    ? StageSingleQceFileForRecleanse(resolved, recleanseStaging)
+                    : SyncSingleQceFile(resolved, true);
+                if (!syncedOk)
                 {
                     cp.HadFailure = true;
                     cp.FatalErr = "导出文件缺失或同步入库失败：" + Path.GetFileName(resolved);
@@ -2019,7 +2143,8 @@ namespace TiefseeFilterApp
             }
             cp.LastExport = UnixNow();
             if (!string.IsNullOrEmpty(fileName)) cp.LastFile = fileName;
-            SaveTargetCheckpoint(state, target, cp, false, cp.ActiveMidRunError ?? "");
+            if (recleanseStaging == null)
+                SaveTargetCheckpoint(state, target, cp, false, cp.ActiveMidRunError ?? "");
             return true;
         }
 
@@ -2048,7 +2173,7 @@ namespace TiefseeFilterApp
                 { "batchSize", 5000 }, { "includeResourceLinks", true },
                 { "skipDownloadResourceTypes", new string[] { "image", "video", "audio", "file" } },
                 { "includeSystemMessages", false }, { "filterPureImageMessages", false },
-                { "prettyFormat", true }, { "exportAsZip", false },
+                { "prettyFormat", false }, { "exportAsZip", false },
                 { "embedAvatarsAsBase64", false }, { "embedResourcesAsDataUri", false },
                 { "preferGroupMemberName", true }, { "debugExport", false }
             };

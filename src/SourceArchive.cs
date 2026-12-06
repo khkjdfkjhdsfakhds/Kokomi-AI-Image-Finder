@@ -577,6 +577,32 @@ namespace TiefseeFilterApp
             public int MsgSeq;
         }
 
+        private sealed class RecleanseStaging
+        {
+            public long Group;
+            public string GroupName = "";
+            public bool IsGroup = true;
+            public long SelfUin;
+            public bool IsFullRange;
+            public long RangeStart;
+            public long RangeEnd;
+            public readonly List<BufferedPerson> BufferedPeople = new List<BufferedPerson>();
+            public readonly List<BufferedSighting> BufferedSightings = new List<BufferedSighting>();
+            public int Messages;
+
+            public void Append(SourceImport ctx)
+            {
+                if (ctx == null) return;
+                if (Group == 0 && ctx.Group != 0) Group = ctx.Group;
+                if (string.IsNullOrEmpty(GroupName) && !string.IsNullOrEmpty(ctx.GroupName)) GroupName = ctx.GroupName;
+                IsGroup = ctx.IsGroup;
+                if (SelfUin == 0 && ctx.SelfUin > 0) SelfUin = ctx.SelfUin;
+                BufferedPeople.AddRange(ctx.BufferedPeople);
+                BufferedSightings.AddRange(ctx.BufferedSightings);
+                Messages += ctx.Messages;
+            }
+        }
+
         private static long DmPeerHashId(string uid)
         {
             ulong h = 2166136261U;
@@ -1062,6 +1088,312 @@ namespace TiefseeFilterApp
             RecordSyncFile(filePath, ctx.Messages, ctx.NewRows.Count, SourcePendingRowCount() > 0 ? "来源记录暂时没写进磁盘（会自动重试）" : null, false);
             if (ctx.NewRows.Count > 0) LogInfo("来源档案导入 " + QceLogFile(filePath) + "：新增 " + ctx.NewRows.Count + " 条出现记录（" + ctx.Messages + " 条含图消息）");
             return ctx.NewRows.Count;
+        }
+
+        private static bool HasValidArchiveMsgId(string msgId)
+        {
+            if (string.IsNullOrWhiteSpace(msgId)) return false;
+            string t = msgId.Trim();
+            if (t == "0" || t.Equals("null", StringComparison.OrdinalIgnoreCase) || t.Equals("undefined", StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (t.StartsWith("anon-", StringComparison.OrdinalIgnoreCase))
+                return false;
+            return true;
+        }
+
+        private struct RecleanseRowEntry
+        {
+            public long Key;
+            public long Time;
+            public string Row;
+            public long SelfUin;
+            public string MsgId;
+            public string ElemPath;
+            public char Kind;
+            public long Qq;
+            public long Actor;
+            public string Md5;
+        }
+
+        private static string FormatSourceRow(string md5, long qq, long group, long time, char kind, long actor, string safeMsgId, long fileSize, string safeExt, long effSelf, string safeElem)
+        {
+            string row = md5 + "\t" + qq + "\t" + group + "\t" + time + "\t" + kind + "\t" + actor + "\t" + safeMsgId;
+            if (effSelf > 0 || safeElem.Length > 0)
+                row += "\t" + fileSize + "\t" + safeExt + "\t" + effSelf + "\t" + safeElem;
+            else if (fileSize > 0 || safeExt.Length > 0)
+                row += "\t" + fileSize + "\t" + safeExt;
+            return row;
+        }
+
+        private static int CompareRecleanseRows(RecleanseRowEntry a, RecleanseRowEntry b)
+        {
+            int c = a.SelfUin.CompareTo(b.SelfUin);
+            if (c != 0) return c;
+            c = a.Time.CompareTo(b.Time);
+            if (c != 0) return c;
+            c = string.CompareOrdinal(a.MsgId, b.MsgId);
+            if (c != 0) return c;
+            c = string.CompareOrdinal(a.ElemPath, b.ElemPath);
+            if (c != 0) return c;
+            c = a.Kind.CompareTo(b.Kind);
+            if (c != 0) return c;
+            c = a.Qq.CompareTo(b.Qq);
+            if (c != 0) return c;
+            c = a.Actor.CompareTo(b.Actor);
+            if (c != 0) return c;
+            return string.CompareOrdinal(a.Md5, b.Md5);
+        }
+
+        private static bool RebuildQqMapFromSourceArchiveLocked(HashSet<string> removedMd5s, out string targetMapPath)
+        {
+            _qqMapWriteFailed = false;
+            targetMapPath = (!string.IsNullOrEmpty(_config.qq_map_path) && File.Exists(_config.qq_map_path)) ? _config.qq_map_path : Path.Combine(DataDir, "qq_map.json");
+            var archiveWinners = new Dictionary<string, ExtractedWinner>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (File.Exists(SourcesTsvPath))
+                {
+                    foreach (string line in File.ReadLines(SourcesTsvPath, Encoding.UTF8))
+                    {
+                        string md5; Sighting s; long k;
+                        if (!TryParseSourceRow(line, out md5, out s, out k)) continue;
+                        int rank = s.Kind == 'd' ? 0 : (s.Kind == 'f' ? 1 : 2);
+                        long normT = NormalizeChatUnixTime(s.Time);
+                        long cmpT = IsValidChatUnixTime(normT) ? normT : long.MaxValue - 1;
+                        ExtractedWinner prev;
+                        if (!archiveWinners.TryGetValue(md5, out prev) ||
+                            rank < prev.Rank ||
+                            (rank == prev.Rank && cmpT < prev.Time) ||
+                            (rank == prev.Rank && cmpT == prev.Time && s.Qq < prev.Qq))
+                        {
+                            archiveWinners[md5.ToLowerInvariant()] = new ExtractedWinner { Qq = s.Qq, Rank = rank, Time = cmpT };
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                LogError("重洗后读取来源档案重建映射失败", ex);
+                _qqMapWriteFailed = true;
+                return false;
+            }
+
+            var oldMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            int rc = LoadDataFile(targetMapPath, "QQ 映射表", delegate(string text)
+            {
+                var oldObj = NewJson().DeserializeObject(text) as IDictionary<string, object>;
+                if (oldObj == null) return false;
+                oldMap.Clear();
+                foreach (var kv in oldObj)
+                {
+                    if (kv.Key != null && kv.Value != null)
+                    {
+                        string mk = kv.Key.Trim();
+                        string mv = kv.Value.ToString().Trim();
+                        if (mk.Length > 0 && mv.Length > 0) oldMap[mk] = mv;
+                    }
+                }
+                return true;
+            });
+            if (rc == LoadIoError)
+            {
+                _qqMapWriteFailed = true;
+                return false;
+            }
+            if (rc == LoadCorrupt) _qqMapNeedsRebuild = true;
+
+            var sorted = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in oldMap)
+            {
+                string keyMd5 = ExtractNtqqMd5Key(kv.Key);
+                if (keyMd5.Length == 32 && ((removedMd5s != null && removedMd5s.Contains(keyMd5)) || archiveWinners.ContainsKey(keyMd5)))
+                    continue;
+                sorted[kv.Key] = kv.Value;
+            }
+            foreach (var kv in archiveWinners)
+                sorted[kv.Key] = kv.Value.Qq.ToString(CultureInfo.InvariantCulture);
+
+            var deterministicDict = new Dictionary<string, string>(sorted.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in sorted) deterministicDict[kv.Key] = kv.Value;
+
+            try
+            {
+                WriteTextAtomic(targetMapPath, NewJson().Serialize(deterministicDict), false);
+                if (!string.Equals(_config.qq_map_path, targetMapPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    _config.qq_map_path = targetMapPath;
+                    SaveConfig();
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _qqMapWriteFailed = true;
+                LogError("重洗后写入 QQ 映射表失败 " + targetMapPath, ex);
+                return false;
+            }
+        }
+
+        private static bool CommitRecleansePeerTransaction(
+            RecleanseStaging staging,
+            string activeSelfUin,
+            out int replacedRows,
+            out int canonicalRows,
+            out int unmappedLegacyRows,
+            out int changedRows)
+        {
+            replacedRows = 0;
+            canonicalRows = 0;
+            unmappedLegacyRows = 0;
+            changedRows = 0;
+            if (staging == null || staging.Group == 0) return false;
+
+            long scopeSelfUin = staging.SelfUin;
+            if (scopeSelfUin <= 0 && !string.IsNullOrEmpty(activeSelfUin))
+                long.TryParse(activeSelfUin.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out scopeSelfUin);
+            long scopeGroup = staging.Group;
+
+            string targetMapPath = "";
+            lock (_qceSyncLock)
+            {
+                lock (_srcLock)
+                {
+                    EnsureDirectoriesLoadedLocked();
+                    if ((staging.IsGroup && scopeGroup > 0) || (!staging.IsGroup && scopeGroup <= -2))
+                    {
+                        GroupInfo gi;
+                        if (!_groups.TryGetValue(scopeGroup, out gi)) _groups[scopeGroup] = gi = new GroupInfo();
+                        if (staging.GroupName.Length > 0) gi.Name = staging.GroupName;
+                        gi.Last = Math.Max(gi.Last, (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds);
+                    }
+                    for (int i = 0; i < staging.BufferedPeople.Count; i++)
+                    {
+                        var bp = staging.BufferedPeople[i];
+                        UpdatePersonLocked(bp.Qq, scopeGroup, bp.Name, bp.Nick, bp.Time, bp.Weak);
+                    }
+
+                    string headerLine = "#md5\tqq\tgroup\ttime\tkind(d=直接发送,q=被引用,f=合并转发)\tactor(引用者/转发者)\tmsg_id\tfile_size\tfile_ext\tself_uin\telem_path";
+                    var keptLines = new List<string>();
+                    var keptKeys = new HashSet<long>();
+                    var removedMd5s = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var oldRemovedSignatures = new Dictionary<long, long>();
+
+                    foreach (string rawLine in EnumerateSourceLinesLocked(false))
+                    {
+                        if (string.IsNullOrEmpty(rawLine)) continue;
+                        if (rawLine[0] == '#') { headerLine = rawLine; continue; }
+                        string md5; Sighting s; long key;
+                        if (!TryParseSourceRow(rawLine, out md5, out s, out key))
+                        {
+                            keptLines.Add(rawLine);
+                            continue;
+                        }
+                        bool sameGroup = s.Group == scopeGroup;
+                        bool sameAccount = s.SelfUin == 0 || (scopeSelfUin > 0 && s.SelfUin == scopeSelfUin);
+                        bool inRange = staging.IsFullRange || s.Time == 0 || !IsValidChatUnixTime(s.Time) || (s.Time >= staging.RangeStart - 60 && s.Time <= staging.RangeEnd + 60);
+                        if (sameGroup && sameAccount && inRange)
+                        {
+                            if (!HasValidArchiveMsgId(s.MsgId))
+                            {
+                                if (keptKeys.Add(key)) keptLines.Add(rawLine);
+                                unmappedLegacyRows++;
+                                continue;
+                            }
+                            replacedRows++;
+                            removedMd5s.Add(md5.ToLowerInvariant());
+                            oldRemovedSignatures[key] = s.Time;
+                            continue;
+                        }
+                        if (keptKeys.Add(key)) keptLines.Add(rawLine);
+                    }
+
+                    var canonicalEntries = new List<RecleanseRowEntry>(staging.BufferedSightings.Count);
+                    var seenCanonicalKeys = new HashSet<long>();
+                    for (int i = 0; i < staging.BufferedSightings.Count; i++)
+                    {
+                        var bs = staging.BufferedSightings[i];
+                        long effSelf = bs.SelfUin > 0 ? bs.SelfUin : scopeSelfUin;
+                        string safeMsgId = SanitizeTsvField(bs.MsgId);
+                        string safeExt = SanitizeTsvField(bs.FileExt);
+                        string safeElem = SanitizeTsvField(bs.ElemPath);
+                        string md5Low = (bs.Md5 ?? "").ToLowerInvariant();
+                        long key = SightingKey(md5Low, scopeGroup, safeMsgId, bs.Kind, bs.Qq, bs.Actor, effSelf, safeElem);
+                        if (keptKeys.Contains(key) || !seenCanonicalKeys.Add(key)) continue;
+                        string row = FormatSourceRow(md5Low, bs.Qq, scopeGroup, bs.Time, bs.Kind, bs.Actor, safeMsgId, bs.FileSize, safeExt, effSelf, safeElem);
+                        canonicalEntries.Add(new RecleanseRowEntry
+                        {
+                            Key = key,
+                            Time = bs.Time,
+                            Row = row,
+                            SelfUin = effSelf,
+                            MsgId = safeMsgId,
+                            ElemPath = safeElem,
+                            Kind = bs.Kind,
+                            Qq = bs.Qq,
+                            Actor = bs.Actor,
+                            Md5 = md5Low
+                        });
+                    }
+                    canonicalEntries.Sort(CompareRecleanseRows);
+                    canonicalRows = canonicalEntries.Count;
+
+                    int matchingIdentical = 0;
+                    for (int i = 0; i < canonicalEntries.Count; i++)
+                    {
+                        long prevT;
+                        if (oldRemovedSignatures.TryGetValue(canonicalEntries[i].Key, out prevT) && prevT == canonicalEntries[i].Time)
+                            matchingIdentical++;
+                    }
+                    changedRows = (oldRemovedSignatures.Count - matchingIdentical) + (canonicalEntries.Count - matchingIdentical);
+
+                    string tmp = SourcesTsvPath + ".recleanse.tmp";
+                    try
+                    {
+                        using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+                        using (var sw = new StreamWriter(fs, new UTF8Encoding(false), 65536))
+                        {
+                            sw.WriteLine(headerLine);
+                            for (int i = 0; i < keptLines.Count; i++) sw.WriteLine(keptLines[i]);
+                            for (int i = 0; i < canonicalEntries.Count; i++) sw.WriteLine(canonicalEntries[i].Row);
+                            sw.Flush();
+                            fs.Flush(true);
+                        }
+                        ReplaceFileAtomic(tmp, SourcesTsvPath, true);
+                    }
+                    catch (Exception ex)
+                    {
+                        try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                        LogError("事务性重洗写入来源档案失败", ex);
+                        return false;
+                    }
+
+                    _srcPendingRows.Clear();
+                    _srcKeys = null;
+                    _srcByMd5 = null;
+                    _srcLoadedMd5s = null;
+#if MACOS
+                    _srcLoadedArchiveGen = -1;
+#endif
+                    ClearDataWarning("sources");
+                    _directoriesDirty = true;
+                    SaveDirectoriesLocked();
+                    RebuildQqMapFromSourceArchiveLocked(removedMd5s, out targetMapPath);
+                }
+            }
+
+#if MACOS
+            SqliteInvalidateSourcesArchiveMac();
+            if (!string.IsNullOrEmpty(targetMapPath))
+                SqliteInvalidateQqMapFileMac(targetMapPath);
+            SqliteRefreshSourceArchiveMac(true);
+#else
+            ApplySourceArchiveToLoaded();
+            ApplyQqMapToLoadedRecords();
+#endif
+            LogInfo(string.Format(CultureInfo.InvariantCulture,
+                "来源档案事务重洗完成：替换 {0} 条旧行，写入 {1} 条规范行，保留 {2} 条无消息ID旧孤立行（变更 {3} 条）",
+                replacedRows, canonicalRows, unmappedLegacyRows, changedRows));
+            return true;
         }
 
         // ---------- 解析：每张图显示谁 ----------

@@ -684,6 +684,30 @@ def browser_chrome_lifecycle(binary):
             assert jsonl.stat().st_size < 10 * 1024 * 1024
             assert '{"tail":"keep-final-line"}' in jsonl.read_text(encoding="utf-8")
 
+    # 4) #btnModalRecleanse auto-saves modified selection and invokes recleanse via Tier 2 bridge
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-ch4-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, install = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        with mock_bridge(install) as bridge:
+            bridge.on_rpc = lambda m, p, c: (
+                {"result": 0, "msgList": [make_raw_pic_msg("ch4-m1", 10, int(time.time()) - 100, "910010", "55000000000000000000000000000001")]}
+                if m.endswith("getAioFirstViewLatestMsgs") else {"result": 0, "msgList": []}
+            )
+            (root / "processes").write_text(f"{bridge.bridge_pid}\n")
+            env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+            with qce_backend(binary, home, data, env) as url:
+                assert request(url, "/api/qce/config", {
+                    "export_dir": str(mock.exports), "groups": ["910002"], "auto_sync_qce": False,
+                })["ok"]
+                subprocess.run(["node", str(Path(__file__).with_name("qce-chrome.mjs")), url, str(home), "modal_recleanse"],
+                               check=True, timeout=60)
+                cfg = json.loads((data / "tiefsee_filter_config.json").read_text(encoding="utf-8-sig"))
+                assert cfg["qce_accounts"]["910001"]["groups"] == ["910003"], cfg["qce_accounts"]
+                tsv_txt = (data / "image_sources.tsv").read_text(encoding="utf-8")
+                assert "55000000000000000000000000000001\t910010\t910003" in tsv_txt, tsv_txt
+
 
 def signed(app):
     """Use #11's signed-host WebKit seam with the QCE fixture."""
@@ -1385,6 +1409,771 @@ def streaming_json_bundle_and_failure_contract(binary):
             s_nat = request(url, f"/api/image_sources?id={recs[md5_bundle_p2 + '.png']['id']}")
             assert any(g["name"] == "ManualBundleGroup" for g in s_nat["groups"]), s_nat
             print("PASS Slice 1 >25MB indented BOM JSON (trailing chatInfo), streaming JSONL bundle, strict failure contract, GBK JSON, and HTML/empty exports")
+
+
+@contextlib.contextmanager
+def mock_bridge(scope_dir, *, allow_lsof=True):
+    """Loopback RPC bridge fronted by a real `node` child process so OS lsof PID checks are genuine."""
+    class BridgeHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.server.get_requests.append((self.path, dict(self.headers.items())))
+            if self.server.on_get is not None:
+                custom = self.server.on_get(self.path)
+                if custom is not None:
+                    status, body = custom
+                    self.reply(body, status)
+                    return
+            if self.path == "/healthz":
+                self.reply({"ok": True})
+            else:
+                self.reply({"ok": False, "error": "not found"}, 404)
+
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            body = json.loads(raw) if raw else {}
+            self.server.rpc_calls.append(body)
+            method = body.get("method", "")
+            params = body.get("params") or []
+            if method == "Core.selfInfo":
+                if self.server.self_info_override is not None:
+                    res = self.server.self_info_override()
+                    if isinstance(res, tuple):
+                        self.reply(res[1], res[0])
+                    else:
+                        self.reply({"id": 1, "ok": True, "result": res})
+                    return
+                self.reply({"id": 1, "ok": True, "result": {
+                    "uin": self.server.self_uin, "uid": "u_self_" + self.server.self_uin, "nick": "Synthetic Bridge Self"
+                }})
+                return
+            if self.server.on_rpc is not None:
+                resp = self.server.on_rpc(method, params, self.server.rpc_calls)
+                if resp is not None:
+                    if isinstance(resp, tuple):
+                        self.reply(resp[1], resp[0])
+                    else:
+                        self.reply({"id": len(self.server.rpc_calls), "ok": True, "result": resp})
+                    return
+            self.reply({"id": len(self.server.rpc_calls), "ok": False, "error": f"Unknown method: {method}"}, 200)
+
+        def reply(self, body, status=200):
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode("utf-8"))
+
+        def log_message(self, *_):
+            pass
+
+    proxy_dir = Path(scope_dir) / "plugins/qce"
+    proxy_dir.mkdir(parents=True, exist_ok=True)
+    proxy_js = proxy_dir / "bridge-proxy.mjs"
+    port_file = proxy_dir / f"bridge-port-{os.getpid()}-{time.monotonic_ns()}.txt"
+    proxy_js.write_text(
+        "import http from 'node:http';\n"
+        "import fs from 'node:fs';\n"
+        "const targetPort = parseInt(process.argv[2], 10);\n"
+        "const portFile = process.argv[3];\n"
+        "const server = http.createServer((req, res) => {\n"
+        "  const chunks = [];\n"
+        "  req.on('data', c => chunks.push(c));\n"
+        "  req.on('end', () => {\n"
+        "    const up = http.request({ host: '127.0.0.1', port: targetPort, path: req.url, method: req.method, headers: req.headers }, ures => {\n"
+        "      res.writeHead(ures.statusCode || 500, ures.headers);\n"
+        "      ures.pipe(res);\n"
+        "    });\n"
+        "    up.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end('bad gateway'); });\n"
+        "    if (chunks.length) up.write(Buffer.concat(chunks));\n"
+        "    up.end();\n"
+        "  });\n"
+        "});\n"
+        "server.listen(0, '127.0.0.1', () => {\n"
+        "  fs.writeFileSync(portFile, String(server.address().port));\n"
+        "});\n",
+        encoding="utf-8",
+    )
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), BridgeHandler) as server:
+        server.get_requests = []
+        server.rpc_calls = []
+        server.self_uin = "910001"
+        server.self_info_override = None
+        server.on_get = None
+        server.on_rpc = None
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        node_bin = shutil.which("node")
+        assert node_bin, "node executable is required for bridge fixture"
+        proc = subprocess.Popen([node_bin, str(proxy_js), str(server.server_port), str(port_file)],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            wait_for(lambda: port_file.exists() and port_file.read_text().strip().isdigit(), seconds=5)
+            server.bridge_port = int(port_file.read_text().strip())
+            server.bridge_pid = proc.pid
+            yield server
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=3)
+            with contextlib.suppress(OSError):
+                port_file.unlink()
+            server.shutdown()
+            thread.join(timeout=3)
+
+
+def make_raw_pic_msg(msg_id, seq, msg_time, sender_uin, md5_hex, nick="SyntheticSender"):
+    return {
+        "msgId": str(msg_id),
+        "msgSeq": str(seq),
+        "msgTime": str(msg_time),
+        "senderUin": str(sender_uin),
+        "sendNickName": nick,
+        "elements": [{"picElement": {"md5HexStr": md5_hex, "fileName": md5_hex + ".png", "fileSize": "1234"}}],
+        "records": [],
+    }
+
+
+def bridge_discovery_verification_and_fallback(binary):
+    from library import png
+    from images import scan
+
+    md5_t2_new = "11000000000000000000000000000001"
+    md5_t1_old = "11000000000000000000000000000002"
+    md5_reconn = "11000000000000000000000000000003"
+
+    # 1) Ephemeral bridge discovery (runtime log + lsof), zombie rejection, and account mismatch fallback
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-t8s1a-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, install = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        log_dir = install / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        runtime_log = log_dir / "qce-runtime.log"
+        zombie_dir = root / "zombie_qce"
+        zombie_dir.mkdir()
+
+        with mock_bridge(zombie_dir) as zombie, mock_bridge(install) as bridge:
+            # Put zombie PID in processes file AND write zombie port into runtime log -> MUST STILL BE REJECTED because zombie is outside install!
+            (root / "processes").write_text(f"{zombie.bridge_pid}\n")
+            runtime_log.write_text(f"[info] NapCat bridge: http://127.0.0.1:{zombie.bridge_port}\n", encoding="utf-8")
+            env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+            with qce_backend(binary, home, data, env) as url:
+                assert request(url, "/api/qce/config", {
+                    "export_dir": str(mock.exports), "groups": ["910002"], "new_group_days": 7, "auto_sync_qce": False,
+                })["ok"]
+                st_z = request(url, "/api/qce/status")
+                assert st_z.get("bridge_ready") is False, st_z
+                assert st_z.get("bridge_port") != zombie.bridge_port, st_z
+                # Update must degrade cleanly to Tier 1 HTTP (prettyFormat=False) and NEVER touch zombie RPC!
+                assert request(url, "/api/qce/update", {})["ok"]
+                wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=20)
+                assert not zombie.rpc_calls, f"Zombie bridge must never receive RPCs: {zombie.rpc_calls}"
+                assert len(mock.tasks) >= 1
+                assert mock.tasks["1"]["export"]["options"].get("prettyFormat") is False, mock.tasks["1"]["export"]["options"]
+
+                # Now register legitimate bridge PID; test Core.selfInfo.uin mismatch -> reject & fallback to Tier 1!
+                (root / "processes").write_text(f"{zombie.bridge_pid}\n{bridge.bridge_pid}\n")
+                runtime_log.write_text(f"[info] bridge ready on port {bridge.bridge_port}\n", encoding="utf-8")
+                bridge.self_uin = "910099"  # Mismatch vs mock.self_uin ("910001")
+                st_mis = request(url, "/api/qce/status")
+                assert st_mis.get("bridge_ready") is False, st_mis
+                tasks_before = len(mock.tasks)
+                assert request(url, "/api/qce/update", {"mode": "incremental"})["ok"]
+                wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=20)
+                assert all(c.get("method") == "Core.selfInfo" for c in bridge.rpc_calls), bridge.rpc_calls
+                assert len(mock.tasks) > tasks_before
+                last_task = list(mock.tasks.values())[-1]["export"]
+                assert last_task["options"].get("prettyFormat") is False, last_task["options"]
+
+                # Fix selfInfo.uin -> bridge_ready becomes True and discovers random ephemeral bridge_port from runtime log!
+                bridge.self_uin = "910001"
+                st_ok = request(url, "/api/qce/status")
+                assert st_ok.get("bridge_ready") is True and st_ok.get("bridge_port") == bridge.bridge_port, st_ok
+
+                # Also verify discovery via pure lsof when runtime log has no bridge port line!
+                runtime_log.unlink()
+                st_lsof = request(url, "/api/qce/status")
+                assert st_lsof.get("bridge_ready") is True and st_lsof.get("bridge_port") == bridge.bridge_port, st_lsof
+
+    # 2) Mid-run bridge drop -> preserve unverified older range & seamless Tier 1 HTTP fallback + reconnect re-verification
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-t8s1b-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, install = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        pic = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_t8s1/nt_data/Pic/2026-06/Ori"
+        pic.mkdir(parents=True)
+        for m in (md5_t2_new, md5_t1_old, md5_reconn):
+            png(pic / f"{m}.png", {"Software": "NovelAI", "Description": f"t8s1-{m}"})
+
+        now = int(time.time())
+        t_new = now - 2 * DAY
+        t_split = now - 5 * DAY
+        t_old = now - 20 * DAY
+        tier1_windows = []
+
+        def poll_fallback(task):
+            if task["polls"] == 1:
+                tier1_windows.append((task["export"]["filter"].get("startTime", 0), task["export"]["filter"]["endTime"]))
+                return {"success": True, "data": {"status": "running", "progress": 25}}
+            exp = task["export"]
+            flt = exp["filter"]
+            assert exp["options"].get("prettyFormat") is False, exp["options"]
+            out = Path(exp["options"]["outputDir"]) / f"fallback_{flt['endTime']}_{task['id']}.json"
+            msgs = []
+            if flt.get("startTime", 0) <= t_old <= flt["endTime"]:
+                msgs.append({
+                    "id": "t1-old-1", "timestamp": t_old,
+                    "sender": {"uin": "910012", "nickname": "Tier1Older"},
+                    "content": {"elements": [{"type": "image", "data": {"md5": md5_t1_old, "filename": md5_t1_old + ".png"}}]},
+                })
+            out.write_text(json.dumps({"chatInfo": {"type": "group", "peerUid": "910002", "name": "Synthetic online group"}, "messages": msgs}), encoding="utf-8")
+            return {"success": True, "data": {"status": "completed", "messageCount": len(msgs), "filePath": str(out)}}
+
+        mock.on_task_poll = poll_fallback
+        env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+
+        with mock_bridge(install) as bridge1:
+            drop_after_first = True
+
+            def rpc_drop(method, params, _calls):
+                nonlocal drop_after_first
+                if method.endswith("getAioFirstViewLatestMsgs"):
+                    return {"result": 0, "msgList": [
+                        make_raw_pic_msg("b-new-1", 200, t_new, "910011", md5_t2_new, "Tier2New"),
+                        make_raw_pic_msg("b-new-2", 150, t_split, "910011", md5_t2_new, "Tier2New"),
+                    ]}
+                if method.endswith("getMsgsBySeqAndCount"):
+                    if drop_after_first:
+                        return (500, {"ok": False, "error": "simulated mid-run bridge socket drop"})
+                    return {"result": 0, "msgList": []}
+                return {"result": 0, "msgList": []}
+
+            bridge1.on_rpc = rpc_drop
+            (root / "processes").write_text(f"{bridge1.bridge_pid}\n")
+            with qce_backend(binary, home, data, env) as url:
+                recs = scan(url, pic.parents[2], ai_only=False, dedupe=False)
+                assert request(url, "/api/qce/config", {
+                    "export_dir": str(mock.exports), "groups": ["910002"], "new_group_days": 30, "auto_sync_qce": False,
+                })["ok"]
+                assert request(url, "/api/qce/update", {})["ok"]
+                wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=30)
+                job1 = request(url, "/api/qce/status")["job"]
+                assert job1["done"] == 1 and job1["failed"] == 0, job1
+                assert tier1_windows, "Tier 1 fallback MUST run after mid-run bridge drop"
+                # Fallback must cover the older unverified window <= t_split + 1 (not skipping it!)
+                assert any(s <= t_old <= e and e <= t_split + 5 for s, e in tier1_windows), tier1_windows
+                assert request(url, f"/api/image_sources?id={recs[md5_t2_new + '.png']['id']}")["primary"]["qq"] == "910011"
+                assert request(url, f"/api/image_sources?id={recs[md5_t1_old + '.png']['id']}")["primary"]["qq"] == "910012"
+                log_txt = (data / "运行日志.log").read_text(encoding="utf-8-sig")
+                assert "[ERROR]" not in log_txt, log_txt
+                assert "降级" in log_txt or "桥接" in log_txt, log_txt
+
+                # Reconnect verification: bridge1 stops and bridge2 comes up on a brand-new random ephemeral port
+                old_port = bridge1.bridge_port
+                with mock_bridge(install) as bridge2:
+                    bridge2.on_rpc = lambda m, p, c: (
+                        {"result": 0, "msgList": [make_raw_pic_msg("b-reconn", 205, int(time.time()), "910013", md5_reconn, "ReconnUser")]}
+                        if m.endswith("getAioFirstViewLatestMsgs") else {"result": 0, "msgList": []}
+                    )
+                    (root / "processes").write_text(f"{bridge2.bridge_pid}\n")
+                    st_re = request(url, "/api/qce/status")
+                    assert st_re["bridge_ready"] is True and st_re["bridge_port"] == bridge2.bridge_port and st_re["bridge_port"] != old_port, st_re
+                    tasks_before = len(mock.tasks)
+                    assert request(url, "/api/qce/update", {"mode": "incremental"})["ok"]
+                    wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=20)
+                    assert len(mock.tasks) == tasks_before, "Reconnected bridge2 must handle incremental without Tier 1!"
+                    assert request(url, f"/api/image_sources?id={recs[md5_reconn + '.png']['id']}")["primary"]["qq"] == "910013"
+    print("PASS Ticket 08 Slice 1 bridge discovery, zombie/uin rejection, mid-run Tier 1 fallback, and reconnect re-verification")
+
+
+def make_raw_pic_msg(msg_id, seq, msg_time, sender_uin, md5_hex, nick="SyntheticSender"):
+    return {
+        "msgId": str(msg_id),
+        "msgSeq": str(seq),
+        "msgTime": str(msg_time),
+        "senderUin": str(sender_uin),
+        "sendNickName": nick,
+        "elements": [{"picElement": {"md5HexStr": md5_hex, "fileName": md5_hex + ".png", "fileSize": "1234"}}],
+        "records": [],
+    }
+
+
+def tier2_group_seq_congestion_gap_and_watermark(binary):
+    from library import png
+    from images import scan
+
+    def md5_n(prefix, n):
+        return f"{prefix:04x}{n:028x}"
+
+    congested_md5s = [md5_n(0x2201, i) for i in range(60)]
+    recent_md5s = [md5_n(0x2202, i) for i in range(5)]
+    older_md5s = [md5_n(0x2203, i) for i in range(25)]
+    post_gap_md5s = [md5_n(0x2204, i) for i in range(6)]
+    deep_md5 = md5_n(0x2205, 1)
+    incr_md5s = [md5_n(0x2206, i) for i in range(2)]
+    all_md5s = congested_md5s + recent_md5s + older_md5s + post_gap_md5s + [deep_md5] + incr_md5s
+
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-t8s2g-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, install = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        pic = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_t8s2g/nt_data/Pic/2026-06/Ori"
+        pic.mkdir(parents=True)
+        for m in all_md5s:
+            png(pic / f"{m}.png", {"Software": "NovelAI", "Description": f"t8s2g-{m}"})
+
+        now = int(time.time())
+        t0 = now - 40 * DAY
+        # Build chronological list [oldest .. newest]:
+        # [0]: deep seq=180 (after text-only window seq=189..181)
+        # [1..9]: text-only seq=181..189
+        # [10..15]: post_gap seq=195..200
+        # [16..40]: older seq=475..499 (25 msgs > page_size=20 so getMsgsBySeqAndCount hits seq 474!)
+        # [41..100]: 60 congested messages all sharing seq=500!
+        # [101..105]: recent seq=501..505
+        timeline = []
+        timeline.append(make_raw_pic_msg("g-deep-180", 180, t0 - 5000, "910018", deep_md5, "DeepUser"))
+        for k in range(9):
+            timeline.append({
+                "msgId": f"g-txt-{181+k}", "msgSeq": str(181 + k), "msgTime": str(t0 - 4000 + k * 10),
+                "senderUin": "910019", "sendNickName": "TextOnly",
+                "elements": [{"textElement": {"content": "no image"}}], "records": [],
+            })
+        for idx, m in enumerate(post_gap_md5s):
+            timeline.append(make_raw_pic_msg(f"g-postgap-{idx}", 195 + idx, t0 - 2000 + idx * 10, "910014", m, "GapUser"))
+        for idx, m in enumerate(older_md5s):
+            timeline.append(make_raw_pic_msg(f"g-older-{idx}", 475 + idx, t0 + idx * 10, "910012", m, "OlderUser"))
+        for idx, m in enumerate(congested_md5s):
+            timeline.append(make_raw_pic_msg(f"g-cong-{idx:02d}", 500, t0 + 1000 + idx, "910011", m, "CongestUser"))
+        for idx, m in enumerate(recent_md5s):
+            timeline.append(make_raw_pic_msg(f"g-recent-{idx}", 501 + idx, t0 + 2000 + idx * 10, "910010", m, "RecentUser"))
+
+        rate_limit_hits = 0
+        seq_calls = []
+
+        def on_rpc(method, params, _calls):
+            nonlocal rate_limit_hits
+            if method.endswith("getAioFirstViewLatestMsgs"):
+                count = int(params[1])
+                return {"result": 0, "msgList": timeline[-count:]}
+            if method.endswith("getMsgsBySeqAndCount"):
+                anchor_seq = int(params[1])
+                count = int(params[2])
+                seq_calls.append(anchor_seq)
+                if anchor_seq == 474 and rate_limit_hits < 2:
+                    rate_limit_hits += 1
+                    return {"result": 2004007, "errMsg": "reach max retry time limit"}
+                # Simulate intermediate empty seq gap at seq 474..201 where getMsgsBySeqAndCount returns []
+                if 201 <= anchor_seq <= 474:
+                    return {"result": 0, "msgList": []}
+                if anchor_seq >= 475:
+                    matched = [m for m in timeline if 475 <= int(m["msgSeq"]) <= anchor_seq]
+                else:
+                    matched = [m for m in timeline if int(m["msgSeq"]) <= anchor_seq]
+                return {"result": 0, "msgList": matched[-count:]}
+            if method.endswith("getMsgsIncludeSelf") or method.endswith("getMsgHistory"):
+                anchor_id = str(params[1])
+                count = int(params[2])
+                idx_map = {m["msgId"]: i for i, m in enumerate(timeline)}
+                if anchor_id not in idx_map:
+                    return {"result": 0, "msgList": []}
+                end_idx = idx_map[anchor_id] + 1
+                start_idx = max(0, end_idx - count)
+                return {"result": 0, "msgList": timeline[start_idx:end_idx]}
+            return {"result": 0, "msgList": []}
+
+        with mock_bridge(install) as bridge:
+            bridge.on_rpc = on_rpc
+            (root / "processes").write_text(f"{bridge.bridge_pid}\n")
+            env = {
+                "KOKOMI_QCE_TEST_ROOT": str(root),
+                "KOKOMI_QCE_TEST_PORT": str(mock.server_port),
+                "KOKOMI_QCE_BRIDGE_PAGE_SIZE": "20",
+            }
+            with qce_backend(binary, home, data, env) as url:
+                recs = scan(url, pic.parents[2], ai_only=False, dedupe=False)
+                assert request(url, "/api/qce/config", {
+                    "export_dir": str(mock.exports), "groups": ["910002"], "new_group_days": 0, "auto_sync_qce": False,
+                })["ok"]
+                assert request(url, "/api/qce/update", {})["ok"]
+                wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=30)
+                job1 = request(url, "/api/qce/status")["job"]
+                assert job1["done"] == 1 and job1["failed"] == 0, job1
+                assert rate_limit_hits == 2, f"Expected 2 in-place 2004007 retries, got {rate_limit_hits}"
+                assert len(mock.tasks) == 0, f"Must not degrade to Tier 1 HTTP: {mock.tasks}"
+                assert list(mock.exports.rglob("*.json*")) == [], "Tier 2 must write ZERO JSON export files"
+
+                # Verify ALL 60 congested seq=500 images + recent + older + post-gap + deep image are attributed cleanly!
+                for m in congested_md5s:
+                    src = request(url, f"/api/image_sources?id={recs[m + '.png']['id']}")
+                    assert src.get("found") and src["primary"]["qq"] == "910011", (m, src)
+                for m in post_gap_md5s:
+                    src = request(url, f"/api/image_sources?id={recs[m + '.png']['id']}")
+                    assert src.get("found") and src["primary"]["qq"] == "910014", (m, src)
+                src_deep = request(url, f"/api/image_sources?id={recs[deep_md5 + '.png']['id']}")
+                assert src_deep.get("found") and src_deep["primary"]["qq"] == "910018", src_deep
+
+                ckpt = json.loads((data / "qce_export_state.json").read_text(encoding="utf-8-sig"))["accounts"]["910001"]["groups"]["910002"]
+                assert ckpt["history_complete"] is True and ckpt.get("history_complete_verified") is True, ckpt
+                assert ckpt.get("latest_seq") == 505, ckpt
+
+                # Verify ZERO resources.jsonl / resources/ side effects
+                jsonl_p = home / ".qq-chat-exporter/resources.jsonl"
+                res_p = home / ".qq-chat-exporter/resources"
+                assert not jsonl_p.exists() or jsonl_p.stat().st_size == 0
+                assert not res_p.exists() or sum(f.stat().st_size for f in res_p.rglob("*") if f.is_file()) == 0
+
+                # Incremental watermark test: add 2 new messages (seq=506, 507 at now) and run incremental!
+                # Must stop cleanly near watermark without re-pulling seq <= 480!
+                t_now = int(time.time())
+                timeline.append(make_raw_pic_msg("g-incr-0", 506, t_now - 10, "910015", incr_md5s[0], "IncrUser"))
+                timeline.append(make_raw_pic_msg("g-incr-1", 507, t_now, "910015", incr_md5s[1], "IncrUser"))
+                seq_calls.clear()
+                calls_before = len(bridge.rpc_calls)
+                assert request(url, "/api/qce/update", {"mode": "incremental"})["ok"]
+                wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=20)
+                assert all(s >= 485 for s in seq_calls), f"Incremental pulled too deep past watermark: {seq_calls}"
+                assert len(bridge.rpc_calls) - calls_before <= 6, bridge.rpc_calls[calls_before:]
+                for m in incr_md5s:
+                    src = request(url, f"/api/image_sources?id={recs[m + '.png']['id']}")
+                    assert src.get("found") and src["primary"]["qq"] == "910015", (m, src)
+    print("PASS Ticket 08 Slice 2 group msgSeq cursor, 60-msg congestion, 2004007 retry, empty gap, watermark stop, and zero JSON/resources")
+
+
+def tier2_friend_dm_opaque_msgid_and_elements(binary):
+    from library import png
+    from images import scan
+
+    md5_dm_pic = [f"3300000000000000000000000000000{i}" for i in range(6)]
+    md5_dm_file = "33000000000000000000000000000010"
+    md5_dm_zip = "33000000000000000000000000000011"
+    md5_dm_quote = "33000000000000000000000000000012"
+    md5_dm_quote_nosender = "33000000000000000000000000000013"
+    md5_dm_fwd = "33000000000000000000000000000014"
+    md5_dm_fwd_nested = "33000000000000000000000000000015"
+    all_md5s = md5_dm_pic + [md5_dm_file, md5_dm_zip, md5_dm_quote, md5_dm_quote_nosender, md5_dm_fwd, md5_dm_fwd_nested]
+
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-t8s2d-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, install = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        pic = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_t8s2d/nt_data/Pic/2026-06/Ori"
+        file_ori = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_t8s2d/nt_data/File/Ori"
+        pic.mkdir(parents=True)
+        file_ori.mkdir(parents=True)
+        for m in all_md5s:
+            png(pic / f"{m}.png", {"Software": "NovelAI", "Description": f"t8s2d-{m}"})
+        file_img = file_ori / "dm_doc.png"
+        png(file_img, {"Software": "NovelAI", "Description": "t8s2d-file"})
+        import hashlib
+        real_file_md5 = hashlib.md5(file_img.read_bytes()).hexdigest().lower()
+
+        same_sec = int(time.time()) - 3600
+        # 8 opaque non-numeric msgIds all sharing same_sec and msgSeq="0"!
+        dm_timeline = [
+            make_raw_pic_msg("op-zebra", 0, same_sec, "910020", md5_dm_pic[0], "Friend20"),
+            make_raw_pic_msg("op-apple", 0, same_sec, "910001", md5_dm_pic[1], "Self01"),
+            {
+                "msgId": "op-mango", "msgSeq": "0", "msgTime": str(same_sec),
+                "senderUin": "910020", "sendNickName": "Friend20",
+                "elements": [
+                    {"fileElement": {"fileMd5": real_file_md5, "fileName": "dm_doc.png", "fileSize": str(file_img.stat().st_size)}},
+                    {"fileElement": {"fileMd5": md5_dm_zip, "fileName": "not_image.zip", "fileSize": "999"}},
+                ],
+                "records": [],
+            },
+            {
+                "msgId": "op-quartz", "msgSeq": "0", "msgTime": str(same_sec),
+                "senderUin": "910020", "sendNickName": "Friend20",
+                "elements": [
+                    {"replyElement": {"replayMsgId": "q-orig-2", "sourceMsgIdInRecords": "q-rec-2"}},
+                    {"replyElement": {"replayMsgId": "q-orig-bad", "sourceMsgIdInRecords": "q-rec-bad"}},
+                ],
+                "records": [
+                    {"msgId": "q-rec-bad", "senderUin": "0", "msgTime": "0", "elements": [{"picElement": {"md5HexStr": md5_dm_quote_nosender, "fileName": md5_dm_quote_nosender + ".png"}}]},
+                    {"msgId": "q-rec-2", "senderUin": "910001", "sendNickName": "Self01", "msgTime": "0", "elements": [{"picElement": {"md5HexStr": md5_dm_quote, "fileName": md5_dm_quote + ".png"}}]},
+                ],
+            },
+            make_raw_pic_msg("op-berry", 0, same_sec, "910020", md5_dm_pic[2], "Friend20"),
+            {
+                "msgId": "op-fwd-ok", "msgSeq": "0", "msgTime": str(same_sec),
+                "senderUin": "910020", "sendNickName": "Friend20",
+                "elements": [
+                    {"multiForwardMsgElement": {"resId": "res-ok", "fileName": "fwd.xml"}},
+                    {"multiForwardMsgElement": {"resId": "res-broken", "fileName": "broken.xml"}},
+                ],
+                "records": [],
+            },
+            make_raw_pic_msg("op-delta", 0, same_sec, "910001", md5_dm_pic[3], "Self01"),
+            make_raw_pic_msg("op-alpha", 0, same_sec, "910020", md5_dm_pic[4], "Friend20"),
+            make_raw_pic_msg("op-omega", 0, same_sec, "910020", md5_dm_pic[5], "Friend20"),
+        ]
+
+        def on_rpc(method, params, _calls):
+            if method.endswith("getAioFirstViewLatestMsgs"):
+                count = int(params[1])
+                return {"result": 0, "msgList": dm_timeline[-count:]}
+            if method.endswith("getMsgsIncludeSelf") or method.endswith("getMsgHistory"):
+                anchor_id = str(params[1])
+                count = int(params[2])
+                idx_map = {m["msgId"]: i for i, m in enumerate(dm_timeline)}
+                if anchor_id not in idx_map:
+                    return {"result": 0, "msgList": []}
+                # Inclusive anchor returned at end of slice!
+                end_idx = idx_map[anchor_id] + 1
+                start_idx = max(0, end_idx - count)
+                return {"result": 0, "msgList": dm_timeline[start_idx:end_idx]}
+            if method.endswith("getMultiMsg"):
+                root_id, parent_id = str(params[1]), str(params[2])
+                if parent_id == "op-fwd-ok":
+                    # One level returns md5_dm_fwd + a nested forward whose parentMsgId="fwd-inner-1", AND a broken call
+                    if len([c for c in _calls if c.get("method", "").endswith("getMultiMsg") and c.get("params", [None, None, None])[2] == "op-fwd-ok"]) >= 2:
+                        return (500, {"ok": False, "error": "broken second forward element"})
+                    return {"result": 0, "msgList": [
+                        make_raw_pic_msg("fwd-inner-pic", 0, same_sec - 100, "910031", md5_dm_fwd, "Author31"),
+                        {
+                            "msgId": "fwd-inner-1", "msgSeq": "0", "msgTime": str(same_sec - 50),
+                            "senderUin": "910032", "sendNickName": "InnerForwarder32",
+                            "elements": [{"multiForwardMsgElement": {"resId": "res-lvl2", "fileName": "lvl2.xml"}}],
+                            "records": [],
+                        },
+                    ]}
+                if root_id == "op-fwd-ok" and parent_id == "fwd-inner-1":
+                    return {"result": 0, "msgList": [
+                        make_raw_pic_msg("fwd-lvl2-pic", 0, same_sec - 200, "910033", md5_dm_fwd_nested, "Author33"),
+                    ]}
+                return {"result": 0, "msgList": []}
+            return {"result": 0, "msgList": []}
+
+        with mock_bridge(install) as bridge:
+            bridge.on_rpc = on_rpc
+            (root / "processes").write_text(f"{bridge.bridge_pid}\n")
+            env = {
+                "KOKOMI_QCE_TEST_ROOT": str(root),
+                "KOKOMI_QCE_TEST_PORT": str(mock.server_port),
+                "KOKOMI_QCE_BRIDGE_PAGE_SIZE": "4",
+            }
+            with qce_backend(binary, home, data, env) as url:
+                recs = scan(url, pic.parents[2], ai_only=False, dedupe=False)
+                assert request(url, "/api/qce/config", {
+                    "export_dir": str(mock.exports), "groups": [],
+                    "qce_include_friends": True, "friends": ["910020"], "new_group_days": 0, "auto_sync_qce": False,
+                })["ok"]
+                assert request(url, "/api/qce/update", {})["ok"]
+                wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+                job_dm = request(url, "/api/qce/status")["job"]
+                assert job_dm["done"] == 1 and job_dm["failed"] == 0, job_dm
+                assert len(mock.tasks) == 0, mock.tasks
+                assert list(mock.exports.rglob("*.json*")) == []
+
+                # All 6 same-second picElements across opaque msgId pages
+                for i, m in enumerate(md5_dm_pic):
+                    src = request(url, f"/api/image_sources?id={recs[m + '.png']['id']}")
+                    assert src.get("found"), (i, m, src)
+                # File element matched by content_md5
+                by_path = {it["path"]: it for it in request(url, "/api/query", {"source": "all"})["items"]}
+                src_f = request(url, f"/api/image_sources?id={by_path[str(file_img)]['id']}")
+                assert src_f.get("found") and src_f["primary"]["qq"] == "910020", src_f
+                # Non-image zip unattributed
+                assert not request(url, f"/api/image_sources?id={recs[md5_dm_zip + '.png']['id']}").get("found")
+                # Quoted image with missing origTime -> 'q', origTime=0 -> primary.time == ""
+                src_q = request(url, f"/api/image_sources?id={recs[md5_dm_quote + '.png']['id']}")
+                assert src_q.get("found") and src_q["primary"]["kind"] == "q" and src_q["primary"]["qq"] == "910001" and src_q["primary"]["time"] == "", src_q
+                # Missing quoted senderUin -> unattributed
+                assert not request(url, f"/api/image_sources?id={recs[md5_dm_quote_nosender + '.png']['id']}").get("found")
+                # Forwarded & nested forwarded images -> 'f' with outerMostForwarder = 910020!
+                src_fwd = request(url, f"/api/image_sources?id={recs[md5_dm_fwd + '.png']['id']}")
+                assert src_fwd.get("found") and src_fwd["forwards"][0]["author_qq"] == "910031" and src_fwd["forwards"][0]["by_qq"] == "910020", src_fwd
+                src_nested = request(url, f"/api/image_sources?id={recs[md5_dm_fwd_nested + '.png']['id']}")
+                assert src_nested.get("found") and src_nested["forwards"][0]["author_qq"] == "910033" and src_nested["forwards"][0]["by_qq"] == "910020", src_nested
+
+                ckpt = json.loads((data / "qce_export_state.json").read_text(encoding="utf-8-sig"))["accounts"]["910001"]["friends"]["910020"]
+                assert ckpt["history_complete"] is True and ckpt.get("history_complete_verified") is True, ckpt
+    print("PASS Ticket 08 Slice 2 friend DM opaque msgId, same-second pagination, reply/file/getMultiMsg forward, and zero JSON/resources")
+
+
+def scoped_transactional_recleanse_and_idempotency(binary):
+    import sqlite3
+    from library import png
+    from images import scan
+
+    m1 = "44000000000000000000000000000001"
+    m2 = "44000000000000000000000000000002"
+    m_orphan = "44000000000000000000000000000003"
+    m_b = "44000000000000000000000000000004"
+    m_gb = "44000000000000000000000000000005"
+
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-t8s3-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, install = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        pic = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_t8s3/nt_data/Pic/2026-06/Ori"
+        pic.mkdir(parents=True)
+        for m in (m1, m2, m_orphan, m_b, m_gb):
+            png(pic / f"{m}.png", {"Software": "NovelAI", "Description": f"t8s3-{m}"})
+
+        # Pre-seed dirty legacy image_sources.tsv and dirty qq_map.json
+        tsv_path = data / "image_sources.tsv"
+        dirty_tsv = "\n".join([
+            "#md5\tqq\tgroup\ttime\tkind(d=直接发送,q=被引用,f=合并转发)\tactor(引用者/转发者)\tmsg_id\tfile_size\tfile_ext\tself_uin\telem_path",
+            f"{m1}\t910099\t910002\t0\td\t0\tmsg-100",
+            f"{m1}\t910010\t910002\t0\tq\t910099\tmsg-100",
+            f"{m2}\t910088\t910002\t0\td\t0\tmsg-101",
+            f"{m_orphan}\t910077\t910002\t1700000050\td\t0\t0",
+            f"{m_b}\t910066\t910002\t1700000060\td\t0\tmsg-b1\t0\t\t910002\te0",
+            f"{m_gb}\t910044\t910003\t1700000070\td\t0\tmsg-gb1\t0\t\t910001\te0",
+        ]) + "\n"
+        tsv_path.write_text(dirty_tsv, encoding="utf-8")
+
+        qq_map_path = data / "qq_map.json"
+        dirty_map = {
+            m1: "910099",
+            m1 + ".png": "910099",
+            m2: "910088",
+            m_orphan: "910077",
+            m_b: "910066",
+            m_gb: "910044",
+            "manual_custom_file.png": "910055",
+        }
+        qq_map_path.write_bytes(b"\xef\xbb\xbf" + json.dumps(dirty_map, ensure_ascii=False).encode("utf-8"))
+
+        # Canonical messages for Group A (910002)
+        canonical_msgs = [
+            {
+                "msgId": "msg-100", "msgSeq": "100", "msgTime": "1700000150",
+                "senderUin": "910099", "sendNickName": "ReplierB",
+                "elements": [{"replyElement": {"replayMsgId": "orig-100", "sourceMsgIdInRecords": "rec-100", "replayMsgRootSeq": "90"}}],
+                "records": [
+                    {"msgId": "rec-100", "senderUin": "910010", "sendNickName": "TrueAuthorA", "msgTime": "1700000100",
+                     "elements": [{"picElement": {"md5HexStr": m1, "fileName": m1 + ".png"}}]},
+                ],
+            },
+            {
+                "msgId": "msg-101", "msgSeq": "101", "msgTime": "1700000250",
+                "senderUin": "910088", "sendNickName": "ReplierC",
+                "elements": [{"replyElement": {"replayMsgId": "orig-101", "sourceMsgIdInRecords": "rec-101", "replayMsgRootSeq": "95"}}],
+                "records": [
+                    {"msgId": "rec-101", "senderUin": "910010", "sendNickName": "TrueAuthorA", "msgTime": "1700000200",
+                     "elements": [{"picElement": {"md5HexStr": m2, "fileName": m2 + ".png"}}]},
+                ],
+            },
+        ]
+
+        fail_pull = True
+
+        def on_rpc(method, params, _calls):
+            if method.endswith("getAioFirstViewLatestMsgs"):
+                return {"result": 0, "msgList": canonical_msgs}
+            if method.endswith("getMsgsBySeqAndCount"):
+                if fail_pull:
+                    return (500, {"ok": False, "error": "simulated recleanse drop"})
+                return {"result": 0, "msgList": []}
+            return {"result": 0, "msgList": []}
+
+        # Also fail Tier 1 fallback when fail_pull=True so the whole peer pull fails -> transactional rollback!
+        mock.on_task_poll = lambda _task: (
+            {"success": True, "data": {"status": "failed", "error": "simulated fallback abort"}} if fail_pull else None
+        )
+
+        with mock_bridge(install) as bridge:
+            bridge.on_rpc = on_rpc
+            (root / "processes").write_text(f"{bridge.bridge_pid}\n")
+            env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+            with qce_backend(binary, home, data, env) as url:
+                recs = scan(url, pic.parents[2], ai_only=False, dedupe=False)
+                assert request(url, "/api/qce/config", {
+                    "export_dir": str(mock.exports), "groups": ["910002"], "new_group_days": 30, "auto_sync_qce": False,
+                })["ok"]
+
+                # Pre-check dirty state
+                assert request(url, f"/api/image_sources?id={recs[m1 + '.png']['id']}")["primary"]["qq"] == "910099"
+                assert request(url, f"/api/image_sources?id={recs[m2 + '.png']['id']}")["primary"]["qq"] == "910088"
+
+                # 1) Failed recleanse MUST leave dirty TSV & qq_map 100% untouched!
+                tsv_before_fail = tsv_path.read_bytes()
+                map_before_fail = qq_map_path.read_bytes()
+                assert request(url, "/api/qce/update", {"mode": "recleanse", "groups": ["910002"]})["ok"]
+                wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+                job_fail = request(url, "/api/qce/status")["job"]
+                assert job_fail["failed"] == 1 and job_fail["done"] == 0, job_fail
+                assert tsv_path.read_bytes() == tsv_before_fail, "Failed recleanse must NOT mutate image_sources.tsv!"
+                assert qq_map_path.read_bytes() == map_before_fail, "Failed recleanse must NOT mutate qq_map.json!"
+
+                # 1b) Cancelled recleanse mid-fallback MUST ALSO leave dirty TSV & qq_map 100% untouched!
+                mock.hold = True
+                assert request(url, "/api/qce/update", {"mode": "recleanse", "groups": ["910002"]})["ok"]
+                wait_for(lambda: any(t["polls"] >= 1 for t in mock.tasks.values()), seconds=15)
+                assert request(url, "/api/qce/cancel", {})["ok"]
+                wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=15)
+                job_cancel = request(url, "/api/qce/status")["job"]
+                assert job_cancel["phase"] == "cancelled", job_cancel
+                assert tsv_path.read_bytes() == tsv_before_fail, "Cancelled recleanse must NOT mutate image_sources.tsv!"
+                assert qq_map_path.read_bytes() == map_before_fail, "Cancelled recleanse must NOT mutate qq_map.json!"
+                mock.hold = False
+
+                # 2) Successful recleanse for Group A (910002)
+                fail_pull = False
+                assert request(url, "/api/qce/update", {"mode": "recleanse", "groups": ["910002"]})["ok"]
+                wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+                job1 = request(url, "/api/qce/status")["job"]
+                assert job1["done"] == 1 and job1["failed"] == 0, job1
+                assert job1.get("unmapped_legacy_rows", 0) == 1, job1
+                assert job1["results"][0].get("unmapped_legacy_rows") == 1, job1["results"][0]
+                assert job1["results"][0].get("replaced_rows") == 3, job1["results"][0]
+                assert job1["results"][0].get("canonical_rows") == 2, job1["results"][0]
+
+                # Live API & loaded query must immediately reflect cleansed primary sender & display_time!
+                s1 = request(url, f"/api/image_sources?id={recs[m1 + '.png']['id']}")
+                s2 = request(url, f"/api/image_sources?id={recs[m2 + '.png']['id']}")
+                assert s1["primary"]["qq"] == "910010" and s1["primary"]["kind"] == "q" and s1["primary"]["time"], s1
+                assert s2["primary"]["qq"] == "910010" and s2["primary"]["kind"] == "q" and s2["primary"]["time"], s2
+                assert request(url, f"/api/image_sources?id={recs[m_orphan + '.png']['id']}")["primary"]["qq"] == "910077"
+                assert request(url, f"/api/image_sources?id={recs[m_b + '.png']['id']}")["primary"]["qq"] == "910066"
+                assert request(url, f"/api/image_sources?id={recs[m_gb + '.png']['id']}")["primary"]["qq"] == "910044"
+
+                q_items = {it["name"]: it for it in request(url, "/api/query", {"source": "all"})["items"]}
+                assert q_items[m1 + ".png"]["sender_qq"] == "910010", q_items[m1 + ".png"]
+                assert q_items[m2 + ".png"]["sender_qq"] == "910010", q_items[m2 + ".png"]
+                assert int(q_items[m1 + ".png"]["display_time"]) != 0
+
+                # Verify qq_map.json rebuilt cleanly without dirty 910099/910088 while preserving manual & untouched entries
+                rebuilt_map = json.loads(qq_map_path.read_text(encoding="utf-8-sig"))
+                assert rebuilt_map.get(m1) == "910010", rebuilt_map
+                assert (m1 + ".png") not in rebuilt_map, rebuilt_map
+                assert rebuilt_map.get(m2) == "910010", rebuilt_map
+                assert "910088" not in rebuilt_map.values(), rebuilt_map
+                assert rebuilt_map.get(m_orphan) == "910077", rebuilt_map
+                assert rebuilt_map.get(m_b) == "910066", rebuilt_map
+                assert rebuilt_map.get(m_gb) == "910044", rebuilt_map
+                assert rebuilt_map.get("manual_custom_file.png") == "910055", rebuilt_map
+
+                # Verify SQLite source_sighting updated cleanly
+                sqlite_path = data / "tiefsee_filter_cache.sqlite"
+                with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+                    rows_m1 = conn.execute("SELECT qq, kind, time, self_uin, msg_id FROM source_sighting WHERE md5 = ?", (m1,)).fetchall()
+                    assert rows_m1 == [(910010, "q", 1700000100, 910001, "msg-100")], rows_m1
+                    rows_m2 = conn.execute("SELECT qq, kind, time, self_uin, msg_id FROM source_sighting WHERE md5 = ?", (m2,)).fetchall()
+                    assert rows_m2 == [(910010, "q", 1700000200, 910001, "msg-101")], rows_m2
+                    rows_b = conn.execute("SELECT qq, self_uin, msg_id FROM source_sighting WHERE md5 = ?", (m_b,)).fetchall()
+                    assert rows_b == [(910066, 910002, "msg-b1")], rows_b
+
+                # 3) Second run idempotency: TSV bytes, qq_map bytes, and results MUST be 100% identical!
+                tsv_run1 = tsv_path.read_bytes()
+                map_run1 = qq_map_path.read_bytes()
+                assert request(url, "/api/qce/update", {"mode": "recleanse", "groups": ["910002"]})["ok"]
+                wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+                job2 = request(url, "/api/qce/status")["job"]
+                assert job2["done"] == 1 and job2["failed"] == 0, job2
+                assert job2.get("unmapped_legacy_rows") == 1, job2
+                assert job2["results"][0].get("canonical_rows") == 2, job2["results"][0]
+                assert tsv_path.read_bytes() == tsv_run1, "Second recleanse must be byte-identical on image_sources.tsv!"
+                assert qq_map_path.read_bytes() == map_run1, "Second recleanse must be byte-identical on qq_map.json!"
+    print("PASS Ticket 08 Slice 3 scoped transactional recleanse, orphan/account/group isolation, qq_map rebuild, and 2nd-run idempotency")
 
 
 def structured_attribution_and_elem_path(binary):
@@ -2322,7 +3111,11 @@ if __name__ == "__main__":
     import sys
     os.environ["no_proxy"] = "127.0.0.1,localhost"
     binary = Path(sys.argv[1]).resolve()
-    for case in (dual_account_isolation_and_v1_migration,
+    for case in (bridge_discovery_verification_and_fallback,
+                 tier2_group_seq_congestion_gap_and_watermark,
+                 tier2_friend_dm_opaque_msgid_and_elements,
+                 scoped_transactional_recleanse_and_idempotency,
+                 dual_account_isolation_and_v1_migration,
                  state_machine_boundaries,
                  headless_launcher_pipe_and_quick_login,
                  stop_qce_node_cleanup,

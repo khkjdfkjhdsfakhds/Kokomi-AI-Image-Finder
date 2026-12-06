@@ -1115,13 +1115,14 @@ internal static partial class Program
         machine.VerifyComplete(requireStructuredRoot);
     }
 
-    private static void ParseMacQceJsonStream(string filePath, Dictionary<string, string> extracted)
+    private static void ParseMacQceJsonStream(string filePath, Dictionary<string, string> extracted, RecleanseStaging staging = null)
     {
         var import = BeginSourceImport(filePath);
         using var source = new Utf8ChunkSource(filePath);
         var machine = new QceStreamingJsonMachine(import);
         StreamJsonUtf8Chunks(source, machine, requireStructuredRoot: true);
-        CommitSourceImport(import, filePath, extracted);
+        if (staging != null) staging.Append(import);
+        else CommitSourceImport(import, filePath, extracted);
     }
 
     private static void StreamJsonlFileIntoImport(string filePath, SourceImport import, bool allowEmptyFile)
@@ -1201,11 +1202,12 @@ internal static partial class Program
             throw new InvalidDataException("JSONL 文件没有有效的 QCE 记录");
     }
 
-    private static void ParseMacQceJsonlStream(string filePath, Dictionary<string, string> extracted)
+    private static void ParseMacQceJsonlStream(string filePath, Dictionary<string, string> extracted, RecleanseStaging staging = null)
     {
         var import = BeginSourceImport(filePath);
         StreamJsonlFileIntoImport(filePath, import, allowEmptyFile: false);
-        CommitSourceImport(import, filePath, extracted);
+        if (staging != null) staging.Append(import);
+        else CommitSourceImport(import, filePath, extracted);
     }
 
     private static int CompareNaturalNames(string a, string b)
@@ -1267,7 +1269,7 @@ internal static partial class Program
         return canonChunk;
     }
 
-    private static void ParseMacQceBundleStream(string bundleDir, Dictionary<string, string> extracted)
+    private static void ParseMacQceBundleStream(string bundleDir, Dictionary<string, string> extracted, RecleanseStaging staging = null)
     {
         string canonBundle = NativeMethods.ResolveExistingPath(bundleDir);
         string manifestPath = Path.Combine(canonBundle, "manifest.json");
@@ -1319,6 +1321,7 @@ internal static partial class Program
         foreach (string chunk in chunkFiles)
             StreamJsonlFileIntoImport(chunk, import, allowEmptyFile: true);
 
-        CommitSourceImport(import, canonBundle, extracted);
+        if (staging != null) staging.Append(import);
+        else CommitSourceImport(import, canonBundle, extracted);
     }
 }

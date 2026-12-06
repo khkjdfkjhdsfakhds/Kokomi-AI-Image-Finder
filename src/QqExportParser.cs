@@ -19,10 +19,10 @@ namespace TiefseeFilterApp
 {
     internal static partial class Program
     {
-        private static void ParseQqJsonExport(string filePath, Dictionary<string, string> extracted)
+        private static void ParseQqJsonExport(string filePath, Dictionary<string, string> extracted, RecleanseStaging staging = null)
         {
 #if MACOS
-            ParseMacQceJsonStream(filePath, extracted);
+            ParseMacQceJsonStream(filePath, extracted, staging);
 #else
             var info = new FileInfo(filePath);
             if (!info.Exists || info.Length <= 0) throw new InvalidDataException("空的 JSON 导出文件");
@@ -35,18 +35,19 @@ namespace TiefseeFilterApp
                 if (!structured) throw new InvalidDataException("未识别到有效的 QCE JSON 结构");
                 var source = BeginSourceImport(filePath);
                 ImportQceJson(source, document);
-                CommitSourceImport(source, filePath, extracted);
+                if (staging != null) staging.Append(source);
+                else CommitSourceImport(source, filePath, extracted);
                 return;
             }
-            if (!ParseQqJsonByLines(filePath, extracted))
+            if (!ParseQqJsonByLines(filePath, extracted, staging))
                 throw new InvalidDataException("大文件不是逐行 JSON 格式，且不支持非流式解析");
 #endif
         }
 
-        private static void ParseQqBundleExport(string bundleDir, Dictionary<string, string> extracted)
+        private static void ParseQqBundleExport(string bundleDir, Dictionary<string, string> extracted, RecleanseStaging staging = null)
         {
 #if MACOS
-            ParseMacQceBundleStream(bundleDir, extracted);
+            ParseMacQceBundleStream(bundleDir, extracted, staging);
 #else
             string manifestPath = Path.Combine(bundleDir, "manifest.json");
             if (!File.Exists(manifestPath)) throw new FileNotFoundException("导出包缺少 manifest.json", manifestPath);
@@ -91,7 +92,8 @@ namespace TiefseeFilterApp
             }
             foreach (string cf in chunkFiles)
                 ParseQqJsonlIntoImport(cf, source, true);
-            CommitSourceImport(source, bundleDir, extracted);
+            if (staging != null) staging.Append(source);
+            else CommitSourceImport(source, bundleDir, extracted);
 #endif
         }
 
@@ -148,20 +150,24 @@ namespace TiefseeFilterApp
         }
 
         /// <summary>逐行解析「一行一个 JSON 对象」的导出文件（行尾逗号会被忽略）。返回是否至少解析出一行。</summary>
-        private static bool ParseQqJsonByLines(string filePath, Dictionary<string, string> extracted)
+        private static bool ParseQqJsonByLines(string filePath, Dictionary<string, string> extracted, RecleanseStaging staging = null)
         {
             var src = BeginSourceImport(filePath);
             bool ok = ParseQqJsonlIntoImport(filePath, src, false);
-            if (ok) CommitSourceImport(src, filePath, extracted);
+            if (ok)
+            {
+                if (staging != null) staging.Append(src);
+                else CommitSourceImport(src, filePath, extracted);
+            }
             return ok;
         }
 
-        private static void ParseQqJsonlExport(string filePath, Dictionary<string, string> extracted)
+        private static void ParseQqJsonlExport(string filePath, Dictionary<string, string> extracted, RecleanseStaging staging = null)
         {
 #if MACOS
-            ParseMacQceJsonlStream(filePath, extracted);
+            ParseMacQceJsonlStream(filePath, extracted, staging);
 #else
-            if (!ParseQqJsonByLines(filePath, extracted))
+            if (!ParseQqJsonByLines(filePath, extracted, staging))
                 throw new InvalidDataException("JSONL 文件没有有效的 QCE 记录");
 #endif
         }
