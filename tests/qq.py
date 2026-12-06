@@ -250,40 +250,51 @@ def test(binary):
             assert request(url, "/api/sync_qce_now", {}).get("ok")
 
             ai_records = scan(url, pic / "2026-11", ai_only=True)
-            assert set(ai_records) == {name}, ai_records
+            assert set(query(url, source="ai")) == {name}, ai_records
+            assert set(ai_records) == {name, OTHER + ".png", TEXT + ".png", CSV + ".png"}, ai_records
             ai_status = request(url, "/api/scan_status")
-            assert ai_status["ai_only"] is True and ai_status["stats"]["none"] == 0 and ai_status["stats"]["all"] == 1, ai_status
+            assert ai_status["ai_only"] is True and ai_status["stats"]["none"] == 3 and ai_status["stats"]["ai"] == 1 and ai_status["stats"]["all"] == 4, ai_status
             assert set(query(url, group=GROUPS[0], qq=FIRST)) == {name}
-            assert image_sources(url, ai_records[name])["found"]
+            assert image_sources(url, query(url, source="ai")[name])["found"]
 
             plain_drop = ori / "d4444444444444444444444444444444.png"
             ai_drop = ori / (new_ai + ".png")
             png(plain_drop, {})
             png(ai_drop, {"Software": "NovelAI", "Description": "starlight"})
-            wait_for(lambda: ai_drop.name in query(url))
-            assert plain_drop.name not in query(url), query(url)
-            ai_dropped_rec = query(url)[ai_drop.name]
+            wait_for(lambda: ai_drop.name in query(url, source="ai") and plain_drop.name in query(url, source="all"))
+            assert plain_drop.name not in query(url, source="ai"), query(url, source="ai")
+            ai_dropped_rec = query(url, source="ai")[ai_drop.name]
             assert ai_dropped_rec["sender_qq"] == FIRST, ai_dropped_rec
             assert image_sources(url, ai_dropped_rec)["primary"]["qq"] == FIRST
 
-            restored_records = scan(url, pic / "2026-11", ai_only=False)
-            if plain_drop.name not in restored_records:
-                wait_for(lambda: plain_drop.name in query(url))
-                restored_records = query(url)
-            assert plain_drop.name in restored_records and (OTHER + ".png") in restored_records, restored_records
+            # Switching ai_only off/all via /api/set_options exposes plain_drop immediately with zero rescan.
+            pre_ver = request(url, "/api/scan_status")["version"]
+            assert request(url, "/api/set_options", {"ai_only": False})["ok"]
             assert request(url, "/api/config")["ai_only"] is False
+            restored_records = query(url, source="all")
+            assert plain_drop.name in restored_records and (OTHER + ".png") in restored_records, restored_records
+            assert request(url, "/api/scan_status")["version"] == pre_ver
 
             bom_dir = home / "bom_qq_map_test"
-            bom_dir.mkdir()
+            (bom_dir / "Ori").mkdir(parents=True)
+            (bom_dir / "Thumb").mkdir(parents=True)
             bom_md5 = "e5555555555555555555555555555555"
+            bom_merge_md5 = "f7777777777777777777777777777777"
             png(bom_dir / (bom_md5 + ".png"), {"Software": "NovelAI", "Description": "moon"})
             png(bom_dir / "bom_plain.png", {})
-            (bom_dir / "qq_map.json").write_text(json.dumps({bom_md5: FIRST}), encoding="utf-8-sig")
-            bom_recs = scan(url, bom_dir, ai_only=True)
-            assert set(bom_recs) == {bom_md5 + ".png"}, bom_recs
+            png(bom_dir / "Ori" / (bom_merge_md5 + ".png"), {"Software": "NovelAI", "Description": "ori without sender"})
+            png(bom_dir / "Thumb" / (bom_merge_md5 + "_720.png"), {})
+            (bom_dir / "qq_map.json").write_text(json.dumps({
+                bom_md5: FIRST,
+                bom_merge_md5 + "_720": SECOND,
+            }), encoding="utf-8-sig")
+            scan(url, bom_dir, ai_only=True)
+            bom_recs = query(url, source="ai")
+            assert set(bom_recs) == {bom_md5 + ".png", bom_merge_md5 + ".png"}, bom_recs
             assert bom_recs[bom_md5 + ".png"]["sender_qq"] == FIRST, bom_recs
+            assert bom_recs[bom_merge_md5 + ".png"]["sender_qq"] == SECOND, f"Option A dedupe must merge sender_qq from non-AI Thumb copy: {bom_recs}"
             assert scan(url, pic / "2026-11", ai_only=False)
-            print("PASS ai_only library loading, watcher filtering, BOM qq_map streaming, and on-demand source archive matching")
+            print("PASS Option A ai_only library loading, watcher filtering, cross-copy sender_qq dedupe, and BOM qq_map")
 
             log = (runtime / "运行日志.log").read_text()
             for secret in (USER, ACCOUNT, FIRST, SECOND, *GROUPS, *NAMES):
@@ -532,10 +543,11 @@ def test_multi_account_unified_library(binary):
             assert st["folder"] == "全部 QQ 账号", st
             assert {Path(r).resolve() for r in st.get("roots", [])} == {pic_a.resolve(), pic_b.resolve()}, st
             assert st["unmatched_ai_count"] == 1, st  # unique_b_md5 only
-            assert st["stats"]["none"] == 0, st
+            assert st["stats"]["none"] == 1 and st["stats"]["ai"] == 3 and st["stats"]["all"] == 4, st
 
-            all_items = query(url)
+            all_items = query(url, source="ai")
             assert set(all_items) == {unique_a.name, unique_b.name, shared_ori_b.name}, all_items
+            assert plain_a.name in query(url, source="all"), query(url, source="all")
             shared_item = all_items[shared_ori_b.name]
             assert shared_item["source"] == "novelai" and shared_item["origin_tag"] == "ori", shared_item
             assert "shared cross-account prompt" in shared_item["prompt"], shared_item
@@ -547,13 +559,15 @@ def test_multi_account_unified_library(binary):
             facets = request(url, "/api/facets")
             acct_facets = {x["id"]: x for x in facets.get("accounts", {}).get("items", [])}
             assert set(acct_facets) == {acct_a, acct_b}, facets
-            assert acct_facets[acct_a]["count"] == 2 and acct_facets[acct_b]["count"] == 2, acct_facets
+            assert acct_facets[acct_a]["count"] == 3 and acct_facets[acct_b]["count"] == 2, acct_facets
             assert f"QQ {ACCOUNT}" in acct_facets[acct_a]["label"], acct_facets[acct_a]
             assert f"QQ {FIRST}" in acct_facets[acct_b]["label"], acct_facets[acct_b]
 
-            only_a = query(url, account=acct_a)
+            only_a = query(url, source="ai", account=acct_a)
             assert set(only_a) == {unique_a.name, shared_ori_b.name}, only_a
-            only_b = query(url, account=acct_b)
+            only_a_all = query(url, source="all", account=acct_a)
+            assert set(only_a_all) == {unique_a.name, shared_ori_b.name, plain_a.name}, only_a_all
+            only_b = query(url, source="ai", account=acct_b)
             assert set(only_b) == {unique_b.name, shared_ori_b.name}, only_b
 
             cfg = request(url, "/api/config")
@@ -569,14 +583,14 @@ def test_multi_account_unified_library(binary):
             snap_st = wait_for(lambda: (s if (s := request(url, "/api/scan_status")).get("folder") and not s["scanning"] else None))
             assert snap_st.get("reconciling") is True, snap_st
             assert snap_st["library_kind"] == "qq_all" and snap_st["unmatched_ai_count"] == 1, snap_st
-            snap_items = query(url)
+            snap_items = query(url, source="ai")
             assert set(snap_items) == {unique_a.name, unique_b.name, shared_ori_b.name}, snap_items
-            assert set(query(url, account=acct_a)) == {unique_a.name, shared_ori_b.name}
-            assert set(query(url, account=acct_b)) == {unique_b.name, shared_ori_b.name}
+            assert set(query(url, source="ai", account=acct_a)) == {unique_a.name, shared_ori_b.name}
+            assert set(query(url, source="ai", account=acct_b)) == {unique_b.name, shared_ori_b.name}
 
             done_st = wait_for(lambda: (s if not (s := request(url, "/api/scan_status")).get("reconciling") else None))
             assert done_st["unmatched_ai_count"] == 1, done_st
-            after_reconcile = query(url)
+            after_reconcile = query(url, source="ai")
             assert set(after_reconcile) == {unique_a.name, unique_b.name, shared_ori_b.name}, after_reconcile
 
             # Simultaneous live ImageWatcher drops into BOTH accounts + cross-account stripped Thumb dedupe.
@@ -587,13 +601,13 @@ def test_multi_account_unified_library(binary):
             live_b_dup_thumb_on_a = pic_a / "2026-08/Thumb" / f"{live_b_md5}_720.png"
             png(live_a, {"Software": "NovelAI", "Description": "live watch a"})
             png(live_b, {"Software": "NovelAI", "Description": "live watch b"})
-            wait_for(lambda: {live_a.name, live_b.name} <= set(query(url)))
+            wait_for(lambda: {live_a.name, live_b.name} <= set(query(url, source="ai")))
             png(live_b_dup_thumb_on_a, {})  # Stripped Thumb arriving on Acct A for Acct B's Ori
-            wait_for(lambda: acct_a in query(url)[live_b.name].get("accounts", []))
-            assert len(query(url)) == 5, query(url)
+            wait_for(lambda: acct_a in query(url, source="ai")[live_b.name].get("accounts", []))
+            assert len(query(url, source="ai")) == 5, query(url, source="ai")
             assert request(url, "/api/scan_status")["unmatched_ai_count"] == 3
-            assert live_a.name in query(url, account=acct_a) and live_a.name not in query(url, account=acct_b)
-            assert live_b.name in query(url, account=acct_b) and live_b.name in query(url, account=acct_a)
+            assert live_a.name in query(url, source="ai", account=acct_a) and live_a.name not in query(url, source="ai", account=acct_b)
+            assert live_b.name in query(url, source="ai", account=acct_b) and live_b.name in query(url, source="ai", account=acct_a)
             print("PASS warm SQLite multi-account snapshot + dual-root simultaneous ImageWatcher")
 
             # Deleting single-account fav while unified library is open must keep shared entries.
@@ -605,8 +619,8 @@ def test_multi_account_unified_library(binary):
             live_a2 = pic_a / "2026-08/Ori" / f"{live_a2_md5}.png"
             with unreadable_qq_directory(home, pic_b):
                 png(live_a2, {"Software": "NovelAI", "Description": "live watch a while b denied"})
-                wait_for(lambda: live_a2.name in query(url))
-                cur_after_deny = query(url)
+                wait_for(lambda: live_a2.name in query(url, source="ai"))
+                cur_after_deny = query(url, source="ai")
                 assert {unique_a.name, unique_b.name, shared_ori_b.name, live_a.name, live_b.name, live_a2.name} == set(cur_after_deny), cur_after_deny
 
             log_text = (runtime / "运行日志.log").read_text(encoding="utf-8")
@@ -735,7 +749,7 @@ def test_nested_chmod_000_no_purge(binary):
                 assert feb_img.name in query(url), "nested chmod 000 must not delete cached record during watcher reconcile"
 
         with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
-            paths = {row[0] for row in conn.execute("SELECT path FROM cache_entries")}
+            paths = {row[0] for row in conn.execute("SELECT path FROM file")}
         assert str(feb_img) in paths, paths
 
         # B) Partial enumeration failure during ReconcileRootsMac:
@@ -756,7 +770,7 @@ def test_nested_chmod_000_no_purge(binary):
                 assert feb_img.name in query(url), "non-recursive partial chmod 000 root must not purge cached rows"
 
         with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
-            paths = {row[0] for row in conn.execute("SELECT path FROM cache_entries")}
+            paths = {row[0] for row in conn.execute("SELECT path FROM file")}
         assert str(feb_img) in paths, paths
 
         with backend(binary, home, data) as (_, url, _):
@@ -767,7 +781,7 @@ def test_nested_chmod_000_no_purge(binary):
                 assert feb_img.name in query(url), "recursive reconcile must preserve rows of unreadable leaf directory"
 
         with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
-            paths = {row[0] for row in conn.execute("SELECT path FROM cache_entries")}
+            paths = {row[0] for row in conn.execute("SELECT path FROM file")}
         assert str(feb_img) in paths, paths
         print("PASS nested chmod 000 watcher and partial-reconcile SQLite preservation")
 

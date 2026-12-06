@@ -195,10 +195,13 @@ namespace TiefseeFilterApp
         private static void ApplyMovedRecords(List<KeyValuePair<ImageRecord, string>> moves)
         {
             var starMoves = new List<KeyValuePair<string, string>>();
-            var cacheAdds = new List<CacheEntry>();
 #if MACOS
-            var movedSrcs = new List<string>();
-#endif
+            foreach (var mv in moves) starMoves.Add(new KeyValuePair<string, string>(mv.Key.path, mv.Value));
+            SqliteApplyMovedRecordsMac(moves);
+            lock (_stateLock) { _dataVersion++; }
+            MoveStarsForPaths(starMoves);
+#else
+            var cacheAdds = new List<CacheEntry>();
             int ver = GetTargetCacheVer(_currentStealth, _currentFastAlpha);
             lock (_stateLock)
             {
@@ -211,9 +214,6 @@ namespace TiefseeFilterApp
                     var rec = mv.Key; string src = rec.path, dst = mv.Value;
                     starMoves.Add(new KeyValuePair<string, string>(src, dst));
                     _knownPaths.Remove(src);
-#if MACOS
-                    movedSrcs.Add(src);
-#endif
                     ImageRecord cur;
                     bool listed = _recByPath.TryGetValue(src, out cur) && ReferenceEquals(cur, rec);
                     bool inFolder = prefixes.Any(folder => folder.Length > 1 && dst.StartsWith(folder, PathComparison) && (_currentRecursive || string.Equals(DirectoryPrefix(Path.GetDirectoryName(dst)), folder, PathComparison)));
@@ -233,11 +233,9 @@ namespace TiefseeFilterApp
                 SyncRecordsListLocked();
                 _dataVersion++;
             }
-#if MACOS
-            if (movedSrcs.Count > 0) SqliteDeletePaths(movedSrcs);
-#endif
             AppendCacheEntries(cacheAdds);
             MoveStarsForPaths(starMoves);
+#endif
         }
 
         /// <summary>撤销上一次批量移动：把还在目标文件夹里的文件移回原位置（原位置已有同名文件的跳过）。</summary>

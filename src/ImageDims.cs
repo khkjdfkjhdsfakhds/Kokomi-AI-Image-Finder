@@ -22,9 +22,14 @@ namespace TiefseeFilterApp
             {
                 if (IsTomatoRecord(rec))
                 {
+#if MACOS
+                    int tsDir; string tsFile;
+                    if (SqliteTryGetTomatoSrcMac(rec, out tsDir, out tsFile) && !string.IsNullOrEmpty(tsFile) && File.Exists(tsFile)) file = tsFile;
+#else
                     TomatoSrc ts = null;
                     lock (_tomatoLock) { EnsureTomatoIndexLoadedLocked(); _tomatoSrc.TryGetValue(TomatoKey(rec), out ts); }
                     if (ts != null && !string.IsNullOrEmpty(ts.File) && File.Exists(ts.File)) file = ts.File;
+#endif
                 }
             }
             catch { }

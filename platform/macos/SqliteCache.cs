@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -143,13 +144,85 @@ internal static partial class Program
             if (rc != Done && rc != Ok)
                 throw new IOException($"SQLite step failed ({rc}): {ErrMsg(db)}");
         }
+
+        internal static long StepRowInt64OrThrow(IntPtr db, IntPtr stmt)
+        {
+            int rc = Step(stmt);
+            if (rc != Row)
+                throw new IOException($"SQLite RETURNING row expected ({rc}): {ErrMsg(db)}");
+            long id = ColumnInt64(stmt, 0);
+            return id;
+        }
     }
 
+    private const string SchemaVersionV2 = "2";
     private static string CacheDbPath => Path.Combine(DataDir, "tiefsee_filter_cache.sqlite");
     private static string CacheJsonlMigratedMarkerPath => CachePath + ".migrated";
     private const int JsonlMigrationMarkerVersion = 1;
     private static IntPtr _cacheDb;
     private static bool _cacheDbInitialized;
+
+    private sealed class BoundedLruCache<TKey, TValue>
+    {
+        private readonly int _capacity;
+        private readonly Dictionary<TKey, LinkedListNode<(TKey Key, TValue Value)>> _map;
+        private readonly LinkedList<(TKey Key, TValue Value)> _list = new();
+        private readonly object _lock = new();
+
+        public BoundedLruCache(int capacity, IEqualityComparer<TKey> comparer = null)
+        {
+            _capacity = Math.Max(1, capacity);
+            _map = new Dictionary<TKey, LinkedListNode<(TKey, TValue)>>(_capacity, comparer);
+        }
+
+        public bool TryGet(TKey key, out TValue value)
+        {
+            lock (_lock)
+            {
+                if (_map.TryGetValue(key, out var node))
+                {
+                    _list.Remove(node);
+                    _list.AddFirst(node);
+                    value = node.Value.Value;
+                    return true;
+                }
+            }
+            value = default;
+            return false;
+        }
+
+        public void Set(TKey key, TValue value)
+        {
+            lock (_lock)
+            {
+                if (_map.TryGetValue(key, out var existing))
+                {
+                    existing.Value = (key, value);
+                    _list.Remove(existing);
+                    _list.AddFirst(existing);
+                    return;
+                }
+                var node = new LinkedListNode<(TKey, TValue)>((key, value));
+                _list.AddFirst(node);
+                _map[key] = node;
+                while (_map.Count > _capacity && _list.Last != null)
+                {
+                    var last = _list.Last;
+                    _list.RemoveLast();
+                    _map.Remove(last.Value.Key);
+                }
+            }
+        }
+
+        public void Clear()
+        {
+            lock (_lock)
+            {
+                _map.Clear();
+                _list.Clear();
+            }
+        }
+    }
 
     private static void PrefixBounds(string folder, out string prefix, out string upper)
     {
@@ -161,6 +234,164 @@ internal static partial class Program
     private static bool IsDirectChild(string path, string prefix)
     {
         return path.Length > prefix.Length && path.IndexOf(Path.DirectorySeparatorChar, prefix.Length) < 0;
+    }
+
+    private static string ComputeDirPathMac(string filePath)
+    {
+        if (string.IsNullOrEmpty(filePath)) return "";
+        string dir = Path.GetDirectoryName(filePath) ?? "";
+        return NormalizeTrimmedDirMac(dir);
+    }
+
+    private static string ComputeRootKindMac(string filePath)
+    {
+        if (string.IsNullOrEmpty(filePath)) return "folder";
+        if (filePath.IndexOf("/nt_data/Pic/", StringComparison.OrdinalIgnoreCase) >= 0) return "pic";
+        if (filePath.IndexOf("/nt_data/File/", StringComparison.OrdinalIgnoreCase) >= 0) return "file";
+        if (filePath.IndexOf("/nt_data/dataline/", StringComparison.OrdinalIgnoreCase) >= 0) return "dataline";
+        return "folder";
+    }
+
+    private static string ComputeFamilyMac(string source, string model)
+    {
+        if (string.IsNullOrEmpty(source) || source == "none" || string.IsNullOrEmpty(model)) return "";
+        return ModelFamilyOf(new ImageRecord { source = source, model = model });
+    }
+
+    private static long ComputeDisplayHintMac(string filePath, long mtimeTicks)
+    {
+        return TryResolveQqMonthDisplayTicks(filePath, mtimeTicks, out long qqt) ? qqt : 0;
+    }
+
+    private static bool HasTableLocked(IntPtr db, string tableName)
+    {
+        IntPtr stmt = SqliteNative.PrepareOrThrow(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1;");
+        try
+        {
+            SqliteNative.BindText(stmt, 1, tableName);
+            return SqliteNative.Step(stmt) == SqliteNative.Row;
+        }
+        finally { SqliteNative.Finalize(stmt); }
+    }
+
+    private static string GetMetaTextLocked(IntPtr db, string key)
+    {
+        IntPtr stmt = SqliteNative.PrepareOrThrow(db, "SELECT value FROM cache_meta WHERE key = ?1 LIMIT 1;");
+        try
+        {
+            SqliteNative.BindText(stmt, 1, key);
+            return SqliteNative.Step(stmt) == SqliteNative.Row ? SqliteNative.ColText(stmt, 0) : "";
+        }
+        finally { SqliteNative.Finalize(stmt); }
+    }
+
+    private static void SetMetaTextLocked(IntPtr db, string key, string value)
+    {
+        IntPtr stmt = SqliteNative.PrepareOrThrow(db, "INSERT OR REPLACE INTO cache_meta(key, value) VALUES (?1, ?2);");
+        try
+        {
+            SqliteNative.BindText(stmt, 1, key);
+            SqliteNative.BindText(stmt, 2, value ?? "");
+            SqliteNative.StepDoneOrThrow(db, stmt);
+        }
+        finally { SqliteNative.Finalize(stmt); }
+    }
+
+    private static long BumpMetaCounterLocked(IntPtr db, string key)
+    {
+        string curText = GetMetaTextLocked(db, key);
+        long.TryParse(curText, NumberStyles.Integer, CultureInfo.InvariantCulture, out long cur);
+        long next = cur + 1;
+        SetMetaTextLocked(db, key, next.ToString(CultureInfo.InvariantCulture));
+        return next;
+    }
+
+    private static void EnsureSchemaV2TablesLocked(IntPtr db)
+    {
+        SqliteNative.ExecOrThrow(db, @"
+            CREATE TABLE IF NOT EXISTS file (
+                file_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                path TEXT UNIQUE NOT NULL,
+                dir_path TEXT NOT NULL,
+                root_kind TEXT NOT NULL DEFAULT '',
+                account_id TEXT NOT NULL DEFAULT '',
+                mtime INTEGER NOT NULL,
+                size INTEGER NOT NULL,
+                cache_ver INTEGER NOT NULL,
+                model_ver INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                model TEXT NOT NULL,
+                family TEXT NOT NULL DEFAULT '',
+                display_hint INTEGER NOT NULL DEFAULT 0,
+                origin_tag TEXT NOT NULL DEFAULT '',
+                qq_media_key TEXT NOT NULL DEFAULT '',
+                content_md5 TEXT NOT NULL DEFAULT '',
+                sender_qq TEXT NOT NULL DEFAULT '',
+                chat_time INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_file_dir_cover ON file(dir_path, path, mtime, size, cache_ver, model_ver, source);
+            CREATE INDEX IF NOT EXISTS idx_file_qq_media_key ON file(qq_media_key) WHERE qq_media_key != '';
+            CREATE INDEX IF NOT EXISTS idx_file_content_md5 ON file(content_md5) WHERE content_md5 != '';
+            CREATE INDEX IF NOT EXISTS idx_file_source ON file(source);
+
+            CREATE TABLE IF NOT EXISTS file_payload (
+                file_id INTEGER PRIMARY KEY REFERENCES file(file_id) ON DELETE CASCADE,
+                prompt TEXT NOT NULL DEFAULT '',
+                prompt_lower TEXT NOT NULL DEFAULT '',
+                neg_start INTEGER NOT NULL DEFAULT -1
+            );
+
+            CREATE TABLE IF NOT EXISTS file_analysis (
+                file_id INTEGER PRIMARY KEY REFERENCES file(file_id) ON DELETE CASCADE,
+                mtime INTEGER NOT NULL,
+                size INTEGER NOT NULL,
+                anim_kind TEXT NOT NULL DEFAULT '',
+                tomato_state INTEGER NOT NULL DEFAULT -1,
+                tomato_dir INTEGER NOT NULL DEFAULT 0,
+                tomato_src_path TEXT NOT NULL DEFAULT '',
+                sim_state INTEGER NOT NULL DEFAULT -1,
+                sim_p INTEGER NOT NULL DEFAULT 0,
+                sim_d INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS library_image (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                library_key TEXT NOT NULL,
+                logical_key TEXT NOT NULL,
+                rep_file_id INTEGER NOT NULL,
+                rep_path TEXT NOT NULL,
+                rep_mtime INTEGER NOT NULL,
+                rep_size INTEGER NOT NULL,
+                display_time INTEGER NOT NULL,
+                rep_chat_time INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                model TEXT NOT NULL,
+                family TEXT NOT NULL,
+                origin_tag TEXT NOT NULL,
+                sender_qq TEXT NOT NULL,
+                qq_media_key TEXT NOT NULL,
+                content_md5 TEXT NOT NULL,
+                is_tomato INTEGER NOT NULL DEFAULT 0,
+                anim_kind TEXT NOT NULL DEFAULT '',
+                accounts_csv TEXT NOT NULL DEFAULT '',
+                proj_gen INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(library_key, logical_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_libimg_key_dt ON library_image(library_key, display_time DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_libimg_key_size ON library_image(library_key, rep_size DESC, display_time DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_libimg_key_rep ON library_image(library_key, rep_file_id);
+            CREATE INDEX IF NOT EXISTS idx_libimg_key_src ON library_image(library_key, source, is_tomato, anim_kind);
+            CREATE INDEX IF NOT EXISTS idx_libimg_key_qqmk ON library_image(library_key, qq_media_key) WHERE qq_media_key != '';
+
+            CREATE TABLE IF NOT EXISTS library_image_member (
+                library_image_id INTEGER NOT NULL REFERENCES library_image(id) ON DELETE CASCADE,
+                file_id INTEGER NOT NULL REFERENCES file(file_id) ON DELETE CASCADE,
+                account_id TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY(library_image_id, file_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_libmember_file ON library_image_member(file_id);
+            CREATE INDEX IF NOT EXISTS idx_libmember_acct ON library_image_member(account_id, library_image_id);
+        ");
     }
 
     private static IntPtr EnsureCacheDbOpenedLocked()
@@ -184,33 +415,50 @@ internal static partial class Program
             SqliteNative.ExecOrThrow(_cacheDb, @"
                 PRAGMA journal_mode = WAL;
                 PRAGMA synchronous = NORMAL;
-                PRAGMA cache_size = -4000;
+                PRAGMA foreign_keys = ON;
+                PRAGMA cache_size = -16000;
                 PRAGMA temp_store = DEFAULT;
-                PRAGMA mmap_size = 0;
+                PRAGMA mmap_size = 268435456;
                 CREATE TABLE IF NOT EXISTS cache_meta (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 ) WITHOUT ROWID;
-                CREATE TABLE IF NOT EXISTS cache_entries (
-                    path TEXT PRIMARY KEY,
-                    mtime INTEGER NOT NULL,
-                    size INTEGER NOT NULL,
-                    cache_ver INTEGER NOT NULL,
-                    model_ver INTEGER NOT NULL,
-                    source TEXT NOT NULL,
-                    model TEXT NOT NULL,
-                    prompt TEXT NOT NULL,
-                    sender_qq TEXT NOT NULL,
-                    md5 TEXT NOT NULL
-                ) WITHOUT ROWID;
             ");
-            EnsureMd5ColumnLocked(_cacheDb);
-            SqliteNative.ExecOrThrow(_cacheDb, @"
-                CREATE INDEX IF NOT EXISTS idx_cache_ai_path ON cache_entries(path) WHERE source != 'none';
-                CREATE INDEX IF NOT EXISTS idx_cache_md5 ON cache_entries(md5) WHERE md5 != '';
-            ");
+
+            string schemaVer = GetMetaTextLocked(_cacheDb, "schema_version");
+            bool hasLegacyV1 = HasTableLocked(_cacheDb, "cache_entries");
+            EnsureSchemaV2TablesLocked(_cacheDb);
+
+            if (hasLegacyV1 && schemaVer != SchemaVersionV2)
+            {
+                MigrateV1ToV2Locked(_cacheDb);
+            }
+            else if (schemaVer != SchemaVersionV2)
+            {
+                SetMetaTextLocked(_cacheDb, "schema_version", SchemaVersionV2);
+            }
+
             _cacheDbInitialized = true;
             MaybeMigrateJsonlToSqliteLocked(_cacheDb);
+
+            if (!HasMetaFlagLocked(_cacheDb, "tsv_hydrated") && HasAnyFileLocked(_cacheDb) && HasAnyAnalysisTsvOnDisk())
+            {
+                SqliteNative.ExecOrThrow(_cacheDb, "BEGIN IMMEDIATE;");
+                bool committed = false;
+                try
+                {
+                    HydrateFileAnalysisFromTsvsLocked(_cacheDb);
+                    SetMetaTextLocked(_cacheDb, "tsv_hydrated", "1");
+                    SqliteNative.ExecOrThrow(_cacheDb, "COMMIT;");
+                    committed = true;
+                }
+                finally
+                {
+                    if (!committed) { try { SqliteNative.ExecOrThrow(_cacheDb, "ROLLBACK;"); } catch { } }
+                }
+            }
+
+            InitTransientIdFloorLocked(_cacheDb);
             return _cacheDb;
         }
         catch
@@ -220,49 +468,263 @@ internal static partial class Program
         }
     }
 
-    private static void EnsureMd5ColumnLocked(IntPtr db)
+    private static void InitTransientIdFloorLocked(IntPtr db)
     {
-        bool hasMd5 = false;
-        IntPtr stmt = SqliteNative.PrepareOrThrow(db, "PRAGMA table_info(cache_entries);");
+        IntPtr stmt = SqliteNative.PrepareOrThrow(db, "SELECT COALESCE(MAX(id), 0) FROM library_image;");
         try
         {
-            while (SqliteNative.Step(stmt) == SqliteNative.Row)
+            if (SqliteNative.Step(stmt) == SqliteNative.Row)
             {
-                if (string.Equals(SqliteNative.ColText(stmt, 1), "md5", StringComparison.OrdinalIgnoreCase))
+                long maxId = SqliteNative.ColumnInt64(stmt, 0);
+                int floor = (int)Math.Min(int.MaxValue - 100000, Math.Max(1000000000L, maxId + 10000L));
+                int cur;
+                do
                 {
-                    hasMd5 = true;
-                    break;
-                }
+                    cur = System.Threading.Volatile.Read(ref _nextRecordId);
+                    if (cur >= floor) break;
+                } while (System.Threading.Interlocked.CompareExchange(ref _nextRecordId, floor, cur) != cur);
             }
         }
         finally { SqliteNative.Finalize(stmt); }
-        if (!hasMd5)
-            SqliteNative.ExecOrThrow(db, "ALTER TABLE cache_entries ADD COLUMN md5 TEXT NOT NULL DEFAULT '';");
     }
 
     private static bool HasMetaFlagLocked(IntPtr db, string key)
     {
-        IntPtr stmt = SqliteNative.PrepareOrThrow(db, "SELECT value FROM cache_meta WHERE key = ?1 LIMIT 1;");
-        try
-        {
-            SqliteNative.BindText(stmt, 1, key);
-            return SqliteNative.Step(stmt) == SqliteNative.Row && SqliteNative.ColText(stmt, 0) == "1";
-        }
-        finally { SqliteNative.Finalize(stmt); }
+        return GetMetaTextLocked(db, key) == "1";
     }
 
-    private static bool HasAnyCacheEntryLocked(IntPtr db)
+    private static bool HasAnyFileLocked(IntPtr db)
     {
-        IntPtr stmt = SqliteNative.PrepareOrThrow(db, "SELECT 1 FROM cache_entries LIMIT 1;");
+        IntPtr stmt = SqliteNative.PrepareOrThrow(db, "SELECT 1 FROM file LIMIT 1;");
         try { return SqliteNative.Step(stmt) == SqliteNative.Row; }
         finally { SqliteNative.Finalize(stmt); }
     }
 
+    private static bool HasAnyAnalysisTsvOnDisk()
+    {
+        return File.Exists(AnimIndexPath) || File.Exists(TomatoIndexPath) || File.Exists(SimIndexPath);
+    }
+
+    private static void MigrateV1ToV2Locked(IntPtr db)
+    {
+        var sw = Stopwatch.StartNew();
+        bool hasMd5Col = false;
+        IntPtr infoStmt = SqliteNative.PrepareOrThrow(db, "PRAGMA table_info(cache_entries);");
+        try
+        {
+            while (SqliteNative.Step(infoStmt) == SqliteNative.Row)
+            {
+                if (string.Equals(SqliteNative.ColText(infoStmt, 1), "md5", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasMd5Col = true;
+                    break;
+                }
+            }
+        }
+        finally { SqliteNative.Finalize(infoStmt); }
+
+        string selectSql = hasMd5Col
+            ? "SELECT path, mtime, size, cache_ver, model_ver, source, model, prompt, sender_qq, md5 FROM cache_entries;"
+            : "SELECT path, mtime, size, cache_ver, model_ver, source, model, prompt, sender_qq, '' FROM cache_entries;";
+
+        int migrated = 0;
+        SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+        bool committed = false;
+        IntPtr readStmt = IntPtr.Zero;
+        IntPtr fileStmt = IntPtr.Zero;
+        IntPtr payloadStmt = IntPtr.Zero;
+        try
+        {
+            readStmt = SqliteNative.PrepareOrThrow(db, selectSql);
+            fileStmt = PrepareUpsertFileLocked(db);
+            payloadStmt = PrepareUpsertFilePayloadLocked(db);
+            while (SqliteNative.Step(readStmt) == SqliteNative.Row)
+            {
+                string path = SqliteNative.ColText(readStmt, 0);
+                if (string.IsNullOrEmpty(path)) continue;
+                long mtime = SqliteNative.ColumnInt64(readStmt, 1);
+                long size = SqliteNative.ColumnInt64(readStmt, 2);
+                int cacheVer = SqliteNative.ColumnInt(readStmt, 3);
+                int modelVer = SqliteNative.ColumnInt(readStmt, 4);
+                string source = SqliteNative.ColText(readStmt, 5);
+                if (string.IsNullOrEmpty(source)) source = "none";
+                string model = SqliteNative.ColText(readStmt, 6);
+                string prompt = SqliteNative.ColText(readStmt, 7);
+                string senderQq = SqliteNative.ColText(readStmt, 8);
+                string md5 = SqliteNative.ColText(readStmt, 9);
+                if (string.IsNullOrEmpty(md5)) md5 = ExtractNtqqMd5Key(path);
+
+                long fileId = UpsertFileAndPayloadLocked(db, fileStmt, payloadStmt, IntPtr.Zero, path, mtime, size, cacheVer, modelVer, source, model, prompt, senderQq, md5, null);
+                migrated++;
+            }
+            SqliteNative.Finalize(readStmt); readStmt = IntPtr.Zero;
+            SqliteNative.Finalize(fileStmt); fileStmt = IntPtr.Zero;
+            SqliteNative.Finalize(payloadStmt); payloadStmt = IntPtr.Zero;
+
+            HydrateFileAnalysisFromTsvsLocked(db);
+            SetMetaTextLocked(db, "tsv_hydrated", "1");
+            SqliteNative.ExecOrThrow(db, "DROP TABLE cache_entries;");
+            SetMetaTextLocked(db, "schema_version", SchemaVersionV2);
+            BumpMetaCounterLocked(db, "proj_file_ver");
+            SqliteNative.ExecOrThrow(db, "COMMIT;");
+            committed = true;
+        }
+        catch (Exception ex)
+        {
+            LogError("SQLite v1->v2 迁移失败", ex);
+            throw;
+        }
+        finally
+        {
+            if (readStmt != IntPtr.Zero) SqliteNative.Finalize(readStmt);
+            if (fileStmt != IntPtr.Zero) SqliteNative.Finalize(fileStmt);
+            if (payloadStmt != IntPtr.Zero) SqliteNative.Finalize(payloadStmt);
+            if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
+        }
+        LogInfo($"SQLite 缓存已无损迁移至 v2：{migrated} 条物理文件记录，耗时 {sw.ElapsedMilliseconds} ms");
+    }
+
+    private static void HydrateFileAnalysisFromTsvsLocked(IntPtr db)
+    {
+        var animMap = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (File.Exists(AnimIndexPath))
+        {
+            try
+            {
+                foreach (string line in File.ReadLines(AnimIndexPath, Encoding.UTF8))
+                {
+                    int t = line.LastIndexOf('\t');
+                    if (t <= 0 || t != line.Length - 2) continue;
+                    char c = line[t + 1];
+                    if (c == 'g' || c == 'w' || c == '-') animMap[line.Substring(0, t)] = c.ToString();
+                }
+            }
+            catch (Exception ex) { LogWarn("迁移读取动图索引失败：" + ex.Message); }
+        }
+
+        var tomatoMap = new Dictionary<string, (int State, int Dir, string Src)>(StringComparer.Ordinal);
+        if (File.Exists(TomatoIndexPath))
+        {
+            try
+            {
+                foreach (string line in File.ReadLines(TomatoIndexPath, Encoding.UTF8))
+                {
+                    string[] parts = line.Split('\t');
+                    if (parts.Length < 2 || parts[0].Length == 0) continue;
+                    string flag = parts[1].Trim();
+                    if (flag != "0" && flag != "1") continue;
+                    string key = parts[0];
+                    if (flag == "1")
+                    {
+                        int dir = 0; string srcFile = "";
+                        if (parts.Length >= 4 && int.TryParse(parts[2], out dir) && (dir == 1 || dir == 2))
+                            srcFile = parts[3].Trim();
+                        tomatoMap[key] = (1, dir, srcFile);
+                    }
+                    else if (parts.Length >= 3 && parts[2].Trim() == "2")
+                    {
+                        tomatoMap[key] = (0, 0, "");
+                    }
+                    else
+                    {
+                        tomatoMap.Remove(key);
+                    }
+                }
+            }
+            catch (Exception ex) { LogWarn("迁移读取小番茄索引失败：" + ex.Message); }
+        }
+
+        var simMap = new Dictionary<string, (int State, ulong P, ulong D)>(StringComparer.Ordinal);
+        if (File.Exists(SimIndexPath))
+        {
+            try
+            {
+                foreach (string line in File.ReadLines(SimIndexPath, Encoding.UTF8))
+                {
+                    string[] parts = line.Split('\t');
+                    if (parts.Length < 2 || parts[0].Length < 3) continue;
+                    if (parts[1] == "x") { simMap[parts[0]] = (0, 0, 0); continue; }
+                    if (parts[1] == "-") { simMap.Remove(parts[0]); continue; }
+                    if (parts.Length >= 3 &&
+                        ulong.TryParse(parts[1], NumberStyles.HexNumber, null, out ulong p) &&
+                        ulong.TryParse(parts[2], NumberStyles.HexNumber, null, out ulong d))
+                    {
+                        simMap[parts[0]] = (1, p, d);
+                    }
+                }
+            }
+            catch (Exception ex) { LogWarn("迁移读取相似图索引失败：" + ex.Message); }
+        }
+
+        if (animMap.Count == 0 && tomatoMap.Count == 0 && simMap.Count == 0) return;
+
+        var rows = new List<(long FileId, long Mtime, long Size, string AnimKind, int TomatoState, int TomatoDir, string TomatoSrc, int SimState, ulong SimP, ulong SimD)>();
+        IntPtr readStmt = SqliteNative.PrepareOrThrow(db, "SELECT file_id, path, mtime, size, qq_media_key FROM file;");
+        try
+        {
+            while (SqliteNative.Step(readStmt) == SqliteNative.Row)
+            {
+                long fid = SqliteNative.ColumnInt64(readStmt, 0);
+                string path = SqliteNative.ColText(readStmt, 1);
+                long mtime = SqliteNative.ColumnInt64(readStmt, 2);
+                long size = SqliteNative.ColumnInt64(readStmt, 3);
+                string qqmk = SqliteNative.ColText(readStmt, 4);
+                string k = PathKey(path) + "|" + mtime + "|" + size;
+
+                bool any = false;
+                string animKind = "";
+                if (animMap.TryGetValue(k, out string ak)) { animKind = ak; any = true; }
+                int tState = -1, tDir = 0; string tSrc = "";
+                if (tomatoMap.TryGetValue(k, out var tm)) { tState = tm.State; tDir = tm.Dir; tSrc = tm.Src; any = true; }
+                int sState = -1; ulong sP = 0, sD = 0;
+                string simKey = !string.IsNullOrEmpty(qqmk) ? ("m:" + qqmk.ToLowerInvariant()) : ("p:" + k);
+                if (simMap.TryGetValue(simKey, out var sm)) { sState = sm.State; sP = sm.P; sD = sm.D; any = true; }
+
+                if (any) rows.Add((fid, mtime, size, animKind, tState, tDir, tSrc, sState, sP, sD));
+            }
+        }
+        finally { SqliteNative.Finalize(readStmt); }
+
+        if (rows.Count == 0) return;
+        IntPtr upStmt = SqliteNative.PrepareOrThrow(db, @"
+            INSERT INTO file_analysis(file_id, mtime, size, anim_kind, tomato_state, tomato_dir, tomato_src_path, sim_state, sim_p, sim_d)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(file_id) DO UPDATE SET
+                mtime = excluded.mtime,
+                size = excluded.size,
+                anim_kind = CASE WHEN excluded.anim_kind != '' THEN excluded.anim_kind ELSE file_analysis.anim_kind END,
+                tomato_state = CASE WHEN excluded.tomato_state >= 0 THEN excluded.tomato_state ELSE file_analysis.tomato_state END,
+                tomato_dir = CASE WHEN excluded.tomato_state >= 0 THEN excluded.tomato_dir ELSE file_analysis.tomato_dir END,
+                tomato_src_path = CASE WHEN excluded.tomato_state >= 0 THEN excluded.tomato_src_path ELSE file_analysis.tomato_src_path END,
+                sim_state = CASE WHEN excluded.sim_state >= 0 THEN excluded.sim_state ELSE file_analysis.sim_state END,
+                sim_p = CASE WHEN excluded.sim_state >= 0 THEN excluded.sim_p ELSE file_analysis.sim_p END,
+                sim_d = CASE WHEN excluded.sim_state >= 0 THEN excluded.sim_d ELSE file_analysis.sim_d END;
+        ");
+        try
+        {
+            foreach (var r in rows)
+            {
+                SqliteNative.Reset(upStmt);
+                SqliteNative.ClearBindings(upStmt);
+                SqliteNative.BindInt64(upStmt, 1, r.FileId);
+                SqliteNative.BindInt64(upStmt, 2, r.Mtime);
+                SqliteNative.BindInt64(upStmt, 3, r.Size);
+                SqliteNative.BindText(upStmt, 4, r.AnimKind);
+                SqliteNative.BindInt(upStmt, 5, r.TomatoState);
+                SqliteNative.BindInt(upStmt, 6, r.TomatoDir);
+                SqliteNative.BindText(upStmt, 7, r.TomatoSrc);
+                SqliteNative.BindInt(upStmt, 8, r.SimState);
+                SqliteNative.BindInt64(upStmt, 9, unchecked((long)r.SimP));
+                SqliteNative.BindInt64(upStmt, 10, unchecked((long)r.SimD));
+                SqliteNative.StepDoneOrThrow(db, upStmt);
+            }
+        }
+        finally { SqliteNative.Finalize(upStmt); }
+    }
+
     private static void MarkJsonlMigratedInDbLocked(IntPtr db)
     {
-        IntPtr metaStmt = SqliteNative.PrepareOrThrow(db, "INSERT OR REPLACE INTO cache_meta(key, value) VALUES ('jsonl_migrated', '1');");
-        try { SqliteNative.StepDoneOrThrow(db, metaStmt); }
-        finally { SqliteNative.Finalize(metaStmt); }
+        SetMetaTextLocked(db, "jsonl_migrated", "1");
     }
 
     private static bool TryReadJsonlMigrationMarker(out long size, out long mtimeUtcTicks, out int version)
@@ -279,9 +741,9 @@ internal static partial class Program
             if (!obj.TryGetValue("version", out object verObj) || verObj == null) return false;
             if (!obj.TryGetValue("size", out object sizeObj) || sizeObj == null) return false;
             if (!obj.TryGetValue("mtime_utc_ticks", out object ticksObj) || ticksObj == null) return false;
-            version = Convert.ToInt32(verObj, System.Globalization.CultureInfo.InvariantCulture);
-            size = Convert.ToInt64(sizeObj, System.Globalization.CultureInfo.InvariantCulture);
-            mtimeUtcTicks = Convert.ToInt64(ticksObj, System.Globalization.CultureInfo.InvariantCulture);
+            version = Convert.ToInt32(verObj, CultureInfo.InvariantCulture);
+            size = Convert.ToInt64(sizeObj, CultureInfo.InvariantCulture);
+            mtimeUtcTicks = Convert.ToInt64(ticksObj, CultureInfo.InvariantCulture);
             return version >= JsonlMigrationMarkerVersion && size >= 0;
         }
         catch
@@ -329,11 +791,8 @@ internal static partial class Program
     private static void MaybeMigrateJsonlToSqliteLocked(IntPtr db)
     {
         if (HasMetaFlagLocked(db, "jsonl_migrated")) return;
-        if (HasAnyCacheEntryLocked(db))
-        {
-            // External or pre-populated SQLite DB already has rows: don't overwrite with JSONL.
-            return;
-        }
+        if (HasAnyFileLocked(db)) return;
+
         string loadPath = CachePath;
         if (!File.Exists(loadPath) && File.Exists(CachePath + ".tmp"))
         {
@@ -385,10 +844,12 @@ internal static partial class Program
 
         SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
         bool committed = false;
-        IntPtr upsertStmt = IntPtr.Zero;
+        IntPtr fileStmt = IntPtr.Zero;
+        IntPtr payloadStmt = IntPtr.Zero;
         try
         {
-            upsertStmt = PrepareUpsertEntryLocked(db);
+            fileStmt = PrepareUpsertFileLocked(db);
+            payloadStmt = PrepareUpsertFilePayloadLocked(db);
             using (var fs = new FileStream(loadPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 20))
             using (var reader = new StreamReader(fs, Encoding.UTF8, true, 1 << 20))
             {
@@ -419,11 +880,15 @@ internal static partial class Program
                         catch { bad++; }
                     }
                     if (ce == null || string.IsNullOrEmpty(ce.p)) continue;
-                    BindAndStepUpsertLocked(db, upsertStmt, ce);
+                    UpsertFileAndPayloadLocked(db, fileStmt, payloadStmt, IntPtr.Zero, ce.p, ce.t, ce.s, ce.v, ce.mv, ce.src, ce.mdl, ce.pr, ce.qq, null, null);
                     migrated++;
                 }
             }
+            HydrateFileAnalysisFromTsvsLocked(db);
             MarkJsonlMigratedInDbLocked(db);
+            SetMetaTextLocked(db, "tsv_hydrated", "1");
+            SetMetaTextLocked(db, "schema_version", SchemaVersionV2);
+            BumpMetaCounterLocked(db, "proj_file_ver");
 
             SqliteNative.ExecOrThrow(db, "COMMIT;");
             committed = true;
@@ -435,7 +900,8 @@ internal static partial class Program
         }
         finally
         {
-            if (upsertStmt != IntPtr.Zero) SqliteNative.Finalize(upsertStmt);
+            if (fileStmt != IntPtr.Zero) SqliteNative.Finalize(fileStmt);
+            if (payloadStmt != IntPtr.Zero) SqliteNative.Finalize(payloadStmt);
             if (!committed)
             {
                 try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { }
@@ -444,46 +910,115 @@ internal static partial class Program
         if (committed)
         {
             if (hasSourceStat) WriteJsonlMigrationMarker(loadPath, sourceSize, sourceTicks, migrated);
-            LogInfo($"JSONL 缓存已无损迁移至 SQLite：{migrated} 行写入（原 {lines} 行{(fallback > 0 ? "，兜底解析 " + fallback : "")}{(bad > 0 ? "，跳过损坏 " + bad : "")}），耗时 {sw.ElapsedMilliseconds} ms");
+            LogInfo($"JSONL 缓存已无损迁移至 SQLite v2：{migrated} 行写入（原 {lines} 行{(fallback > 0 ? "，兜底解析 " + fallback : "")}{(bad > 0 ? "，跳过损坏 " + bad : "")}），耗时 {sw.ElapsedMilliseconds} ms");
             GC.Collect(2, GCCollectionMode.Optimized, false);
         }
     }
 
-    private static IntPtr PrepareUpsertEntryLocked(IntPtr db)
+    private static IntPtr PrepareUpsertFileLocked(IntPtr db)
     {
         return SqliteNative.PrepareOrThrow(db, @"
-            INSERT INTO cache_entries(path, mtime, size, cache_ver, model_ver, source, model, prompt, sender_qq, md5)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            INSERT INTO file(
+                path, dir_path, root_kind, account_id, mtime, size, cache_ver, model_ver,
+                source, model, family, display_hint, origin_tag, qq_media_key, content_md5, sender_qq, chat_time
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
             ON CONFLICT(path) DO UPDATE SET
+                dir_path = excluded.dir_path,
+                root_kind = excluded.root_kind,
+                account_id = CASE WHEN excluded.account_id != '' THEN excluded.account_id ELSE file.account_id END,
                 mtime = excluded.mtime,
                 size = excluded.size,
                 cache_ver = excluded.cache_ver,
                 model_ver = excluded.model_ver,
                 source = excluded.source,
                 model = excluded.model,
-                prompt = excluded.prompt,
-                sender_qq = excluded.sender_qq,
-                md5 = excluded.md5;
+                family = excluded.family,
+                display_hint = excluded.display_hint,
+                origin_tag = excluded.origin_tag,
+                qq_media_key = excluded.qq_media_key,
+                content_md5 = CASE WHEN excluded.content_md5 != '' THEN excluded.content_md5 ELSE file.content_md5 END,
+                sender_qq = CASE WHEN excluded.sender_qq != '' THEN excluded.sender_qq ELSE file.sender_qq END,
+                chat_time = CASE WHEN excluded.chat_time > 0 THEN excluded.chat_time ELSE file.chat_time END
+            RETURNING file_id;
         ");
     }
 
-    private static void BindAndStepUpsertLocked(IntPtr db, IntPtr stmt, CacheEntry ce)
+    private static IntPtr PrepareUpsertFilePayloadLocked(IntPtr db)
     {
-        SqliteNative.Reset(stmt);
-        SqliteNative.ClearBindings(stmt);
-        string src = string.IsNullOrEmpty(ce.src) ? "none" : ce.src;
-        string md5 = ExtractNtqqMd5Key(ce.p);
-        SqliteNative.BindText(stmt, 1, ce.p);
-        SqliteNative.BindInt64(stmt, 2, ce.t);
-        SqliteNative.BindInt64(stmt, 3, ce.s);
-        SqliteNative.BindInt(stmt, 4, ce.v);
-        SqliteNative.BindInt(stmt, 5, ce.mv);
-        SqliteNative.BindText(stmt, 6, src);
-        SqliteNative.BindText(stmt, 7, ce.mdl ?? "");
-        SqliteNative.BindText(stmt, 8, ce.pr ?? "");
-        SqliteNative.BindText(stmt, 9, ce.qq ?? "");
-        SqliteNative.BindText(stmt, 10, md5);
-        SqliteNative.StepDoneOrThrow(db, stmt);
+        return SqliteNative.PrepareOrThrow(db, @"
+            INSERT INTO file_payload(file_id, prompt, prompt_lower, neg_start)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(file_id) DO UPDATE SET
+                prompt = excluded.prompt,
+                prompt_lower = excluded.prompt_lower,
+                neg_start = excluded.neg_start;
+        ");
+    }
+
+    private static IntPtr PrepareDeleteStaleAnalysisLocked(IntPtr db)
+    {
+        return SqliteNative.PrepareOrThrow(db, "DELETE FROM file_analysis WHERE file_id = ?1 AND (mtime != ?2 OR size != ?3);");
+    }
+
+    private static long UpsertFileAndPayloadLocked(
+        IntPtr db, IntPtr fileStmt, IntPtr payloadStmt, IntPtr staleAnalysisStmt,
+        string path, long mtime, long size, int cacheVer, int modelVer,
+        string source, string model, string prompt, string senderQq,
+        string explicitMd5, IReadOnlyList<AccountDescriptor> accounts)
+    {
+        string src = string.IsNullOrEmpty(source) ? "none" : source;
+        string mdl = model ?? "";
+        string fam = ComputeFamilyMac(src, mdl);
+        string qqmk = !string.IsNullOrEmpty(explicitMd5) ? explicitMd5.ToLowerInvariant() : ExtractNtqqMd5Key(path);
+        string dirPath = ComputeDirPathMac(path);
+        string rootKind = ComputeRootKindMac(path);
+        string acctId = ResolveAccountIdForPath(path, accounts);
+        long displayHint = ComputeDisplayHintMac(path, mtime);
+        string originTag = GetOriginTag(path);
+
+        SqliteNative.Reset(fileStmt);
+        SqliteNative.ClearBindings(fileStmt);
+        SqliteNative.BindText(fileStmt, 1, path);
+        SqliteNative.BindText(fileStmt, 2, dirPath);
+        SqliteNative.BindText(fileStmt, 3, rootKind);
+        SqliteNative.BindText(fileStmt, 4, acctId);
+        SqliteNative.BindInt64(fileStmt, 5, mtime);
+        SqliteNative.BindInt64(fileStmt, 6, size);
+        SqliteNative.BindInt(fileStmt, 7, cacheVer);
+        SqliteNative.BindInt(fileStmt, 8, modelVer);
+        SqliteNative.BindText(fileStmt, 9, src);
+        SqliteNative.BindText(fileStmt, 10, mdl);
+        SqliteNative.BindText(fileStmt, 11, fam);
+        SqliteNative.BindInt64(fileStmt, 12, displayHint);
+        SqliteNative.BindText(fileStmt, 13, originTag);
+        SqliteNative.BindText(fileStmt, 14, qqmk);
+        SqliteNative.BindText(fileStmt, 15, "");
+        SqliteNative.BindText(fileStmt, 16, senderQq ?? "");
+        SqliteNative.BindInt64(fileStmt, 17, 0);
+        long fileId = SqliteNative.StepRowInt64OrThrow(db, fileStmt);
+        SqliteNative.Reset(fileStmt);
+
+        string pr = prompt ?? "";
+        string prLow = BuildSearchLower(pr, out int negStart);
+        SqliteNative.Reset(payloadStmt);
+        SqliteNative.ClearBindings(payloadStmt);
+        SqliteNative.BindInt64(payloadStmt, 1, fileId);
+        SqliteNative.BindText(payloadStmt, 2, pr);
+        SqliteNative.BindText(payloadStmt, 3, prLow);
+        SqliteNative.BindInt(payloadStmt, 4, negStart);
+        SqliteNative.StepDoneOrThrow(db, payloadStmt);
+
+        if (staleAnalysisStmt != IntPtr.Zero)
+        {
+            SqliteNative.Reset(staleAnalysisStmt);
+            SqliteNative.ClearBindings(staleAnalysisStmt);
+            SqliteNative.BindInt64(staleAnalysisStmt, 1, fileId);
+            SqliteNative.BindInt64(staleAnalysisStmt, 2, mtime);
+            SqliteNative.BindInt64(staleAnalysisStmt, 3, size);
+            SqliteNative.StepDoneOrThrow(db, staleAnalysisStmt);
+        }
+        return fileId;
     }
 
     private static void CloseCacheDbLocked()
@@ -527,8 +1062,8 @@ internal static partial class Program
     private static bool HasAnyCacheEntryInBoundsLocked(IntPtr db, string prefix, string upper, bool recursive)
     {
         string checkSql = recursive
-            ? "SELECT 1 FROM cache_entries WHERE path >= ?1 AND path < ?2 LIMIT 1;"
-            : "SELECT path FROM cache_entries WHERE path >= ?1 AND path < ?2;";
+            ? "SELECT 1 FROM file WHERE path >= ?1 AND path < ?2 LIMIT 1;"
+            : "SELECT path FROM file WHERE path >= ?1 AND path < ?2;";
         IntPtr checkStmt = SqliteNative.PrepareOrThrow(db, checkSql);
         try
         {
@@ -542,89 +1077,6 @@ internal static partial class Program
             return false;
         }
         finally { SqliteNative.Finalize(checkStmt); }
-    }
-
-    private static List<CacheEntry> SqliteQueryEntriesForRoots(IReadOnlyList<string> roots, bool recursive, bool aiOnly)
-    {
-        var list = new List<CacheEntry>();
-        if (roots == null || roots.Count == 0) return list;
-        var seenPaths = roots.Count > 1 ? new HashSet<string>(PathComparer) : null;
-        lock (_cacheFileLock)
-        {
-            IntPtr db = EnsureCacheDbOpenedLocked();
-            string sql = aiOnly
-                ? "SELECT path, mtime, size, cache_ver, model_ver, source, model, prompt, sender_qq FROM cache_entries WHERE source != 'none' AND path >= ?1 AND path < ?2;"
-                : "SELECT path, mtime, size, cache_ver, model_ver, source, model, prompt, sender_qq FROM cache_entries WHERE path >= ?1 AND path < ?2;";
-            IntPtr stmt = SqliteNative.PrepareOrThrow(db, sql);
-            try
-            {
-                for (int i = 0; i < roots.Count; i++)
-                {
-                    string root = roots[i];
-                    if (string.IsNullOrEmpty(root)) continue;
-                    PrefixBounds(root, out string prefix, out string upper);
-                    SqliteNative.Reset(stmt);
-                    SqliteNative.ClearBindings(stmt);
-                    SqliteNative.BindText(stmt, 1, prefix);
-                    SqliteNative.BindText(stmt, 2, upper);
-                    while (SqliteNative.Step(stmt) == SqliteNative.Row)
-                    {
-                        string p = SqliteNative.ColText(stmt, 0);
-                        if (!recursive && !IsDirectChild(p, prefix)) continue;
-                        if (seenPaths != null && !seenPaths.Add(p)) continue;
-                        list.Add(ReadCacheEntryRow(stmt));
-                    }
-                }
-            }
-            finally { SqliteNative.Finalize(stmt); }
-        }
-        return list;
-    }
-
-    private static bool SqliteTryLoadSnapshotForRoots(IReadOnlyList<string> roots, bool recursive, bool aiOnly, out List<CacheEntry> entries)
-    {
-        entries = new List<CacheEntry>();
-        if (roots == null || roots.Count == 0) return false;
-        var normRoots = NormalizeDistinctRoots(roots);
-        if (normRoots.Count == 0) return false;
-
-        lock (_cacheFileLock)
-        {
-            IntPtr db = EnsureCacheDbOpenedLocked();
-            for (int i = 0; i < normRoots.Count; i++)
-            {
-                string nr = normRoots[i];
-                PrefixBounds(nr, out string prefix, out string upper);
-                bool knownRoot = HasMetaFlagLocked(db, "root_scanned:" + nr) || HasAnyCacheEntryInBoundsLocked(db, prefix, upper, recursive);
-                if (!knownRoot) return false;
-            }
-
-            var seenPaths = normRoots.Count > 1 ? new HashSet<string>(PathComparer) : null;
-            string sql = aiOnly
-                ? "SELECT path, mtime, size, cache_ver, model_ver, source, model, prompt, sender_qq FROM cache_entries WHERE source != 'none' AND path >= ?1 AND path < ?2;"
-                : "SELECT path, mtime, size, cache_ver, model_ver, source, model, prompt, sender_qq FROM cache_entries WHERE path >= ?1 AND path < ?2;";
-            IntPtr stmt = SqliteNative.PrepareOrThrow(db, sql);
-            try
-            {
-                for (int i = 0; i < normRoots.Count; i++)
-                {
-                    PrefixBounds(normRoots[i], out string prefix, out string upper);
-                    SqliteNative.Reset(stmt);
-                    SqliteNative.ClearBindings(stmt);
-                    SqliteNative.BindText(stmt, 1, prefix);
-                    SqliteNative.BindText(stmt, 2, upper);
-                    while (SqliteNative.Step(stmt) == SqliteNative.Row)
-                    {
-                        string p = SqliteNative.ColText(stmt, 0);
-                        if (!recursive && !IsDirectChild(p, prefix)) continue;
-                        if (seenPaths != null && !seenPaths.Add(p)) continue;
-                        entries.Add(ReadCacheEntryRow(stmt));
-                    }
-                }
-            }
-            finally { SqliteNative.Finalize(stmt); }
-            return true;
-        }
     }
 
     private static void SqliteMarkRootsScanned(IEnumerable<string> roots)
@@ -670,11 +1122,31 @@ internal static partial class Program
         }
     }
 
+    private static bool SqliteHasFilePath(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return false;
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            IntPtr stmt = SqliteNative.PrepareOrThrow(db, "SELECT 1 FROM file WHERE path = ?1 LIMIT 1;");
+            try
+            {
+                SqliteNative.BindText(stmt, 1, path);
+                return SqliteNative.Step(stmt) == SqliteNative.Row;
+            }
+            finally { SqliteNative.Finalize(stmt); }
+        }
+    }
+
     private static bool SqliteTryGetEntryLocked(IntPtr db, string path, out CacheEntry ce)
     {
         ce = null;
-        IntPtr stmt = SqliteNative.PrepareOrThrow(db,
-            "SELECT path, mtime, size, cache_ver, model_ver, source, model, prompt, sender_qq FROM cache_entries WHERE path = ?1 LIMIT 1;");
+        IntPtr stmt = SqliteNative.PrepareOrThrow(db, @"
+            SELECT f.path, f.mtime, f.size, f.cache_ver, f.model_ver, f.source, f.model, COALESCE(fp.prompt, ''), f.sender_qq
+            FROM file f
+            LEFT JOIN file_payload fp ON fp.file_id = f.file_id
+            WHERE f.path = ?1
+            LIMIT 1;");
         try
         {
             SqliteNative.BindText(stmt, 1, path);
@@ -696,7 +1168,7 @@ internal static partial class Program
         lock (_cacheFileLock)
         {
             IntPtr db = EnsureCacheDbOpenedLocked();
-            IntPtr stmt = SqliteNative.PrepareOrThrow(db, "SELECT path FROM cache_entries WHERE path >= ?1 AND path < ?2;");
+            IntPtr stmt = SqliteNative.PrepareOrThrow(db, "SELECT path FROM file WHERE path >= ?1 AND path < ?2;");
             try
             {
                 SqliteNative.BindText(stmt, 1, prefix);
@@ -714,12 +1186,12 @@ internal static partial class Program
     }
 
     /// <summary>
-    /// Diffs a small batch of directories against SQLite so disk paths for cached hits can be reclaimed immediately.
-    /// Zero "none" CacheEntry objects are allocated or retained.
+    /// Diffs a small batch of directories against SQLite using the covering index on dir_path.
+    /// Zero prompt payloads are read unless a previously cached AI item needs fallback protection.
     /// </summary>
     private static void SqliteDiffDirectoryBatch(
         List<(string DirPath, bool IsLeaf, bool Completed, List<DiskFileEntry> Files)> batch,
-        int targetCacheVer, int targetModelVer, bool aiOnly,
+        int targetCacheVer, int targetModelVer,
         List<DiskFileEntry> toParseEntries,
         Dictionary<int, CacheEntry> oldAiHits,
         List<string> deletedPaths,
@@ -732,6 +1204,7 @@ internal static partial class Program
         lock (_cacheFileLock)
         {
             IntPtr db = EnsureCacheDbOpenedLocked();
+            IntPtr leafStmt = IntPtr.Zero;
             IntPtr pkStmt = IntPtr.Zero;
             try
             {
@@ -747,56 +1220,59 @@ internal static partial class Program
                         var dirIndex = new Dictionary<string, int>(files.Count, PathComparer);
                         for (int i = 0; i < files.Count; i++) dirIndex[files[i].FullPath] = i;
                         var matched = new bool[files.Count];
-                        PrefixBounds(dirPath, out string prefix, out string upper);
+                        string normDir = NormalizeTrimmedDirMac(dirPath);
 
-                        IntPtr stmt = SqliteNative.PrepareOrThrow(db,
-                            "SELECT path, mtime, size, cache_ver, model_ver, source FROM cache_entries WHERE path >= ?1 AND path < ?2;");
-                        try
+                        if (leafStmt == IntPtr.Zero)
                         {
-                            SqliteNative.BindText(stmt, 1, prefix);
-                            SqliteNative.BindText(stmt, 2, upper);
-                            while (SqliteNative.Step(stmt) == SqliteNative.Row)
+                            leafStmt = SqliteNative.PrepareOrThrow(db,
+                                "SELECT path, mtime, size, cache_ver, model_ver, source FROM file WHERE dir_path = ?1;");
+                        }
+                        SqliteNative.Reset(leafStmt);
+                        SqliteNative.ClearBindings(leafStmt);
+                        SqliteNative.BindText(leafStmt, 1, normDir);
+                        while (SqliteNative.Step(leafStmt) == SqliteNative.Row)
+                        {
+                            string p = SqliteNative.ColText(leafStmt, 0);
+                            string src = SqliteNative.ColText(leafStmt, 5);
+                            if (string.IsNullOrEmpty(src)) src = "none";
+                            bool isAi = src != "none";
+
+                            if (!dirIndex.TryGetValue(p, out int idx))
                             {
-                                string p = SqliteNative.ColText(stmt, 0);
-                                if (!IsDirectChild(p, prefix)) continue;
-                                string src = SqliteNative.ColText(stmt, 5);
-                                if (string.IsNullOrEmpty(src)) src = "none";
-                                bool isAi = src != "none";
+                                deletedPaths.Add(p);
+                                anyVisibleDelta = true;
+                                continue;
+                            }
+                            matched[idx] = true;
+                            var df = files[idx];
+                            long cachedTicks = SqliteNative.ColumnInt64(leafStmt, 1);
+                            long cachedSize = SqliteNative.ColumnInt64(leafStmt, 2);
+                            int cachedVer = SqliteNative.ColumnInt(leafStmt, 3);
+                            int cachedModelVer = SqliteNative.ColumnInt(leafStmt, 4);
 
-                                if (!dirIndex.TryGetValue(p, out int idx))
-                                {
-                                    deletedPaths.Add(p);
-                                    if (!aiOnly || isAi) anyVisibleDelta = true;
-                                    continue;
-                                }
-                                matched[idx] = true;
-                                var df = files[idx];
-                                long cachedTicks = SqliteNative.ColumnInt64(stmt, 1);
-                                long cachedSize = SqliteNative.ColumnInt64(stmt, 2);
-                                int cachedVer = SqliteNative.ColumnInt(stmt, 3);
-                                int cachedModelVer = SqliteNative.ColumnInt(stmt, 4);
-
-                                bool sameFile = cachedTicks == df.Ticks && cachedSize == df.Size;
-                                bool hit = sameFile && (isAi ? cachedModelVer >= targetModelVer : cachedVer >= targetCacheVer);
-                                if (hit)
-                                {
-                                    cacheHits++;
-                                }
-                                else
-                                {
-                                    int outIdx = toParseEntries.Count;
-                                    toParseEntries.Add(df);
-                                    if (sameFile && isAi && SqliteTryGetEntryLocked(db, p, out CacheEntry oldCe))
-                                        oldAiHits[outIdx] = oldCe;
-                                    if (!aiOnly || isAi) anyVisibleDelta = true;
-                                }
+                            bool sameFile = cachedTicks == df.Ticks && cachedSize == df.Size;
+                            bool hit = IsCacheHitValues(p, cachedTicks, cachedSize, cachedVer, cachedModelVer, src, df.Ticks, df.Size, targetCacheVer);
+                            if (hit)
+                            {
+                                cacheHits++;
+                            }
+                            else
+                            {
+                                int outIdx = toParseEntries.Count;
+                                toParseEntries.Add(df);
+                                if (sameFile && isAi && SqliteTryGetEntryLocked(db, p, out CacheEntry oldCe))
+                                    oldAiHits[outIdx] = oldCe;
+                                anyVisibleDelta = true;
                             }
                         }
-                        finally { SqliteNative.Finalize(stmt); }
 
                         for (int i = 0; i < files.Count; i++)
                         {
-                            if (!matched[i]) toParseEntries.Add(files[i]);
+                            if (!matched[i])
+                            {
+                                toParseEntries.Add(files[i]);
+                                anyVisibleDelta = true;
+                            }
                         }
                     }
                     else
@@ -804,7 +1280,7 @@ internal static partial class Program
                         if (pkStmt == IntPtr.Zero)
                         {
                             pkStmt = SqliteNative.PrepareOrThrow(db,
-                                "SELECT mtime, size, cache_ver, model_ver, source FROM cache_entries WHERE path = ?1 LIMIT 1;");
+                                "SELECT mtime, size, cache_ver, model_ver, source FROM file WHERE path = ?1 LIMIT 1;");
                         }
                         foreach (var df in files)
                         {
@@ -823,7 +1299,7 @@ internal static partial class Program
                                 int cachedModelVer = SqliteNative.ColumnInt(pkStmt, 3);
 
                                 bool sameFile = cachedTicks == df.Ticks && cachedSize == df.Size;
-                                bool hit = sameFile && (isAi ? cachedModelVer >= targetModelVer : cachedVer >= targetCacheVer);
+                                bool hit = IsCacheHitValues(df.FullPath, cachedTicks, cachedSize, cachedVer, cachedModelVer, src, df.Ticks, df.Size, targetCacheVer);
                                 if (hit)
                                 {
                                     cacheHits++;
@@ -834,12 +1310,13 @@ internal static partial class Program
                                     toParseEntries.Add(df);
                                     if (sameFile && isAi && SqliteTryGetEntryLocked(db, df.FullPath, out CacheEntry oldCe))
                                         oldAiHits[outIdx] = oldCe;
-                                    if (!aiOnly || isAi) anyVisibleDelta = true;
+                                    anyVisibleDelta = true;
                                 }
                             }
                             else
                             {
                                 toParseEntries.Add(df);
+                                anyVisibleDelta = true;
                             }
                         }
                     }
@@ -847,6 +1324,7 @@ internal static partial class Program
             }
             finally
             {
+                if (leafStmt != IntPtr.Zero) SqliteNative.Finalize(leafStmt);
                 if (pkStmt != IntPtr.Zero) SqliteNative.Finalize(pkStmt);
             }
         }
@@ -859,7 +1337,6 @@ internal static partial class Program
         HashSet<string> nonLeafSeen,
         HashSet<string> incompleteDirs,
         List<string> failedDirPrefixes,
-        bool aiOnly,
         List<string> deletedPaths,
         ref bool anyVisibleDelta)
     {
@@ -873,7 +1350,7 @@ internal static partial class Program
         {
             IntPtr db = EnsureCacheDbOpenedLocked();
             IntPtr stmt = SqliteNative.PrepareOrThrow(db,
-                "SELECT path, source FROM cache_entries WHERE path >= ?1 AND path < ?2;");
+                "SELECT path FROM file WHERE path >= ?1 AND path < ?2;");
             try
             {
                 SqliteNative.BindText(stmt, 1, prefix);
@@ -900,17 +1377,15 @@ internal static partial class Program
                         || (nonLeafLookup.Contains(parent) && !nonLeafSeen.Contains(p));
                     if (!deleted) continue;
 
-                    string src = SqliteNative.ColText(stmt, 1);
-                    if (string.IsNullOrEmpty(src)) src = "none";
                     deletedPaths.Add(p);
-                    if (!aiOnly || src != "none") anyVisibleDelta = true;
+                    anyVisibleDelta = true;
                 }
             }
             finally { SqliteNative.Finalize(stmt); }
         }
     }
 
-    private static void SqliteUpsertEntries(IEnumerable<CacheEntry> entries)
+    private static void SqliteUpsertEntries(IEnumerable<CacheEntry> entries, IReadOnlyList<AccountDescriptor> accounts = null)
     {
         var list = new List<CacheEntry>();
         foreach (var ce in entries)
@@ -922,11 +1397,17 @@ internal static partial class Program
             IntPtr db = EnsureCacheDbOpenedLocked();
             SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
             bool committed = false;
-            IntPtr stmt = IntPtr.Zero;
+            IntPtr fileStmt = IntPtr.Zero;
+            IntPtr payloadStmt = IntPtr.Zero;
+            IntPtr staleStmt = IntPtr.Zero;
             try
             {
-                stmt = PrepareUpsertEntryLocked(db);
-                foreach (var ce in list) BindAndStepUpsertLocked(db, stmt, ce);
+                fileStmt = PrepareUpsertFileLocked(db);
+                payloadStmt = PrepareUpsertFilePayloadLocked(db);
+                staleStmt = PrepareDeleteStaleAnalysisLocked(db);
+                foreach (var ce in list)
+                    UpsertFileAndPayloadLocked(db, fileStmt, payloadStmt, staleStmt, ce.p, ce.t, ce.s, ce.v, ce.mv, ce.src, ce.mdl, ce.pr, ce.qq, null, accounts);
+                BumpMetaCounterLocked(db, "proj_file_ver");
                 SqliteNative.ExecOrThrow(db, "COMMIT;");
                 committed = true;
             }
@@ -936,7 +1417,9 @@ internal static partial class Program
             }
             finally
             {
-                if (stmt != IntPtr.Zero) SqliteNative.Finalize(stmt);
+                if (fileStmt != IntPtr.Zero) SqliteNative.Finalize(fileStmt);
+                if (payloadStmt != IntPtr.Zero) SqliteNative.Finalize(payloadStmt);
+                if (staleStmt != IntPtr.Zero) SqliteNative.Finalize(staleStmt);
                 if (!committed)
                 {
                     try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { }
@@ -971,7 +1454,7 @@ internal static partial class Program
                 began = true;
                 if (list.Count > 0)
                 {
-                    stmt = SqliteNative.PrepareOrThrow(db, "DELETE FROM cache_entries WHERE path = ?1;");
+                    stmt = SqliteNative.PrepareOrThrow(db, "DELETE FROM file WHERE path = ?1;");
                     foreach (string p in list)
                     {
                         SqliteNative.Reset(stmt);
@@ -980,6 +1463,8 @@ internal static partial class Program
                         SqliteNative.StepDoneOrThrow(db, stmt);
                         totalDeleted += SqliteNative.Changes(db);
                     }
+                    SqliteNative.ExecOrThrow(db,
+                        "DELETE FROM library_image WHERE NOT EXISTS (SELECT 1 FROM library_image_member m WHERE m.library_image_id = library_image.id);");
                 }
                 if (clearRoots.Count > 0)
                 {
@@ -992,8 +1477,10 @@ internal static partial class Program
                         SqliteNative.StepDoneOrThrow(db, rootStmt);
                     }
                 }
+                BumpMetaCounterLocked(db, "proj_file_ver");
                 SqliteNative.ExecOrThrow(db, "COMMIT;");
                 committed = true;
+                InvalidateMacRecordCache();
                 return true;
             }
             catch (Exception ex)
@@ -1036,7 +1523,7 @@ internal static partial class Program
         lock (_cacheFileLock)
         {
             IntPtr db = EnsureCacheDbOpenedLocked();
-            IntPtr stmt = SqliteNative.PrepareOrThrow(db, "SELECT path FROM cache_entries WHERE md5 = ?1 AND md5 != '';");
+            IntPtr stmt = SqliteNative.PrepareOrThrow(db, "SELECT path FROM file WHERE qq_media_key = ?1 AND qq_media_key != '';");
             try
             {
                 foreach (string m in md5s)
@@ -1065,51 +1552,6 @@ internal static partial class Program
         return results;
     }
 
-    private static void SqlitePopulateCrossAccountTagsMac(List<ImageRecord> records, IReadOnlyList<AccountDescriptor> accounts, bool recursive)
-    {
-        if (records == null || records.Count == 0 || accounts == null || accounts.Count <= 1) return;
-        var byMd5 = new Dictionary<string, List<ImageRecord>>(StringComparer.Ordinal);
-        for (int i = 0; i < records.Count; i++)
-        {
-            var r = records[i];
-            if (r == null || string.IsNullOrEmpty(r.md5)) continue;
-            string key = r.md5.ToLowerInvariant();
-            if (!byMd5.TryGetValue(key, out var list)) byMd5[key] = list = new List<ImageRecord>(1);
-            list.Add(r);
-        }
-        if (byMd5.Count == 0) return;
-
-        lock (_cacheFileLock)
-        {
-            IntPtr db = EnsureCacheDbOpenedLocked();
-            IntPtr stmt = SqliteNative.PrepareOrThrow(db, "SELECT path FROM cache_entries WHERE md5 = ?1 AND md5 != '';");
-            try
-            {
-                foreach (var kv in byMd5)
-                {
-                    SqliteNative.Reset(stmt);
-                    SqliteNative.ClearBindings(stmt);
-                    SqliteNative.BindText(stmt, 1, kv.Key);
-                    while (SqliteNative.Step(stmt) == SqliteNative.Row)
-                    {
-                        string p = SqliteNative.ColText(stmt, 0);
-                        for (int i = 0; i < accounts.Count; i++)
-                        {
-                            var a = accounts[i];
-                            if (a == null || string.IsNullOrEmpty(a.Prefix)) continue;
-                            if (p.StartsWith(a.Prefix, PathComparison) && (recursive || IsDirectChild(p, a.Prefix)))
-                            {
-                                foreach (var rec in kv.Value) MergeRecordAccountId(rec, a.Id);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            finally { SqliteNative.Finalize(stmt); }
-        }
-    }
-
     private static Dictionary<string, int> SqliteCountByImmediateSubdir(string baseDir)
     {
         var indexed = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -1118,7 +1560,7 @@ internal static partial class Program
         lock (_cacheFileLock)
         {
             IntPtr db = EnsureCacheDbOpenedLocked();
-            IntPtr stmt = SqliteNative.PrepareOrThrow(db, "SELECT path FROM cache_entries WHERE path >= ?1 AND path < ?2;");
+            IntPtr stmt = SqliteNative.PrepareOrThrow(db, "SELECT path FROM file WHERE path >= ?1 AND path < ?2;");
             try
             {
                 SqliteNative.BindText(stmt, 1, prefix);
@@ -1146,7 +1588,7 @@ internal static partial class Program
         {
             IntPtr db = EnsureCacheDbOpenedLocked();
             IntPtr stmt = SqliteNative.PrepareOrThrow(db,
-                "SELECT path, size, md5 FROM cache_entries WHERE md5 != '' AND path >= ?1 AND path < ?2;");
+                "SELECT path, size, qq_media_key FROM file WHERE qq_media_key != '' AND path >= ?1 AND path < ?2;");
             try
             {
                 for (int i = 0; i < roots.Count; i++)
@@ -1175,22 +1617,30 @@ internal static partial class Program
         return smallest;
     }
 
-    private static void SqliteForEachGlobalCandidate(Action<string, long, long, string, string> visitor)
+    private static void SqliteForEachGlobalCandidate(Action<long, string, long, long, string, string, int, ulong, ulong> visitor)
     {
         lock (_cacheFileLock)
         {
             IntPtr db = EnsureCacheDbOpenedLocked();
-            IntPtr stmt = SqliteNative.PrepareOrThrow(db, "SELECT path, mtime, size, source, md5 FROM cache_entries;");
+            IntPtr stmt = SqliteNative.PrepareOrThrow(db, @"
+                SELECT f.file_id, f.path, f.mtime, f.size, f.source, f.qq_media_key,
+                       COALESCE(fa.sim_state, -1), COALESCE(fa.sim_p, 0), COALESCE(fa.sim_d, 0)
+                FROM file f
+                LEFT JOIN file_analysis fa ON fa.file_id = f.file_id AND fa.mtime = f.mtime AND fa.size = f.size;");
             try
             {
                 while (SqliteNative.Step(stmt) == SqliteNative.Row)
                 {
                     visitor(
-                        SqliteNative.ColText(stmt, 0),
-                        SqliteNative.ColumnInt64(stmt, 1),
+                        SqliteNative.ColumnInt64(stmt, 0),
+                        SqliteNative.ColText(stmt, 1),
                         SqliteNative.ColumnInt64(stmt, 2),
-                        SqliteNative.ColText(stmt, 3),
-                        SqliteNative.ColText(stmt, 4));
+                        SqliteNative.ColumnInt64(stmt, 3),
+                        SqliteNative.ColText(stmt, 4),
+                        SqliteNative.ColText(stmt, 5),
+                        SqliteNative.ColumnInt(stmt, 6),
+                        unchecked((ulong)SqliteNative.ColumnInt64(stmt, 7)),
+                        unchecked((ulong)SqliteNative.ColumnInt64(stmt, 8)));
                 }
             }
             finally { SqliteNative.Finalize(stmt); }
@@ -1209,7 +1659,7 @@ internal static partial class Program
         {
             IntPtr db = EnsureCacheDbOpenedLocked();
             IntPtr stmt = SqliteNative.PrepareOrThrow(db,
-                "SELECT path, mtime, size, md5 FROM cache_entries WHERE path >= ?1 AND path < ?2;");
+                "SELECT path, mtime, size, qq_media_key FROM file WHERE path >= ?1 AND path < ?2;");
             try
             {
                 foreach (string targetFolder in targetRoots)
@@ -1256,7 +1706,7 @@ internal static partial class Program
             if (outPurgeMd5s.Count > 0)
             {
                 var keepMd5s = new List<string>();
-                IntPtr md5Stmt = SqliteNative.PrepareOrThrow(db, "SELECT path FROM cache_entries WHERE md5 = ?1 AND md5 != '';");
+                IntPtr md5Stmt = SqliteNative.PrepareOrThrow(db, "SELECT path FROM file WHERE qq_media_key = ?1 AND qq_media_key != '';");
                 try
                 {
                     foreach (string m in outPurgeMd5s)

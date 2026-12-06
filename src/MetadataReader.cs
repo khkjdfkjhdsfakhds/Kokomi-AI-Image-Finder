@@ -20,7 +20,7 @@ namespace TiefseeFilterApp
     internal static partial class Program
     {
         // === 元数据与模型名解析（按文件头魔数分流） ===
-        private static MetaResult ClassifyMetadata(string filePath, bool enableStealth, bool fastAlphaOnly)
+        private static MetaResult ClassifyMetadata(string filePath, bool enableStealth, bool fastAlphaOnly, bool ignoreStealthSizeMin = false)
         {
             var res = new MetaResult();
             bool isRealPng = false, isOther = false;
@@ -62,7 +62,7 @@ namespace TiefseeFilterApp
             if (isRealPng)
             {
                 ClassifyPngChunks(res.Chunks, res);
-                if (res.Source == "none" && enableStealth && ShouldScanStealth(w, h, colorType, fileSize, fastAlphaOnly))
+                if (res.Source == "none" && enableStealth && ShouldScanStealth(w, h, colorType, fileSize, fastAlphaOnly, ignoreStealthSizeMin))
                 {
                     var stealth = ReadStealthPng(filePath, fastAlphaOnly);
                     if (stealth.Count > 0) { foreach (var kv in stealth) res.Chunks[kv.Key] = kv.Value; ClassifyPngChunks(res.Chunks, res); }
@@ -107,16 +107,9 @@ namespace TiefseeFilterApp
             return res;
         }
 
-        private static bool ShouldScanStealth(int w, int h, byte colorType, long fileSize, bool fastAlphaOnly)
+        private static bool ShouldScanStealth(int w, int h, byte colorType, long fileSize, bool fastAlphaOnly, bool ignoreSizeMin = false)
         {
-#if MACOS
-            // PNG compression can make a valid Stealth PNG much smaller than the legacy size threshold.
-            // The signature precheck rejects ordinary PNGs before the full pixel decode.
-            long pixels = (long)w * h;
-            if (w <= 0 || h <= 0 || pixels < 64 || pixels > 4096L * 4096L) return false;
-#else
-            if (fileSize < MinStealthPngBytes || w < MinStealthDimension || h < MinStealthDimension || (long)w * h > 4096L * 4096L) return false;
-#endif
+            if ((!ignoreSizeMin && fileSize < MinStealthPngBytes) || w < MinStealthDimension || h < MinStealthDimension || (long)w * h > 4096L * 4096L) return false;
             return fastAlphaOnly ? (colorType == 6) : (colorType == 6 || colorType == 2);
         }
 

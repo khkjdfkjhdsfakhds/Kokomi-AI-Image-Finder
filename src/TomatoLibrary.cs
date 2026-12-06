@@ -24,8 +24,37 @@ namespace TiefseeFilterApp
         private static Thread _tomatoThread;
         private static int _tomatoVersion;                                     // 发现新的混淆图 / 改了标记时 + 1（/api/scan_status 返回）
         private static int _tomatoFound;
+        private static int _tomatoDone;
+        private static int _tomatoTotal;
+        private static int _tomatoCount;
+        private static volatile bool _tomatoRunning;
+        private const long MinTomatoBytes = 30 * 1024;
         private const int TomatoMinPixels = 200000;                           // 约 450×450
         private static readonly LinkedList<KeyValuePair<string, byte[]>> _tomatoPngCache = new LinkedList<KeyValuePair<string, byte[]>>(); // 最近还原的几张大图
+
+#if MACOS
+        private static readonly HashSet<long> _tomatoTransientSkips = new HashSet<long>();
+        private static System.Threading.Timer _tomatoBgTimer;
+        private static void EnsureTomatoThreadStartedLocked()
+        {
+            if (_tomatoThread == null)
+            {
+                _tomatoThread = new Thread(TomatoLoop) { IsBackground = true, Priority = ThreadPriority.BelowNormal, Name = "TomatoCheck" };
+                _tomatoThread.Start();
+            }
+        }
+        private static void ScheduleTomatoScan(int delayMs)
+        {
+            var old = _tomatoBgTimer;
+            _tomatoBgTimer = new System.Threading.Timer(delegate
+            {
+                if (!_running || _scanning || _reconciling) return;
+                lock (_tomatoLock) { EnsureTomatoThreadStartedLocked(); }
+                _tomatoSignal.Set();
+            }, null, delayMs, System.Threading.Timeout.Infinite);
+            if (old != null) { try { old.Dispose(); } catch { } }
+        }
+#endif
 
         private static string TomatoKey(ImageRecord r) { return PathKey(r.path) + "|" + r.mtime + "|" + r.size; }
 
@@ -72,17 +101,28 @@ namespace TiefseeFilterApp
         private static int TomatoState(ImageRecord r)
         {
             if (r == null || r.origin_tag == "drop" || string.IsNullOrEmpty(r.path)) return -1;
+#if MACOS
+            return SqliteGetTomatoStateMac(r);
+#else
             string k = TomatoKey(r);
             lock (_tomatoLock) { EnsureTomatoIndexLoadedLocked(); bool v; return _tomatoIndex.TryGetValue(k, out v) ? (v ? 1 : 0) : -1; }
+#endif
         }
-        private static bool IsTomatoRecord(ImageRecord r) { return TomatoState(r) == 1; }
+        private static bool IsTomatoRecord(ImageRecord r)
+        {
+#if MACOS
+            if (r == null || r.origin_tag == "drop" || string.IsNullOrEmpty(r.path)) return false;
+            if (r._fileId > 0) return r._isTomato;
+            return SqliteGetTomatoStateMac(r) == 1;
+#else
+            return TomatoState(r) == 1;
+#endif
+        }
 
         private static bool IsTomatoCandidate(ImageRecord r)
         {
             if (r == null || r.source != "none" || r.origin_tag == "drop") return false;
-#if !MACOS
-            if (r.size < 30 * 1024) return false;
-#endif
+            if (r.size < MinTomatoBytes) return false;
             return !r.path.EndsWith(".gif", StringComparison.OrdinalIgnoreCase);
         }
 
@@ -90,6 +130,23 @@ namespace TiefseeFilterApp
         private static void QueueTomatoChecks(List<ImageRecord> recs)
         {
             if (recs == null || recs.Count == 0) return;
+#if MACOS
+            bool any = false;
+            lock (_tomatoLock)
+            {
+                for (int i = recs.Count - 1; i >= 0; i--)
+                {
+                    var r = recs[i];
+                    if (!IsTomatoCandidate(r) || r._isTomato) continue;
+                    string k = TomatoKey(r);
+                    if (_tomatoQueued.Contains(k) || TomatoState(r) != -1) continue;
+                    _tomatoQueue.AddFirst(r); _tomatoQueued.Add(k); any = true;
+                }
+                while (_tomatoQueue.Count > 3000) { var last = _tomatoQueue.Last.Value; _tomatoQueue.RemoveLast(); _tomatoQueued.Remove(TomatoKey(last)); }
+                if (any) EnsureTomatoThreadStartedLocked();
+            }
+            if (any) _tomatoSignal.Set();
+#else
             bool any = false;
             lock (_tomatoLock)
             {
@@ -110,10 +167,82 @@ namespace TiefseeFilterApp
                 }
             }
             if (any) _tomatoSignal.Set();
+#endif
         }
 
         private static void TomatoLoop()
         {
+#if MACOS
+            string skipLib = "";
+            while (_running)
+            {
+                _tomatoSignal.WaitOne(10000);
+                int bgChecked = 0;
+                while (_running)
+                {
+                    ImageRecord r = null;
+                    bool fromQueue = false;
+                    lock (_tomatoLock)
+                    {
+                        if (_tomatoQueue.Count > 0)
+                        {
+                            r = _tomatoQueue.First.Value; _tomatoQueue.RemoveFirst();
+                            _tomatoQueued.Remove(TomatoKey(r));
+                            fromQueue = true;
+                        }
+                    }
+                    if (fromQueue)
+                    {
+                        if (TomatoState(r) != -1) continue;
+                        _tomatoRunning = true;
+                        try { CheckLibraryTomato(r, TomatoKey(r)); }
+                        catch (Exception ex) { LogError("检查小番茄混淆失败 " + r.path, ex); RecordTomatoResultMac(r, false, null); }
+                        continue;
+                    }
+                    if (_scanning || _reconciling || string.IsNullOrEmpty(_currentLibraryKey))
+                    {
+                        _tomatoRunning = false;
+                        break;
+                    }
+                    string curLib = _currentLibraryKey;
+                    if (!string.Equals(curLib, skipLib, StringComparison.Ordinal))
+                    {
+                        _tomatoTransientSkips.Clear();
+                        skipLib = curLib;
+                    }
+                    var batch = SqliteFetchUncheckedTomatoBatchMac(100, _tomatoTransientSkips);
+                    if (batch.Count == 0)
+                    {
+                        _tomatoRunning = false;
+                        break;
+                    }
+                    _tomatoRunning = true;
+                    for (int i = 0; i < batch.Count; i++)
+                    {
+                        if (!_running || _scanning || _reconciling || !string.Equals(curLib, _currentLibraryKey, StringComparison.Ordinal)) break;
+                        bool hasQueued;
+                        lock (_tomatoLock) { hasQueued = _tomatoQueue.Count > 0; }
+                        if (hasQueued) break;
+                        var item = batch[i];
+                        if (TomatoState(item) != -1) continue;
+                        try
+                        {
+                            if (!CheckLibraryTomato(item, TomatoKey(item)) && item._fileId > 0)
+                                _tomatoTransientSkips.Add(item._fileId);
+                        }
+                        catch (Exception ex) { LogError("检查小番茄混淆失败 " + item.path, ex); RecordTomatoResultMac(item, false, null); }
+                        bgChecked++;
+                        if ((bgChecked & 15) == 0) Thread.Sleep(2);
+                    }
+                    if (!_running || _scanning || _reconciling || !string.Equals(curLib, _currentLibraryKey, StringComparison.Ordinal))
+                    {
+                        _tomatoRunning = false;
+                        break;
+                    }
+                }
+                _tomatoRunning = false;
+            }
+#else
             while (_running)
             {
                 _tomatoSignal.WaitOne(10000);
@@ -131,6 +260,7 @@ namespace TiefseeFilterApp
                     catch (Exception ex) { LogError("检查小番茄混淆失败 " + r.path, ex); RecordTomatoResult(k, false); }
                 }
             }
+#endif
         }
 
         private sealed class TomatoCand { public string File; public int W, H; public long Size; public bool Own; }
@@ -212,10 +342,10 @@ namespace TiefseeFilterApp
             return list;
         }
 
-        private static void CheckLibraryTomato(ImageRecord r, string key)
+        private static bool CheckLibraryTomato(ImageRecord r, string key)
         {
             var cands = RankTomatoCandidates(r, false);
-            if (cands == null) return;   // 文件被占用 / 没了：不记结果，下次显示到时再查
+            if (cands == null) return false;   // 文件被占用 / 没了：不记结果，下次显示到时再查
             var triedDims = new HashSet<long>();
             foreach (var c in cands)
             {
@@ -229,9 +359,14 @@ namespace TiefseeFilterApp
                 if (!c.Own) detail += "；用同一张图的另一份「" + Path.GetFileName(c.File) + "」还原（显示的这份被 QQ 缩小过）";
                 FinishTomato(r, key, restored, w, h, alpha, new TomatoSrc { Dir = dir, File = c.Own ? "" : c.File });
                 LogInfo("图库里发现小番茄混淆图：" + r.name + "（" + detail + "）");
-                return;
+                return true;
             }
+#if MACOS
+            RecordTomatoResultMac(r, false, null);
+#else
             RecordTomatoResult(key, false, null);
+#endif
+            return true;
         }
 
         /// <summary>认定是混淆图以后：先把还原后的大图放进内存、缩略图做好（网页刷新时直接就有），再记下结果和来源。</summary>
@@ -250,8 +385,31 @@ namespace TiefseeFilterApp
                 if (thumb != null) SaveThumbAtomic(GetThumbPath(r, "|tomato"), thumb);
             }
             catch (Exception ex) { LogWarn("生成混淆图的还原缩略图失败：" + ex.Message); }
+#if MACOS
+            RecordTomatoResultMac(r, true, src);
+#else
             RecordTomatoResult(key, true, src);
+#endif
         }
+
+#if MACOS
+        private static void RecordTomatoResultMac(ImageRecord r, bool isTomato, TomatoSrc src)
+        {
+            int oldState = SqliteGetTomatoStateMac(r);
+            bool stateChanged = (oldState != (isTomato ? 1 : 0)) || isTomato;
+            SqliteRecordTomatoResultMac(r, isTomato, src != null ? src.Dir : 0, src != null ? src.File : "", stateChanged);
+            string key = TomatoKey(r);
+            lock (_tomatoLock)
+            {
+                if (isTomato && oldState != 1) _tomatoVersion++;
+                else if (!isTomato && oldState == 1) _tomatoVersion++;
+                else if (isTomato) _tomatoVersion++;
+                string line = key + "\t" + (isTomato ? "1" : "0") + (isTomato && src != null ? "\t" + src.Dir + "\t" + (src.File ?? "") : (isTomato ? "" : "\t2"));
+                try { File.AppendAllText(TomatoIndexPath, line + "\r\n", new UTF8Encoding(false)); }
+                catch (Exception ex) { LogWarn("写入小番茄检查记录失败：" + ex.Message); }
+            }
+        }
+#endif
 
         private static void RecordTomatoResult(string key, bool isTomato) { RecordTomatoResult(key, isTomato, null); }
 
@@ -325,6 +483,20 @@ namespace TiefseeFilterApp
                     if (n.Value.Key == key) { _tomatoPngCache.Remove(n); _tomatoPngCache.AddFirst(n); return n.Value.Value; }
             int w = 0, h = 0; bool alpha = false; string why;
             // 记下了来源和方向（v1.4 起的结果、手动解混淆）：直接按它还原
+#if MACOS
+            int tsDir; string tsFile;
+            if (SqliteTryGetTomatoSrcMac(r, out tsDir, out tsFile))
+            {
+                string file = string.IsNullOrEmpty(tsFile) ? r.path : tsFile;
+                int[] spx = File.Exists(file) ? LoadArgbPixels(file, false, out w, out h, out alpha, out why) : null;
+                if (spx != null)
+                {
+                    byte[] spng = EncodeArgbPng(ApplyTomatoDir(spx, w, h, tsDir), w, h, alpha);
+                    RememberTomatoPng(key, spng);
+                    return spng;
+                }
+            }
+#else
             TomatoSrc ts = null;
             lock (_tomatoLock) { EnsureTomatoIndexLoadedLocked(); _tomatoSrc.TryGetValue(key, out ts); }
             if (ts != null)
@@ -339,6 +511,7 @@ namespace TiefseeFilterApp
                 }
                 // 来源文件没了：退回下面按自己的文件重新判断
             }
+#endif
             int[] px = LoadArgbPixels(r.path, false, out w, out h, out alpha, out why);
             if (px == null) return null;
             string detail;
@@ -373,7 +546,11 @@ namespace TiefseeFilterApp
         {
             if (r == null || r.origin_tag == "drop") return new Dictionary<string, object> { { "error", "记录不存在，请刷新后重试" } };
             if (isTomato) return ForceLibraryTomato(r);
+#if MACOS
+            RecordTomatoResultMac(r, false, null);
+#else
             RecordTomatoResult(TomatoKey(r), false, null);
+#endif
             return new Dictionary<string, object> { { "ok", true } };
         }
 

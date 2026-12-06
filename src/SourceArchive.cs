@@ -677,6 +677,9 @@ namespace TiefseeFilterApp
         /// <summary>导入后把档案结果应用到当前已加载的图片并刷新计数。</summary>
         private static int ApplySourceArchiveToLoaded()
         {
+#if MACOS
+            return SqliteRefreshSourceArchiveMac();
+#else
             int changed = 0;
             lock (_stateLock)
             {
@@ -697,6 +700,7 @@ namespace TiefseeFilterApp
                 if (changed > 0) _dataVersion++;
             }
             return changed;
+#endif
         }
 
         // ---------- 筛选辅助 ----------

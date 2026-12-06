@@ -113,6 +113,11 @@ namespace TiefseeFilterApp
                 else
                 {
                     _scanning = true; _reconciling = false; _dedupedCount = 0; _unmatchedAiCount = 0;
+#if MACOS
+                    _currentLibraryKey = "";
+                    _macTransientRecords.Clear();
+                    InvalidateMacRecordCache();
+#endif
                     _records = new List<ImageRecord>();
                     _recordsById = new Dictionary<int, ImageRecord>();
                     _qqCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -225,10 +230,7 @@ namespace TiefseeFilterApp
         {
             try
             {
-                List<ImageRecord> snapshot;
-                lock (_stateLock) { if (token != _scanToken) return; snapshot = new List<ImageRecord>(_records); }
-                ApplySourceArchive(snapshot, true);
-                lock (_stateLock) { if (token != _scanToken) return; RecountStatsLocked(); _dataVersion++; }
+                SqliteRefreshSourceArchiveMac();
                 UpdateImageWatchers(roots, recursive, _config.auto_watch_images);
                 ReconcileRootsMac(token, folder, roots, accounts, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly, false);
             }
@@ -781,31 +783,27 @@ namespace TiefseeFilterApp
             return r;
         }
 
+        private static bool IsPngExtension(string path)
+        {
+            return !string.IsNullOrEmpty(path) && path.EndsWith(".png", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsCacheHitValues(string path, long cachedTicks, long cachedSize, int cachedVer, int cachedModelVer, string cachedSrc, long ticks, long size, int targetCacheVer)
+        {
+            if (cachedTicks != ticks || cachedSize != size) return false;
+            if (!string.Equals(cachedSrc, "none", StringComparison.Ordinal)) return cachedModelVer >= CurrentModelVer;
+            int effectiveTarget = IsPngExtension(path) ? targetCacheVer : CacheVerNoStealth;
+            return cachedVer >= effectiveTarget;
+        }
+
         /// <summary>缓存是否可直接使用（文件未变且解析版本够新）。</summary>
         private static bool IsCacheHit(CacheEntry ce, long ticks, long size, int targetCacheVer)
         {
-            if (ce == null || ce.t != ticks || ce.s != size) return false;
-            return ce.src == "none" ? (ce.v >= targetCacheVer) : (ce.mv >= CurrentModelVer);
+            if (ce == null) return false;
+            return IsCacheHitValues(ce.p, ce.t, ce.s, ce.v, ce.mv, ce.src, ticks, size, targetCacheVer);
         }
 
 #if MACOS
-        private static ImageRecord NewRecordFromCacheEntry(CacheEntry ce)
-        {
-            var r = new ImageRecord
-            {
-                path = ce.p,
-                name = Path.GetFileName(ce.p) ?? "",
-                sender_qq = string.IsNullOrEmpty(ce.qq) ? "" : string.Intern(ce.qq),
-                origin_tag = string.Intern(GetOriginTag(ce.p)),
-                mtime = ce.t,
-                size = ce.s
-            };
-            r.md5 = ExtractNtqqMd5Key(r.path);
-            SetRecordText(r, ce.src, ce.mdl, ce.pr ?? "");
-            r.display_time = ResolveDisplayTime(r);
-            return r;
-        }
-
         private static ImageRecord NewRecordFromDiskEntry(DiskFileEntry df, MetaResult meta, string qq)
         {
             var r = new ImageRecord
@@ -823,154 +821,38 @@ namespace TiefseeFilterApp
             return r;
         }
 
-        private static List<ImageRecord> BuildFinalRecordsMac(
-            List<CacheEntry> entries, List<ImageRecord> extraTransient,
-            List<string> roots, List<AccountDescriptor> accounts,
-            bool dedupeOriThumb, bool aiOnly, bool recursive, out int deduped)
-        {
-            int entryCount = entries != null ? entries.Count : 0;
-            int extraCount = extraTransient != null ? extraTransient.Count : 0;
-            HashSet<string> entryPaths = null;
-            List<ImageRecord> filteredExtra = null;
-            if (extraCount > 0)
-            {
-                if (entryCount > 0)
-                {
-                    entryPaths = new HashSet<string>(entryCount, PathComparer);
-                    for (int i = 0; i < entryCount; i++) entryPaths.Add(entries[i].p);
-                }
-                filteredExtra = new List<ImageRecord>(extraCount);
-                for (int i = 0; i < extraCount; i++)
-                {
-                    var rec = extraTransient[i];
-                    if (rec == null) continue;
-                    if (entryPaths != null && entryPaths.Contains(rec.path)) continue;
-                    filteredExtra.Add(rec);
-                }
-                extraCount = filteredExtra.Count;
-            }
-            var raw = new ImageRecord[entryCount + extraCount];
-            if (entryCount >= 512)
-            {
-                Parallel.ForEach(Partitioner.Create(0, entryCount, 256), range =>
-                {
-                    for (int i = range.Item1; i < range.Item2; i++)
-                    {
-                        var rec = NewRecordFromCacheEntry(entries[i]);
-                        InitRecordAccount(rec, accounts);
-                        raw[i] = rec;
-                    }
-                });
-            }
-            else
-            {
-                for (int i = 0; i < entryCount; i++)
-                {
-                    var rec = NewRecordFromCacheEntry(entries[i]);
-                    InitRecordAccount(rec, accounts);
-                    raw[i] = rec;
-                }
-            }
-            for (int i = 0; i < extraCount; i++)
-            {
-                var rec = filteredExtra[i];
-                InitRecordAccount(rec, accounts);
-                raw[entryCount + i] = rec;
-            }
-
-            deduped = 0;
-            List<ImageRecord> finalList;
-            if (dedupeOriThumb) finalList = DeduplicateImageRecords(raw, out deduped);
-            else
-            {
-                finalList = new List<ImageRecord>(raw.Length);
-                for (int i = 0; i < raw.Length; i++) if (raw[i] != null) finalList.Add(raw[i]);
-            }
-            if (aiOnly)
-                finalList = finalList.Where(r => r != null && !string.Equals(r.source, "none", StringComparison.Ordinal)).ToList();
-            if (aiOnly && dedupeOriThumb && accounts != null && accounts.Count > 1)
-                SqlitePopulateCrossAccountTagsMac(finalList, accounts, recursive);
-            ApplyQqMapSubset(roots, finalList);
-            ApplySourceArchive(finalList, true);
-            return finalList;
-        }
-
-        private static void AssignOrReuseRecordIdsLocked(List<ImageRecord> finalList, Dictionary<int, ImageRecord> byId, bool reuseExisting, bool dedupeOriThumb)
-        {
-            var usedIds = new HashSet<int>(finalList.Count);
-            foreach (var r in finalList)
-            {
-                ImageRecord existing = null;
-                if (reuseExisting)
-                {
-                    if (_recByPath.TryGetValue(r.path, out var byPath) && usedIds.Add(byPath.id))
-                        existing = byPath;
-                    else if (dedupeOriThumb && !string.IsNullOrEmpty(r.md5) && _recByMd5.TryGetValue(r.md5, out var byMd5) && usedIds.Add(byMd5.id))
-                        existing = byMd5;
-                }
-                if (existing != null)
-                {
-                    r.id = existing.id;
-                    if (existing.mtime == r.mtime && existing.size == r.size)
-                    {
-                        r.anim = existing.anim;
-                        r.simP = existing.simP;
-                        r.simD = existing.simD;
-                        r.simHashed = existing.simHashed;
-                        r.simFailed = existing.simFailed;
-                    }
-                }
-                else
-                {
-                    int newId;
-                    do { newId = Interlocked.Increment(ref _nextRecordId); } while (!usedIds.Add(newId));
-                    r.id = newId;
-                }
-                byId[r.id] = r;
-            }
-        }
-
         private static void RunSnapshotOrScanMac(int token, string folder, List<string> roots, List<AccountDescriptor> accounts, bool recursive, bool enableStealth, bool fastAlphaOnly, bool dedupeOriThumb, bool aiOnly)
         {
             try
             {
                 var sw = Stopwatch.StartNew();
-                if (!SqliteTryLoadSnapshotForRoots(roots, recursive, aiOnly, out var entries))
+                if (!SqliteTryLoadLibrarySnapshotMac(roots, accounts, recursive, dedupeOriThumb, out int resultCount, out int totalFiles, out int deduped))
                 {
                     RunScanMac(token, folder, roots, accounts, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly);
                     return;
                 }
                 if (token != _scanToken) return;
 
-                var finalList = BuildFinalRecordsMac(entries, null, roots, accounts, dedupeOriThumb, aiOnly, recursive, out int deduped);
-                var byId = new Dictionary<int, ImageRecord>(finalList.Count);
                 lock (_stateLock)
                 {
                     if (token != _scanToken) return;
-                    AssignOrReuseRecordIdsLocked(finalList, byId, false, dedupeOriThumb);
-                    _records = finalList; _recordsById = byId; _dedupedCount = deduped;
-                    RebuildRecordIndexLocked();
-                    RecountStatsLocked();
-                    _total = _done = finalList.Count;
+                    _records.Clear();
+                    _recordsById.Clear();
+                    _dedupedCount = deduped;
+                    _total = _done = totalFiles > 0 ? totalFiles : resultCount;
                     _scanning = false; _reconciling = true; _dataVersion++;
                 }
-                entries = null;
                 LogInfo(string.Format("快速载入缓存快照 {0}：结果 {1} 张，耗时 {2} ms，开始后台对账",
-                    folder, finalList.Count, sw.ElapsedMilliseconds));
+                    folder, resultCount, sw.ElapsedMilliseconds));
                 UpdateImageWatchers(roots, recursive, _config.auto_watch_images);
+                ScheduleAnimIndex(500);
+                ScheduleTomatoScan(1000);
                 ReconcileRootsMac(token, folder, roots, accounts, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly, false);
             }
             catch (Exception ex)
             {
                 LogError("载入缓存快照失败 " + folder, ex);
-                lock (_stateLock)
-                {
-                    if (token == _scanToken)
-                    {
-                        _scanning = false; _reconciling = false;
-                        _scanError = "扫描失败：" + ex.Message; _dataVersion++;
-                    }
-                }
+                RunScanMac(token, folder, roots, accounts, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly);
             }
         }
 
@@ -1072,7 +954,7 @@ namespace TiefseeFilterApp
                             totalFiles += res.Files.Count;
                             batchResults.Add((dirs[start + j].FullPath, dirs[start + j].IsLeaf, res.Completed, res.Files));
                         }
-                        SqliteDiffDirectoryBatch(batchResults, targetCacheVer, CurrentModelVer, aiOnly,
+                        SqliteDiffDirectoryBatch(batchResults, targetCacheVer, CurrentModelVer,
                             toParse, oldAiHits, deletedPaths, nonLeafSeen, incompleteDirs, ref anyVisibleDelta, ref cacheHits);
                     }
                     batchResults.Clear();
@@ -1088,7 +970,7 @@ namespace TiefseeFilterApp
                     if (!(rootFiles == 0 && rootPermissionDenied))
                     {
                         if (recursive)
-                            SqliteCollectDeletedRecursivePaths(root, existingDirs, nonLeafDirs, nonLeafSeen, incompleteDirs, failedDirPrefixes, aiOnly, deletedPaths, ref anyVisibleDelta);
+                            SqliteCollectDeletedRecursivePaths(root, existingDirs, nonLeafDirs, nonLeafSeen, incompleteDirs, failedDirPrefixes, deletedPaths, ref anyVisibleDelta);
                         if (!rootAnyIncomplete)
                             scannedRoots.Add(root);
                     }
@@ -1166,18 +1048,12 @@ namespace TiefseeFilterApp
                             {
                                 vanishedPaths.Add(df.FullPath);
                                 Interlocked.Increment(ref vanishedCount);
-                                if (oldCe != null && (!aiOnly || oldCe.src != "none"))
-                                    Interlocked.Exchange(ref vanishedVisible, 1);
+                                Interlocked.Exchange(ref vanishedVisible, 1);
                             }
                             else
                             {
                                 Interlocked.Increment(ref readFailed);
-                                if (oldCe != null)
-                                {
-                                    if (!aiOnly || oldCe.src != "none")
-                                        transientReadFailed.Add(NewRecordFromCacheEntry(oldCe));
-                                }
-                                else if (!aiOnly)
+                                if (oldCe == null && !SqliteTryGetEntry(df.FullPath, out _))
                                 {
                                     transientReadFailed.Add(NewRecordFromDiskEntry(df, meta, ResolveSenderQq(df.FullPath, meta.Chunks, null)));
                                 }
@@ -1194,7 +1070,7 @@ namespace TiefseeFilterApp
                         }
 
                         string qq = ResolveSenderQq(df.FullPath, meta.Chunks, null);
-                        if (!aiOnly || meta.Source != "none") Interlocked.Increment(ref parsedVisibleCount);
+                        Interlocked.Increment(ref parsedVisibleCount);
                         var ce = new CacheEntry
                         {
                             p = df.FullPath, t = df.Ticks, s = df.Size,
@@ -1210,14 +1086,14 @@ namespace TiefseeFilterApp
                                 pendingCheckpoint.Clear();
                             }
                         }
-                        if (toFlush != null) SqliteUpsertEntries(toFlush);
+                        if (toFlush != null) SqliteUpsertEntries(toFlush, accounts);
                         if (isInitialScan) Interlocked.Increment(ref _done);
                     });
                 }
 
                 List<CacheEntry> leftover = null;
                 lock (ckLock) { if (pendingCheckpoint.Count > 0) { leftover = new List<CacheEntry>(pendingCheckpoint); pendingCheckpoint.Clear(); } }
-                if (leftover != null) SqliteUpsertEntries(leftover);
+                if (leftover != null) SqliteUpsertEntries(leftover, accounts);
                 if (token != _scanToken) return;
                 if (!vanishedPaths.IsEmpty)
                 {
@@ -1234,29 +1110,40 @@ namespace TiefseeFilterApp
                 int deduped = 0;
                 if (needRebuild)
                 {
-                    var entries = SqliteQueryEntriesForRoots(roots, recursive, aiOnly);
-                    var finalList = BuildFinalRecordsMac(entries, transientReadFailed.IsEmpty ? null : transientReadFailed.ToList(), roots, accounts, dedupeOriThumb, aiOnly, recursive, out deduped);
-                    var byId = new Dictionary<int, ImageRecord>(finalList.Count);
+                    var transList = transientReadFailed.IsEmpty ? new List<ImageRecord>() : transientReadFailed.ToList();
+                    foreach (var tr in transList)
+                    {
+                        InitRecordAccount(tr, accounts);
+                        tr.id = Interlocked.Increment(ref _nextRecordId);
+                    }
                     lock (_stateLock)
                     {
                         if (token != _scanToken) return;
-                        AssignOrReuseRecordIdsLocked(finalList, byId, !isInitialScan, dedupeOriThumb);
-                        _records = finalList; _recordsById = byId; _dedupedCount = deduped;
-                        RebuildRecordIndexLocked();
-                        RecountStatsLocked();
+                        _macTransientRecords.Clear();
+                        _macTransientRecords.AddRange(transList);
+                    }
+                    SqliteRebuildAndActivateLibraryMac(roots, accounts, recursive, dedupeOriThumb, out resultCount, out deduped);
+                    lock (_stateLock)
+                    {
+                        if (token != _scanToken) return;
+                        _records.Clear();
+                        _recordsById.Clear();
                         _total = _done = totalFiles;
                         _scanning = false; _reconciling = false; _dataVersion++;
                     }
-                    resultCount = finalList.Count;
                 }
                 else
                 {
+                    if (string.IsNullOrEmpty(_currentLibraryKey))
+                        SqliteTryLoadLibrarySnapshotMac(roots, accounts, recursive, dedupeOriThumb, out resultCount, out _, out deduped);
+                    else
+                        resultCount = _stats != null && _stats.TryGetValue("all", out int curAll) ? curAll : 0;
                     lock (_stateLock)
                     {
                         if (token != _scanToken) return;
                         _total = _done = totalFiles;
                         _reconciling = false;
-                        resultCount = _records.Count;
+                        resultCount = _stats != null && _stats.TryGetValue("all", out int curAll2) ? curAll2 : resultCount;
                     }
                 }
 
@@ -1266,7 +1153,8 @@ namespace TiefseeFilterApp
                 ScheduleCompactingGc(totalFiles);
                 LogInfo(string.Format("{0} {1}：文件 {2}，缓存命中 {3}，新解析 {4}，移除 {5}，去重合并 {6}，结果 {7} 张，耗时 {8:F1} 秒（其中枚举 {9} ms），回收前托管内存 {10} MB",
                     isInitialScan ? "扫描完成" : "后台对账完成", folder, totalFiles, cacheHits, toParseCount, deletedCount, deduped, resultCount, secs, enumMs, liveMb));
-                ScheduleAnimIndex(isInitialScan ? 5000 : 3000);
+                ScheduleAnimIndex(isInitialScan ? 500 : 300);
+                ScheduleTomatoScan(isInitialScan ? 1000 : 500);
                 ScheduleSimIndex(15000);
             }
             catch (Exception ex)

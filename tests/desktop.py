@@ -24,13 +24,13 @@ def test(binary):
         image.save(original, lossless=True)
         alpha = stealth(image, True)
         disguised = library / "隐写.jpg"
-        alpha.save(disguised, format="PNG")
+        alpha.save(disguised, format="PNG", compress_level=0)
         disguised_gif = library / "假装动图.jpg"
         g1 = Image.new("RGB", (64, 64), (240, 50, 50))
         g2 = Image.new("RGB", (64, 64), (50, 50, 240))
         g1.save(disguised_gif, format="GIF", save_all=True, append_images=[g2], duration=100, loop=0)
         scrambled = home / "scrambled.png"
-        scramble_square(alpha).save(scrambled)
+        scramble_square(alpha).save(scrambled, compress_level=0)
         board = "com.kokomi.verify." + uuid.uuid4().hex
         readback = home / "read-pasteboard"
         swift = Path(__file__).with_name("PasteboardRead.swift")

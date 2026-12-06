@@ -267,6 +267,8 @@ namespace TiefseeFilterApp
             {
                 if (onlyIds != null && !onlyIds.Contains(r.id)) continue;
                 if (normSrc == "anim") { if (!IsAnimRecord(r)) continue; }       // 动图（GIF / WebP，按文件内容识别）
+                else if (normSrc == "ai") { if (r.source == "none" && !IsTomatoRecord(r) && !IsAnimRecord(r)) continue; }
+                else if (normSrc == "tomato") { if (!(r.source == "none" && IsTomatoRecord(r))) continue; }
                 else if (normSrc == "meta") { if (r.source == "none") continue; }      // 有元数据 = 除「无数据」以外的全部（v2.1）
                 else if (normSrc != "all" && r.source != normSrc) continue;
                 if (origin == "ori" && r.origin_tag != "ori") continue;
@@ -383,21 +385,24 @@ namespace TiefseeFilterApp
                 var times = GetStarTimesSnapshot(true); // 含这次运行里刚取消的星标：只看星标时取消了也留在原来的位置
                 Func<ImageRecord, long> st = r => { long v; return times.TryGetValue(StarKeyOf(r), out v) ? v : long.MinValue; };
                 return sort == "star_new"
-                    ? list.OrderByDescending(st).ThenByDescending(DisplayTimeOf).ToList()
-                    : list.OrderBy(r => st(r) == long.MinValue ? 1 : 0).ThenBy(st).ThenByDescending(DisplayTimeOf).ToList();
+                    ? list.OrderByDescending(st).ThenByDescending(DisplayTimeOf).ThenByDescending(r => r.id).ToList()
+                    : list.OrderBy(r => st(r) == long.MinValue ? 1 : 0).ThenBy(st).ThenByDescending(DisplayTimeOf).ThenByDescending(r => r.id).ToList();
             }
             switch (sort ?? "new")
             {
-                case "old": return list.OrderBy(DisplayTimeOf).ToList();
-                case "size_desc": return list.OrderByDescending(r => r.size).ThenByDescending(DisplayTimeOf).ToList();
-                case "size_asc": return list.OrderBy(r => r.size).ThenByDescending(DisplayTimeOf).ToList();
-                default: return list.OrderByDescending(DisplayTimeOf).ToList(); // 稳定排序，新图在前
+                case "old": return list.OrderBy(DisplayTimeOf).ThenBy(r => r.id).ToList();
+                case "size_desc": return list.OrderByDescending(r => r.size).ThenByDescending(DisplayTimeOf).ThenByDescending(r => r.id).ToList();
+                case "size_asc": return list.OrderBy(r => r.size).ThenByDescending(DisplayTimeOf).ThenByDescending(r => r.id).ToList();
+                default: return list.OrderByDescending(DisplayTimeOf).ThenByDescending(r => r.id).ToList(); // 稳定排序，新图在前
             }
         }
 
         /// <summary>多选优先：ids 非空时返回选中的记录（按当前筛选排序在前，其余选中项随后）；否则返回筛选结果。</summary>
         private static List<ImageRecord> ResolveTargetRecords(FilterSpec spec, List<int> ids)
         {
+#if MACOS
+            return ResolveTargetRecordsMac(spec, ids);
+#else
             var filtered = FilterMatchedRecords(spec);
             if (ids == null || ids.Count == 0) return filtered;
             var want = new HashSet<int>(ids);
@@ -410,10 +415,14 @@ namespace TiefseeFilterApp
                 res.AddRange(SortRecords(extra, spec.sort));
             }
             return res;
+#endif
         }
 
         private static Dictionary<string, object> QueryRecords(FilterSpec spec, int page, int pageSize, string jumpDate, int jumpId)
         {
+#if MACOS
+            return QueryRecordsMac(spec, page, pageSize, jumpDate, jumpId);
+#else
             pageSize = ClampPageSize(pageSize);
             List<ImageRecord> matched;
             Dictionary<ImageRecord, int> simDist = null; ImageRecord simTarget = null, simTargetHit = null; int simHashed = 0, simAll = 0, simRemoved = 0;
@@ -497,6 +506,7 @@ namespace TiefseeFilterApp
                     { "done", simHashed }, { "total", simAll }, { "running", _simRunning }, { "enabled", _config.sim_index }
                 };
             return res;
+#endif
         }
 
         /// <summary>列表里一张图的 JSON（调用方需持有 _srcLock 并已 EnsureSourcesLoadedLocked）。拖入查看的临时记录也用它。</summary>
@@ -624,6 +634,9 @@ namespace TiefseeFilterApp
         /// <summary>模型名按张数倒序统计 + Ori/Thumb/其他目录计数（供前端下拉框）。</summary>
         private static Dictionary<string, object> GetFacets()
         {
+#if MACOS
+            return GetFacetsMac();
+#else
             List<ImageRecord> snapshot;
             lock (_stateLock) { snapshot = new List<ImageRecord>(_records); }
             var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -671,6 +684,7 @@ namespace TiefseeFilterApp
                 { "subdirs", GetSubdirFacets(snapshot) },
                 { "origins", new Dictionary<string, object> { { "ori", ori }, { "thumb", thumb }, { "other", other } } }
             };
+#endif
         }
 
         private static Dictionary<string, object> GetAccountFacets(List<ImageRecord> snapshot)
@@ -802,8 +816,14 @@ namespace TiefseeFilterApp
 
         private static ImageRecord GetRecordById(int id)
         {
+#if MACOS
+            ImageRecord direct = GetDropRecord(id) ?? GetForeignRecord(id);
+            if (direct != null) return direct;
+            return GetLibraryRecordByIdMac(id);
+#else
             lock (_stateLock) { ImageRecord rec; if (_recordsById.TryGetValue(id, out rec)) return rec; }
             return GetDropRecord(id) ?? GetForeignRecord(id); // 拖进网页查看的临时图片（DropInspect.cs）/ 找相似图时其它图库里的图（SimGlobal.cs）
+#endif
         }
     }
 }

@@ -344,10 +344,10 @@ namespace TiefseeFilterApp
                 lock (_stateLock)
                 {
                     if (_scanning || _reconciling || (_currentRoots.Count == 0 && string.IsNullOrEmpty(_currentFolder))) return;
-                    recs = new List<ImageRecord>(_records);
                     curRoots = _currentRoots.Count > 0 ? new List<string>(_currentRoots) : new List<string> { _currentFolder };
                     curRecursive = _currentRecursive;
                 }
+                recs = SqliteLoadCurrentLibrarySimItemsMac(out var _);
                 var sw = Stopwatch.StartNew();
                 var wantMd5s = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var r in recs)
@@ -356,6 +356,34 @@ namespace TiefseeFilterApp
                     if (!string.IsNullOrEmpty(m)) wantMd5s.Add(m.ToLowerInvariant());
                 }
                 var smallest = SqliteSmallestPathByMd5(curRoots, curRecursive, wantMd5s);
+                var todo = new List<ImageRecord>();
+                bool needSimTsv = _simIndex != null;
+                if (!needSimTsv)
+                {
+                    for (int ri = 0; ri < recs.Count; ri++)
+                    {
+                        var rr = recs[ri];
+                        if (!rr.simHashed && !rr.simFailed) { needSimTsv = true; break; }
+                    }
+                }
+                if (needSimTsv)
+                {
+                    lock (_simLock)
+                    {
+                        EnsureSimIndexLoadedLocked();
+                        foreach (var r in recs)
+                        {
+                            if (r.simHashed || r.simFailed) continue;
+                            SimHashVal h;
+                            if (_simIndex.TryGetValue(SimKey(r), out h))
+                            {
+                                if (h.Ok) { r.simP = h.P; r.simD = h.D; r.simHashed = true; } else r.simFailed = true;
+                                SqliteRecordSimHashMac(r._fileId, r.path, r.mtime, r.size, r.md5, h.Ok, h.P, h.D);
+                            }
+                            else todo.Add(r);
+                        }
+                    }
+                }
 #else
                 List<string> known;
                 lock (_stateLock)
@@ -380,7 +408,6 @@ namespace TiefseeFilterApp
                         if (!smallest.TryGetValue(m, out cur) || sz < cur.Value) smallest[m] = new KeyValuePair<string, long>(p, sz);
                     }
                 }
-#endif
                 var todo = new List<ImageRecord>();
                 lock (_simLock)
                 {
@@ -392,6 +419,7 @@ namespace TiefseeFilterApp
                         else todo.Add(r);
                     }
                 }
+#endif
                 _simTotal = recs.Count; _simDone = recs.Count - todo.Count;
                 _simRunning = true;
                 try
@@ -409,6 +437,9 @@ namespace TiefseeFilterApp
                         }, i => SimKey(todo[i]), (i, ok, ph, dh) =>
                         {
                             var r = todo[i];
+#if MACOS
+                            SqliteRecordSimHashMac(r._fileId, r.path, r.mtime, r.size, r.md5, ok, ph, dh);
+#endif
                             if (ok) { r.simP = ph; r.simD = dh; r.simHashed = true; } else r.simFailed = true;
                             Interlocked.Increment(ref _simDone);
                         });
@@ -459,7 +490,7 @@ namespace TiefseeFilterApp
                     while (true)
                     {
                         if (my != _simToken || !_running) return;
-                        bool scanning; lock (_stateLock) { scanning = _scanning; }
+                        bool scanning; lock (_stateLock) { scanning = _scanning || _reconciling; }
                         if (scanning) return; // 扫描开始了：先停，扫完会重新安排
                         int i = Interlocked.Increment(ref next);
                         if (i >= count) return;
@@ -504,7 +535,13 @@ namespace TiefseeFilterApp
             ulong p, d;
             if (!ComputeSimHash(bytes, out p, out d)) return false;
             r.simP = p; r.simD = d; r.simHashed = true;
-            if (r.origin_tag != "drop") SimRemember(SimKey(r), true, p, d);
+            if (r.origin_tag != "drop")
+            {
+                SimRemember(SimKey(r), true, p, d);
+#if MACOS
+                SqliteRecordSimHashMac(r._fileId, r.path, r.mtime, r.size, r.md5, true, p, d);
+#endif
+            }
             return true;
         }
 
@@ -515,18 +552,34 @@ namespace TiefseeFilterApp
             hashedCount = 0; totalCount = 0;
             if (target == null || q == null) return res;
             List<ImageRecord> recs;
+#if MACOS
+            recs = SqliteLoadCurrentLibrarySimItemsMac(out _);
+            lock (_stateLock)
+            {
+                foreach (var tr in _macTransientRecords) recs.Add(tr);
+            }
+#else
             lock (_stateLock) { recs = new List<ImageRecord>(_records); }
+#endif
             var dd = new Dictionary<ImageRecord, int>();
             totalCount = recs.Count;
             // 刚启动 / 刚扫完时后台还没把文件里存的指纹挂到记录上：这里先挂一遍（只查还没有的，越往后越少）
-            lock (_simLock)
+            bool hasUnresolved = false;
+            for (int ri = 0; ri < recs.Count; ri++)
             {
-                EnsureSimIndexLoadedLocked();
-                foreach (var r in recs)
+                if (!recs[ri].simHashed && !recs[ri].simFailed) { hasUnresolved = true; break; }
+            }
+            if (hasUnresolved)
+            {
+                lock (_simLock)
                 {
-                    if (r.simHashed || r.simFailed) continue;
-                    SimHashVal h;
-                    if (_simIndex.TryGetValue(SimKey(r), out h)) { if (h.Ok) { r.simP = h.P; r.simD = h.D; r.simHashed = true; } else r.simFailed = true; }
+                    EnsureSimIndexLoadedLocked();
+                    foreach (var r in recs)
+                    {
+                        if (r.simHashed || r.simFailed) continue;
+                        SimHashVal h;
+                        if (_simIndex.TryGetValue(SimKey(r), out h)) { if (h.Ok) { r.simP = h.P; r.simD = h.D; r.simHashed = true; } else r.simFailed = true; }
+                    }
                 }
             }
             foreach (var r in recs)
@@ -534,15 +587,16 @@ namespace TiefseeFilterApp
                 if (!r.simHashed) { if (r.simFailed) hashedCount++; continue; } // 读不出来的图也算「已检查」
                 hashedCount++;
                 int dh = 0;
-                int dp = ReferenceEquals(r, target) ? 0 : q.Distance(r.simP, r.simD, out dh);
+                bool isSelf = r.id == target.id;
+                int dp = isSelf ? 0 : q.Distance(r.simP, r.simD, out dh);
                 if (dp < 0) continue;
-                if (!ReferenceEquals(r, target) && !File.Exists(r.path)) continue; // 文件已经不在了（下次扫描 / 新图监控会同步）
+                if (!isSelf && !File.Exists(r.path)) continue; // 文件已经不在了（下次扫描 / 新图监控会同步）
                 res.Add(new KeyValuePair<ImageRecord, int>(r, dp)); dd[r] = dh;
             }
             res.Sort((a, b) =>
             {
-                if (ReferenceEquals(a.Key, target)) return -1;
-                if (ReferenceEquals(b.Key, target)) return 1;
+                if (a.Key.id == target.id) return -1;
+                if (b.Key.id == target.id) return 1;
                 int c = a.Value.CompareTo(b.Value);
                 if (c != 0) return c;
                 c = dd[a.Key].CompareTo(dd[b.Key]);
