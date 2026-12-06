@@ -968,6 +968,134 @@ internal static partial class Program
         return id > 0 ? GetLibraryRecordByIdMac(id) : null;
     }
 
+    private static Dictionary<string, int> GetFavCountsMac()
+    {
+        var res = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        List<QqFavorite> favSnap;
+        List<ImageRecord> transSnap;
+        string libKey;
+        lock (_stateLock)
+        {
+            libKey = _currentLibraryKey ?? "";
+            if (_config.fav_qqs == null || _config.fav_qqs.Count == 0) return res;
+            favSnap = new List<QqFavorite>(_config.fav_qqs);
+            transSnap = new List<ImageRecord>(_macTransientRecords);
+        }
+
+        var idSets = new Dictionary<string, HashSet<int>>(StringComparer.OrdinalIgnoreCase);
+        var numericToKeys = new Dictionary<long, List<string>>();
+        var favKeys = new List<string>(favSnap.Count);
+        foreach (var f in favSnap)
+        {
+            if (f == null || string.IsNullOrEmpty(f.qq)) continue;
+            if (!idSets.ContainsKey(f.qq))
+            {
+                idSets[f.qq] = new HashSet<int>();
+                favKeys.Add(f.qq);
+                res[f.qq] = 0;
+                if (long.TryParse(f.qq, out long nq) && nq > 0)
+                {
+                    if (!numericToKeys.TryGetValue(nq, out var list)) numericToKeys[nq] = list = new List<string>(1);
+                    list.Add(f.qq);
+                }
+            }
+        }
+        if (favKeys.Count == 0) return res;
+
+        if (!string.IsNullOrEmpty(libKey))
+        {
+            var favNums = numericToKeys.Keys.ToList();
+            lock (_cacheFileLock)
+            {
+                IntPtr db = EnsureCacheDbOpenedLocked();
+                SqliteEnsureSourcesSyncedLocked(db, out _);
+
+                const int chunk = 400;
+                for (int off = 0; off < favKeys.Count; off += chunk)
+                {
+                    int n = Math.Min(chunk, favKeys.Count - off);
+                    var marks = new List<string>(n);
+                    for (int i = 0; i < n; i++) marks.Add("?" + (i + 2) + " COLLATE NOCASE");
+                    using var stmt = new SqliteStmtScope(db,
+                        $"SELECT li.id, li.sender_qq FROM library_image li WHERE li.library_key = ?1 AND li.sender_qq IN ({string.Join(",", marks)});");
+                    SqliteNative.BindText(stmt.Stmt, 1, libKey);
+                    for (int i = 0; i < n; i++) SqliteNative.BindText(stmt.Stmt, i + 2, favKeys[off + i]);
+                    while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                    {
+                        int id = SqliteNative.ColumnInt(stmt.Stmt, 0);
+                        string sqq = SqliteNative.ColText(stmt.Stmt, 1);
+                        if (idSets.TryGetValue(sqq, out var set)) set.Add(id);
+                    }
+                }
+
+                for (int off = 0; off < favNums.Count; off += chunk)
+                {
+                    int n = Math.Min(chunk, favNums.Count - off);
+                    var marks = new List<string>(n);
+                    for (int i = 0; i < n; i++) marks.Add("?" + (i + 2));
+                    string numIn = string.Join(",", marks);
+
+                    using (var stmt = new SqliteStmtScope(db,
+                        $"SELECT DISTINCT li.id, s.qq FROM library_image li JOIN source_sighting s ON s.md5 = li.qq_media_key WHERE li.library_key = ?1 AND li.qq_media_key != '' AND s.kind IN ('d','f') AND s.qq IN ({numIn});"))
+                    {
+                        SqliteNative.BindText(stmt.Stmt, 1, libKey);
+                        for (int i = 0; i < n; i++) SqliteNative.BindInt64(stmt.Stmt, i + 2, favNums[off + i]);
+                        while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                        {
+                            int id = SqliteNative.ColumnInt(stmt.Stmt, 0);
+                            long sqq = SqliteNative.ColumnInt64(stmt.Stmt, 1);
+                            if (numericToKeys.TryGetValue(sqq, out var keys))
+                                foreach (string k in keys) idSets[k].Add(id);
+                        }
+                    }
+
+                    using (var stmt = new SqliteStmtScope(db,
+                        $"SELECT li.id, li.rep_size, li.rep_path, s.qq, s.file_size, s.file_ext FROM library_image li JOIN source_sighting s ON s.md5 = li.content_md5 WHERE li.library_key = ?1 AND li.qq_media_key = '' AND li.content_md5 != '' AND s.kind IN ('d','f') AND s.qq IN ({numIn});"))
+                    {
+                        SqliteNative.BindText(stmt.Stmt, 1, libKey);
+                        for (int i = 0; i < n; i++) SqliteNative.BindInt64(stmt.Stmt, i + 2, favNums[off + i]);
+                        while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                        {
+                            int id = SqliteNative.ColumnInt(stmt.Stmt, 0);
+                            long repSize = SqliteNative.ColumnInt64(stmt.Stmt, 1);
+                            string repPath = SqliteNative.ColText(stmt.Stmt, 2);
+                            long sqq = SqliteNative.ColumnInt64(stmt.Stmt, 3);
+                            var s = new Sighting { FileSize = SqliteNative.ColumnInt64(stmt.Stmt, 4), FileExt = SqliteNative.ColText(stmt.Stmt, 5) };
+                            if (!IsContentMd5SightingMatch(s, repSize, repPath)) continue;
+                            if (numericToKeys.TryGetValue(sqq, out var keys))
+                                foreach (string k in keys) idSets[k].Add(id);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (transSnap.Count > 0)
+        {
+            var transMd5s = CollectRecordMd5Keys(transSnap);
+            if (transMd5s.Count > 0)
+            {
+                var fetched = SqliteQuerySourcesForMd5sMac(transMd5s, out int archGen, out bool srcFailed);
+                lock (_srcLock) { MergeFetchedSourcesIntoMemLocked(fetched, transMd5s, archGen, false, srcFailed); }
+            }
+            lock (_srcLock)
+            {
+                foreach (var tr in transSnap)
+                {
+                    if (tr == null) continue;
+                    foreach (string fq in favKeys)
+                    {
+                        var single = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { fq };
+                        if (RecordMatchesSenderQqLocked(tr, single)) idSets[fq].Add(tr.id);
+                    }
+                }
+            }
+        }
+
+        foreach (string fq in favKeys) res[fq] = idSets[fq].Count;
+        return res;
+    }
+
     // ---------- Query & Filtering ----------
     private sealed class SqlBindParam
     {
@@ -1013,7 +1141,7 @@ internal static partial class Program
         public bool NeedStarSort => Sort == "star_new" || Sort == "star_old";
         public bool NeedCSharpVerify => HasTextFilter || HasGroupFilter || NeedStarFilter || NeedStarSort
             || FamilyPrefix != null || Subdir == "." || (OnlyIds != null && OnlyIds.Count > 500)
-            || FavOnly || QqTargets.Count > 500;
+            || FavOnly || QqTargets.Count > 0;
     }
 
     private static PreparedQueryContext PrepareQueryContextMac(FilterSpec spec)
@@ -1067,6 +1195,9 @@ internal static partial class Program
             if (!PureQqRe.IsMatch(tok)) lock (_srcLock) { EnsureDirectoriesLoadedLocked(); foreach (string q in FindQqByNameLocked(tok)) ctx.QqTargets.Add(q); }
         }
 
+        if ((ctx.FavOnly && ctx.FavSet.Count > 500) || ctx.QqTargets.Count > 500)
+            EnsureLibrarySourcesLoadedMac();
+
         if (!string.IsNullOrEmpty(spec.group))
         {
             if (spec.group == "unknown") { ctx.GroupFilter = -1; ctx.HasGroupFilter = true; }
@@ -1115,6 +1246,35 @@ internal static partial class Program
     {
         for (int i = 0; i < s.Length; i++) if (s[i] > 127) return true;
         return false;
+    }
+
+    private static void AddSenderFilterSqlClause(HashSet<string> targets, List<string> clauses, List<SqlBindParam> parms)
+    {
+        if (targets == null || targets.Count == 0 || targets.Count > 500) return;
+        var strMarks = new List<string>(targets.Count);
+        var numMarks = new List<string>(targets.Count);
+        foreach (string q in targets)
+        {
+            parms.Add(SqlBindParam.Str(q));
+            strMarks.Add("?" + parms.Count + " COLLATE NOCASE");
+            if (long.TryParse(q, out long nq) && nq > 0)
+            {
+                parms.Add(SqlBindParam.Num(nq));
+                numMarks.Add("?" + parms.Count);
+            }
+        }
+        string senderClause = "li.sender_qq IN (" + string.Join(",", strMarks) + ")";
+        if (numMarks.Count > 0)
+        {
+            string numIn = string.Join(",", numMarks);
+            clauses.Add($@"({senderClause}
+                OR (li.qq_media_key != '' AND EXISTS (SELECT 1 FROM source_sighting s WHERE s.md5 = li.qq_media_key AND s.kind IN ('d','f') AND s.qq IN ({numIn})))
+                OR (li.qq_media_key = '' AND li.content_md5 != '' AND EXISTS (SELECT 1 FROM source_sighting s WHERE s.md5 = li.content_md5 AND s.kind IN ('d','f') AND s.qq IN ({numIn}))))");
+        }
+        else
+        {
+            clauses.Add(senderClause);
+        }
     }
 
     private static string BuildWhereClause(PreparedQueryContext ctx, List<SqlBindParam> parms, out bool impossible)
@@ -1207,17 +1367,13 @@ internal static partial class Program
         if (ctx.FromTicks >= 0) { parms.Add(SqlBindParam.Num(ctx.FromTicks)); clauses.Add($"li.display_time >= ?{parms.Count}"); }
         if (ctx.ToTicks >= 0) { parms.Add(SqlBindParam.Num(ctx.ToTicks)); clauses.Add($"li.display_time < ?{parms.Count}"); }
 
-        if (ctx.FavOnly && ctx.FavSet.Count == 0) { impossible = true; return ""; }
-        if (ctx.QqTargets.Count > 0 && ctx.QqTargets.Count <= 500 && !ctx.FavOnly)
+        if (ctx.FavOnly)
         {
-            var marks = new List<string>(ctx.QqTargets.Count);
-            foreach (string q in ctx.QqTargets)
-            {
-                parms.Add(SqlBindParam.Str(q));
-                marks.Add("?" + parms.Count + " COLLATE NOCASE");
-            }
-            clauses.Add("li.sender_qq IN (" + string.Join(",", marks) + ")");
+            if (ctx.FavSet.Count == 0) { impossible = true; return ""; }
+            AddSenderFilterSqlClause(ctx.FavSet, clauses, parms);
         }
+        if (ctx.QqTargets.Count > 0)
+            AddSenderFilterSqlClause(ctx.QqTargets, clauses, parms);
 
         if (ctx.HasGroupFilter)
         {
@@ -1308,8 +1464,22 @@ internal static partial class Program
         if (ctx.OnlyIds != null && !ctx.OnlyIds.Contains(id)) return false;
         if (ctx.SubRoot != null && ctx.Subdir == "." && !InSubdir(repPath, ctx.SubRoot, ".")) return false;
         if (ctx.FamilyPrefix != null && !FamilyInGroup(family, ctx.FamilyPrefix)) return false;
-        if (ctx.FavOnly && (string.IsNullOrEmpty(senderQq) || !ctx.FavSet.Contains(senderQq))) return false;
-        if (ctx.QqTargets.Count > 0 && (string.IsNullOrEmpty(senderQq) || !ctx.QqTargets.Contains(senderQq))) return false;
+        if (ctx.FavOnly || ctx.QqTargets.Count > 0)
+        {
+            var candRec = new ImageRecord
+            {
+                md5 = qqMediaKey,
+                content_md5 = contentMd5,
+                size = repSize,
+                path = repPath,
+                sender_qq = senderQq
+            };
+            lock (_srcLock)
+            {
+                if (ctx.FavOnly && !RecordMatchesSenderQqLocked(candRec, ctx.FavSet)) return false;
+                if (ctx.QqTargets.Count > 0 && !RecordMatchesSenderQqLocked(candRec, ctx.QqTargets)) return false;
+            }
+        }
         if (ctx.HasGroupFilter)
         {
             lock (_srcLock)
@@ -1394,7 +1564,7 @@ internal static partial class Program
         List<ImageRecord> trans;
         lock (_stateLock) { trans = new List<ImageRecord>(_macTransientRecords); }
         if (trans.Count == 0) return trans;
-        if (!string.IsNullOrEmpty(spec.group))
+        if (!string.IsNullOrEmpty(spec.group) || spec.fav_only || !string.IsNullOrEmpty(spec.qq))
         {
             var md5s = new List<string>();
             foreach (var r in trans)
@@ -1476,6 +1646,9 @@ internal static partial class Program
                 }
                 else
                 {
+                    if (ctx.FavOnly || ctx.QqTargets.Count > 0)
+                        SqliteEnsureSourcesSyncedLocked(db, out _);
+
                     var starTimes = ctx.NeedStarSort ? GetStarTimesSnapshot(true) : null;
                     var matchedIds = new List<(int Id, long DisplayTime, long Size, long StarTime)>();
                     string joinSql = ctx.NeedPayloadJoin ? "LEFT JOIN file_payload fp ON fp.file_id = li.rep_file_id" : "";
@@ -1484,16 +1657,21 @@ internal static partial class Program
                           + (ctx.NeedPayloadJoin ? ", COALESCE(fp.prompt_lower, ''), COALESCE(fp.neg_start, -1)" : "")
                         : "li.id, li.display_time, li.rep_size";
 
-                    using (var stmt = new SqliteStmtScope(db, $"SELECT {selectCols} FROM library_image li {joinSql} WHERE {whereSql} {orderSql};"))
+                    bool needCandPrefetch = ctx.NeedCSharpVerify && (ctx.FavOnly || ctx.QqTargets.Count > 0) &&
+                        !((ctx.FavOnly && ctx.FavSet.Count > 500) || ctx.QqTargets.Count > 500);
+
+                    if (needCandPrefetch)
                     {
-                        BindParams(stmt.Stmt, parms);
-                        while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                        var cands = new List<(int Id, long Dt, long Sz, string Path, string Qmk, string Cmd5, string Sqq, string Fam, string Mdl, string PrLow, int NegStart)>();
+                        var candMd5s = new List<string>();
+                        using (var stmt = new SqliteStmtScope(db, $"SELECT {selectCols} FROM library_image li {joinSql} WHERE {whereSql} {orderSql};"))
                         {
-                            int id = SqliteNative.ColumnInt(stmt.Stmt, 0);
-                            long dt = SqliteNative.ColumnInt64(stmt.Stmt, 1);
-                            long sz = SqliteNative.ColumnInt64(stmt.Stmt, 2);
-                            if (ctx.NeedCSharpVerify)
+                            BindParams(stmt.Stmt, parms);
+                            while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
                             {
+                                int id = SqliteNative.ColumnInt(stmt.Stmt, 0);
+                                long dt = SqliteNative.ColumnInt64(stmt.Stmt, 1);
+                                long sz = SqliteNative.ColumnInt64(stmt.Stmt, 2);
                                 string rPath = SqliteNative.ColText(stmt.Stmt, 3);
                                 string qqmk = SqliteNative.ColText(stmt.Stmt, 4);
                                 string cmd5 = SqliteNative.ColText(stmt.Stmt, 5);
@@ -1502,15 +1680,55 @@ internal static partial class Program
                                 string mdl = SqliteNative.ColText(stmt.Stmt, 8);
                                 string prLow = ctx.NeedPayloadJoin ? SqliteNative.ColText(stmt.Stmt, 9) : "";
                                 int negStart = ctx.NeedPayloadJoin ? SqliteNative.ColumnInt(stmt.Stmt, 10) : -1;
-                                if (!VerifyCandidateRow(ctx, id, rPath, sz, qqmk, cmd5, sqq, fam, LowerShared(mdl), prLow, negStart))
-                                    continue;
-                                long stVal = long.MinValue;
-                                if (starTimes != null && TryGetStarTimeMatch(starTimes, qqmk, cmd5, rPath, out long foundSt)) stVal = foundSt;
-                                matchedIds.Add((id, dt, sz, stVal));
+                                if (qqmk.Length == 32) candMd5s.Add(qqmk);
+                                else if (cmd5.Length == 32) candMd5s.Add(cmd5);
+                                cands.Add((id, dt, sz, rPath, qqmk, cmd5, sqq, fam, LowerShared(mdl), prLow, negStart));
                             }
-                            else
+                        }
+                        if (candMd5s.Count > 0)
+                        {
+                            var fetchedCands = SqliteQuerySourcesForMd5sLocked(db, candMd5s, out int cArchGen, out bool cSrcFailed);
+                            lock (_srcLock) { MergeFetchedSourcesIntoMemLocked(fetchedCands, candMd5s, cArchGen, false, cSrcFailed); }
+                        }
+                        foreach (var c in cands)
+                        {
+                            if (!VerifyCandidateRow(ctx, c.Id, c.Path, c.Sz, c.Qmk, c.Cmd5, c.Sqq, c.Fam, c.Mdl, c.PrLow, c.NegStart))
+                                continue;
+                            long stVal = long.MinValue;
+                            if (starTimes != null && TryGetStarTimeMatch(starTimes, c.Qmk, c.Cmd5, c.Path, out long foundSt)) stVal = foundSt;
+                            matchedIds.Add((c.Id, c.Dt, c.Sz, stVal));
+                        }
+                    }
+                    else
+                    {
+                        using (var stmt = new SqliteStmtScope(db, $"SELECT {selectCols} FROM library_image li {joinSql} WHERE {whereSql} {orderSql};"))
+                        {
+                            BindParams(stmt.Stmt, parms);
+                            while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
                             {
-                                matchedIds.Add((id, dt, sz, long.MinValue));
+                                int id = SqliteNative.ColumnInt(stmt.Stmt, 0);
+                                long dt = SqliteNative.ColumnInt64(stmt.Stmt, 1);
+                                long sz = SqliteNative.ColumnInt64(stmt.Stmt, 2);
+                                if (ctx.NeedCSharpVerify)
+                                {
+                                    string rPath = SqliteNative.ColText(stmt.Stmt, 3);
+                                    string qqmk = SqliteNative.ColText(stmt.Stmt, 4);
+                                    string cmd5 = SqliteNative.ColText(stmt.Stmt, 5);
+                                    string sqq = SqliteNative.ColText(stmt.Stmt, 6);
+                                    string fam = SqliteNative.ColText(stmt.Stmt, 7);
+                                    string mdl = SqliteNative.ColText(stmt.Stmt, 8);
+                                    string prLow = ctx.NeedPayloadJoin ? SqliteNative.ColText(stmt.Stmt, 9) : "";
+                                    int negStart = ctx.NeedPayloadJoin ? SqliteNative.ColumnInt(stmt.Stmt, 10) : -1;
+                                    if (!VerifyCandidateRow(ctx, id, rPath, sz, qqmk, cmd5, sqq, fam, LowerShared(mdl), prLow, negStart))
+                                        continue;
+                                    long stVal = long.MinValue;
+                                    if (starTimes != null && TryGetStarTimeMatch(starTimes, qqmk, cmd5, rPath, out long foundSt)) stVal = foundSt;
+                                    matchedIds.Add((id, dt, sz, stVal));
+                                }
+                                else
+                                {
+                                    matchedIds.Add((id, dt, sz, long.MinValue));
+                                }
                             }
                         }
                     }

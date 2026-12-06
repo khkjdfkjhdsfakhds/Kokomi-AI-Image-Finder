@@ -1323,6 +1323,145 @@ def test_reconcile_10k_benchmark(binary):
         print(f"PASS 10k synthetic reconcile benchmark (steady: {steady_metrics}; delta_100d_100u_100a: {delta_metrics}; 0 ERRORs)")
 
 
+def test_12digit_and_all_appearances_sender_fav_consistency(binary):
+    import hashlib
+    qq1 = "910000000001"
+    qq2 = "920000000002"
+    qq3 = "930000000003"
+    qq4 = "940000000004"
+    qq5 = "950000000005"
+    qq6 = "960000000006"
+    grp12 = "980000000001"
+
+    md5_main = "f1000000000000000000000000000001"
+
+    with tempfile.TemporaryDirectory(prefix="kokomi-t6-s3-") as tmp:
+        home = Path(tmp).resolve()
+        pic = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_t6/nt_data/Pic/2026-06/Ori"
+        file_ori = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_t6/nt_data/File/Ori"
+        prefix_dir = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_t6/nt_data/Pic/2026-06/Thumb"
+        pic.mkdir(parents=True)
+        file_ori.mkdir(parents=True)
+        prefix_dir.mkdir(parents=True)
+
+        png(pic / f"{md5_main}.png", {"Software": "NovelAI", "Description": "s3-main"})
+        file_img = file_ori / "shared_doc_photo.png"
+        png(file_img, {"Software": "NovelAI", "Description": "s3-file-match"})
+        file_cmd5 = hashlib.md5(file_img.read_bytes()).hexdigest().lower()
+        file_wrong_sz = file_ori / "shared_doc_photo_mismatch.png"
+        # Different file size with same name/ext shouldn't match file_cmd5 unless md5 matches
+        png(file_wrong_sz, {"Software": "NovelAI", "Description": "s3-file-wrong-size-padding-" + ("z" * 100)})
+
+        png(prefix_dir / f"{qq5}_direct_prefix.png", {"Software": "NovelAI", "Description": "s3-12d-prefix"})
+        png(prefix_dir / "legacy_12d.png", {"Software": "NovelAI", "Description": "s3-12d-legacy"})
+
+        exports = home / "exports"
+        exports.mkdir()
+        t_base = 1770200000
+        exp_file = exports / f"group_G12_{grp12}_20261112_140000.json"
+        exp_file.write_text(json.dumps({
+            "chatInfo": {"type": "group", "peerUid": grp12, "name": "Group12Digit", "selfUin": qq1},
+            "messages": [
+                {
+                    "id": "m1", "timestamp": t_base + 100,
+                    "sender": {"uin": qq1, "nickname": "NickOne"},
+                    "content": {"elements": [{"type": "image", "data": {"md5": md5_main, "filename": md5_main + ".png"}}]},
+                },
+                {
+                    "id": "m2", "timestamp": t_base + 200,
+                    "sender": {"uin": qq2, "nickname": "NickTwo"},
+                    "content": {"elements": [
+                        {"type": "image", "data": {"md5": md5_main, "filename": md5_main + ".png"}},
+                        {"type": "file", "data": {"filename": "shared_doc_photo.png", "md5": file_cmd5, "fileSize": file_img.stat().st_size}},
+                    ]},
+                },
+                {
+                    "id": "m3", "timestamp": t_base + 300,
+                    "sender": {"uin": qq3, "nickname": "NickThree"},
+                    "content": {"elements": [
+                        {"type": "forward", "data": {"messages": [
+                            {
+                                "id": "m3-in", "timestamp": t_base + 250,
+                                "sender": {"uin": qq3, "nickname": "NickThree"},
+                                "content": {"elements": [
+                                    {"type": "image", "data": {"md5": md5_main, "filename": md5_main + ".png"}},
+                                    {"type": "file", "data": {"filename": "shared_doc_photo.png", "md5": file_cmd5, "fileSize": file_img.stat().st_size}},
+                                ]},
+                            }
+                        ]}},
+                    ]},
+                },
+                {
+                    "id": "m4", "timestamp": t_base + 400,
+                    "sender": {"uin": qq1, "nickname": "NickOne"},
+                    "content": {"elements": [
+                        {"type": "reply", "data": {
+                            "senderUin": qq4, "senderName": "QuoteOnlyFour", "timestamp": t_base + 350,
+                            "previewElements": [{"type": "image", "data": {"md5": md5_main, "filename": md5_main + ".png"}}],
+                        }},
+                    ]},
+                },
+            ],
+        }), encoding="utf-8")
+        old_t = time.time() - 10
+        os.utime(exp_file, (old_t, old_t))
+
+        data = home / "state"
+        data.mkdir()
+        (data / "qq_map.json").write_bytes(b"\xef\xbb\xbf" + json.dumps({"legacy_12d": int(qq6)}).encode("utf-8"))
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "ai_only": False, "sim_index": False,
+        }), encoding="utf-8")
+
+        with backend(binary, home, data) as (_, url, _):
+            assert request(url, "/api/scan", {
+                "folder": str(pic.parents[2]), "kind": "qq_single", "recursive": True, "ai_only": False,
+            })["ok"]
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and not st["scanning"], seconds=15)
+
+            assert request(url, "/api/qce/config", {
+                "export_dir": str(exports), "groups": [grp12], "auto_sync_qce": False,
+            })["ok"]
+            cfg_saved = json.loads((data / "tiefsee_filter_config.json").read_text(encoding="utf-8-sig"))
+            assert grp12 in cfg_saved["qce_export_groups"], cfg_saved
+
+            sync_res = request(url, "/api/sync_qce_now", {})
+            assert sync_res.get("ok") and sync_res.get("files") == 1, sync_res
+
+            # 12-digit QQ queries: primary QQ1, non-primary direct QQ2, forward QQ3, quote-only QQ4, prefix QQ5, legacy numeric QQ6
+            assert set(query(url, qq=qq1)) == {f"{md5_main}.png"}
+            assert set(query(url, qq=qq2)) == {f"{md5_main}.png", "shared_doc_photo.png"}
+            assert set(query(url, qq=qq3)) == {f"{md5_main}.png", "shared_doc_photo.png"}
+            assert set(query(url, qq=qq4)) == set()
+            assert set(query(url, qq=qq5)) == {f"{qq5}_direct_prefix.png"}
+            assert set(query(url, qq=qq6)) == {"legacy_12d.png"}
+            assert set(query(url, qq="NickTwo")) == {f"{md5_main}.png", "shared_doc_photo.png"}
+            assert set(query(url, group=grp12)) == {f"{md5_main}.png", "shared_doc_photo.png"}
+
+            # fav_counts consistency across /api/save_favs, /api/config, /api/scan_status, /api/query qq=, and /api/query fav_only
+            all_favs = [{"qq": q, "note": ""} for q in (qq1, qq2, qq3, qq4, qq5, qq6)]
+            save_res = request(url, "/api/save_favs", {"fav_qqs": all_favs})
+            assert save_res["ok"], save_res
+            cfg_counts = request(url, "/api/config")["fav_counts"]
+            st_counts = request(url, "/api/scan_status")["fav_counts"]
+            assert save_res["fav_counts"] == cfg_counts == st_counts, (save_res["fav_counts"], cfg_counts, st_counts)
+            expected_counts = {qq1: 1, qq2: 2, qq3: 2, qq4: 0, qq5: 1, qq6: 1}
+            for q, exp_cnt in expected_counts.items():
+                assert cfg_counts.get(q) == exp_cnt, (q, cfg_counts, exp_cnt)
+                assert request(url, "/api/query", {"qq": q, "source": "all"})["total"] == exp_cnt, q
+
+            for q, exp_cnt in expected_counts.items():
+                assert request(url, "/api/save_favs", {"fav_qqs": [{"qq": q, "note": ""}]})["fav_counts"][q] == exp_cnt
+                fav_res = request(url, "/api/query", {"fav_only": True, "source": "all"})
+                assert fav_res["total"] == exp_cnt, (q, fav_res)
+
+        log_text = (data / "运行日志.log").read_text(encoding="utf-8-sig")
+        assert grp12 not in log_text, "12-digit group ID leaked into log!"
+        for q in (qq1, qq2, qq3, qq4, qq5, qq6):
+            assert q not in log_text, f"12-digit QQ {q} leaked into log!"
+        print("PASS Slice 3 12-digit QQ/group IDs, all-appearances sender filter ('d'/'f' vs 'q'), fav_counts == fav_only == qq, and log redaction")
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     only = sys.argv[2:]
@@ -1334,6 +1473,8 @@ if __name__ == "__main__":
         test_virtual_multi_delete_and_lock_safety(binary)
     elif only == ["--t5-slice1"]:
         test_reconcile_subphase_profiling_and_accuracy(binary)
+    elif only == ["--t6-slice3"]:
+        test_12digit_and_all_appearances_sender_fav_consistency(binary)
     elif only == ["--fix-transient"]:
         test_transient_records_respect_all_filters(binary)
     elif only == ["--fix-delete"]:
@@ -1353,3 +1494,4 @@ if __name__ == "__main__":
         test_transient_records_respect_all_filters(binary)
         test_reconcile_subphase_profiling_and_accuracy(binary)
         test_reconcile_10k_benchmark(binary)
+        test_12digit_and_all_appearances_sender_fav_consistency(binary)

@@ -1406,7 +1406,7 @@ async function persistFavs() {
   return true;
 }
 
-const QQ_RE = /^[1-9]\d{4,10}$/;
+const QQ_RE = /^[1-9]\d{4,11}$/;
 async function addFavPrompt() {
   let defaultQq = '';
   const inp = $('qqInput').value.trim();
@@ -1414,7 +1414,7 @@ async function addFavPrompt() {
   else if (selectedItem && selectedItem.sender_qq) defaultQq = selectedItem.sender_qq;
   const nameOf = qq => { const ex = findFav(qq); return ex ? (ex.note || '') : (selectedItem && selectedItem.sender_qq === qq ? (selectedItem.sender_name || '') : ''); };
   const v = await uiForm('收藏 QQ', '收藏后会出现在收藏栏里，点一下就能只看这个人发的图。', [
-    { id: 'qq', label: 'QQ 号', value: defaultQq, digits: true, required: true, check: s => QQ_RE.test(s) ? '' : 'QQ 号是 5~11 位数字' },
+    { id: 'qq', label: 'QQ 号', value: defaultQq, digits: true, required: true, check: s => QQ_RE.test(s) ? '' : 'QQ 号是 5–12 位数字' },
     { id: 'note', label: '备注名（默认是群名片 / 昵称；留空则只显示 QQ 号）', value: nameOf(defaultQq), maxlength: 40 }
   ], '收藏');
   if (!v) return;

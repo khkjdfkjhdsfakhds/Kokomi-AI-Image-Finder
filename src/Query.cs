@@ -270,6 +270,23 @@ namespace TiefseeFilterApp
                 lock (_srcLock) { EnsureDirectoriesLoadedLocked(); foreach (var r in snapshot) if (ImageSeenInGroupForRecordLocked(r.md5, r.content_md5, r.size, r.path, groupFilter)) inGroup.Add(r); }
                 snapshot = inGroup;
             }
+            if (spec.fav_only || qqTargets.Count > 0)
+            {
+                if (spec.fav_only && favSet.Count == 0) return new List<ImageRecord>();
+                var senderMatched = new List<ImageRecord>();
+                var reqMd5s = CollectRecordMd5Keys(snapshot);
+                lock (_srcLock)
+                {
+                    EnsureSourcesForMd5sLocked(reqMd5s, false);
+                    foreach (var r in snapshot)
+                    {
+                        if (spec.fav_only && !RecordMatchesSenderQqLocked(r, favSet)) continue;
+                        if (qqTargets.Count > 0 && !RecordMatchesSenderQqLocked(r, qqTargets)) continue;
+                        senderMatched.Add(r);
+                    }
+                }
+                snapshot = senderMatched;
+            }
             var matched = new List<ImageRecord>();
             foreach (var r in snapshot)
             {
@@ -299,8 +316,6 @@ namespace TiefseeFilterApp
                 if (fromTicks >= 0 && displayTicks < fromTicks) continue;
                 if (toTicks >= 0 && displayTicks >= toTicks) continue;
                 if (stars != null && !IsRecordStarred(r, stars) && (keepIds == null || !keepIds.Contains(r.id))) continue;
-                if (spec.fav_only && (string.IsNullOrEmpty(r.sender_qq) || !favSet.Contains(r.sender_qq))) continue;
-                if (qqTargets.Count > 0 && (string.IsNullOrEmpty(r.sender_qq) || !qqTargets.Contains(r.sender_qq))) continue;
                 if (hasTextFilter)
                 {
                     int from, to;

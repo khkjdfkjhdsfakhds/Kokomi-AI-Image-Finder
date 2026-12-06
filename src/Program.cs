@@ -59,10 +59,10 @@ namespace TiefseeFilterApp
         private static readonly HashSet<string> ImageExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".png", ".jpg", ".jpeg", ".webp", ".jfif", ".gif" };
         private static readonly HashSet<string> ExportExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".json", ".jsonl", ".html", ".htm", ".txt", ".csv" };
 
-        private static readonly Regex QqExplicitRe = new Regex(@"(?:qq[_\-]?|[\[\(])([1-9]\d{4,10})(?:[\]\)_\-\.])", RegexOptions.Compiled | RegexOptions.IgnoreCase);
-        private static readonly Regex QqPrefixRe = new Regex(@"^([1-9]\d{4,10})[_\-\s]", RegexOptions.Compiled);
+        private static readonly Regex QqExplicitRe = new Regex(@"(?:qq[_\-]?|[\[\(])([1-9]\d{4,11})(?:[\]\)_\-\.])", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex QqPrefixRe = new Regex(@"^([1-9]\d{4,11})[_\-\s]", RegexOptions.Compiled);
         private static readonly Regex Date8Re = new Regex(@"^(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$", RegexOptions.Compiled);
-        private static readonly Regex PureQqRe = new Regex(@"^[1-9]\d{4,10}$", RegexOptions.Compiled);
+        private static readonly Regex PureQqRe = new Regex(@"^[1-9]\d{4,11}$", RegexOptions.Compiled);
         private static readonly Regex CtrlCharsRe = new Regex(@"[\x00-\x08\x0b\x0c\x0e-\x1f]+", RegexOptions.Compiled);
         private static readonly Regex Hex32Re = new Regex(@"(?<![0-9a-fA-F])([0-9a-fA-F]{32})(?![0-9a-fA-F])", RegexOptions.Compiled);
         private static readonly Regex LeadingHex32Re = new Regex(@"^([0-9a-fA-F]{32})(?:$|[^0-9a-fA-F])", RegexOptions.Compiled);
@@ -70,9 +70,9 @@ namespace TiefseeFilterApp
         private static readonly Regex ImgFileRe = new Regex(@"([A-Za-z0-9_\-\{\}\.\u4e00-\u9fa5]+\.(?:png|jpg|jpeg|webp|gif|image))", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex CqImgRe = new Regex(@"\[CQ:image,[^\]]*?(?:file|url)=([^,\]\s]+)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex HtmlImgSrcRe = new Regex(@"<img[^>]+src=[""']([^""']+)[""']", RegexOptions.Compiled | RegexOptions.IgnoreCase);
-        private static readonly Regex TxtHeaderQqRe = new Regex(@"\d{4}[-/]\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?.*?[\(\<（]([1-9]\d{4,10})(?:@qq\.com)?[\)\>）]", RegexOptions.Compiled | RegexOptions.IgnoreCase);
-        private static readonly Regex KeyQqRe = new Regex(@"(?:senderUin|sender_uin|sender_qq|user_id|fromUin|data-qq|data-uin|uin|qq)[""'\s:=]+([1-9]\d{4,10})\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
-        private static readonly Regex ParenQqRe = new Regex(@"[\(\<（]([1-9]\d{4,10})(?:@qq\.com)?[\)\>）]", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex TxtHeaderQqRe = new Regex(@"\d{4}[-/]\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?.*?[\(\<（]([1-9]\d{4,11})(?:@qq\.com)?[\)\>）]", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex KeyQqRe = new Regex(@"(?:senderUin|sender_uin|sender_qq|user_id|fromUin|data-qq|data-uin|uin|qq)[""'\s:=]+([1-9]\d{4,11})\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex ParenQqRe = new Regex(@"[\(\<（]([1-9]\d{4,11})(?:@qq\.com)?[\)\>）]", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         // 元数据文本可能很长且不规整：这几条正则都带匹配超时（审查 S10），调用处捕获 RegexMatchTimeoutException
         private static readonly Regex A1111ModelRe = new Regex(@"(?:^|[,\r\n])[ \t]*Model[ \t]*:[ \t]*([^,\r\n]+)", RegexOptions.Compiled | RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(500));
         private static readonly Regex JsonModelNameRe = new Regex(@"""model_name""\s*:\s*""([^""]+)""", RegexOptions.Compiled | RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(500));
@@ -599,19 +599,33 @@ namespace TiefseeFilterApp
 
         private static Dictionary<string, int> GetFavCounts()
         {
+#if MACOS
+            return GetFavCountsMac();
+#else
             var res = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            List<QqFavorite> favSnap;
+            List<ImageRecord> recSnap;
             lock (_stateLock)
             {
-                if (_config.fav_qqs == null) return res;
-                foreach (var f in _config.fav_qqs)
-                {
-                    if (f == null || string.IsNullOrEmpty(f.qq)) continue;
-                    int c;
-                    _qqCounts.TryGetValue(f.qq, out c);
-                    res[f.qq] = c;
-                }
+                if (_config.fav_qqs == null || _config.fav_qqs.Count == 0) return res;
+                favSnap = new List<QqFavorite>(_config.fav_qqs);
+                recSnap = new List<ImageRecord>(_records);
+            }
+            var favSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var f in favSnap)
+            {
+                if (f == null || string.IsNullOrEmpty(f.qq)) continue;
+                if (favSet.Add(f.qq)) res[f.qq] = 0;
+            }
+            if (favSet.Count == 0 || recSnap.Count == 0) return res;
+            var md5s = CollectRecordMd5Keys(recSnap);
+            lock (_srcLock)
+            {
+                EnsureSourcesForMd5sLocked(md5s, false);
+                foreach (var r in recSnap) AccumulateRecordFavMatchesLocked(r, favSet, res);
             }
             return res;
+#endif
         }
     }
 }

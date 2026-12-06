@@ -21,146 +21,149 @@ namespace TiefseeFilterApp
     {
         private static void ParseQqJsonExport(string filePath, Dictionary<string, string> extracted)
         {
-            // Parse a bounded ordinary JSON document first. Compact QCE exports keep all messages on one line.
+#if MACOS
+            ParseMacQceJsonStream(filePath, extracted);
+#else
             var info = new FileInfo(filePath);
+            if (!info.Exists || info.Length <= 0) throw new InvalidDataException("空的 JSON 导出文件");
             if (info.Length <= 25 * 1024 * 1024)
             {
-                object document = null;
-                try { document = NewJson().DeserializeObject(ReadFileAutoEncoding(filePath)); }
-                catch { }
-                if (document != null)
+                object document = NewJson().DeserializeObject(ReadFileAutoEncoding(filePath));
+                var wrapper = document as IDictionary<string, object>;
+                var arr = document as IList;
+                bool structured = arr != null || (wrapper != null && (wrapper.ContainsKey("chatInfo") || wrapper.ContainsKey("messages") || wrapper.ContainsKey("sender") || wrapper.ContainsKey("content") || wrapper.ContainsKey("elements") || wrapper.ContainsKey("resources")));
+                if (!structured) throw new InvalidDataException("未识别到有效的 QCE JSON 结构");
+                var source = BeginSourceImport(filePath);
+                ImportQceJson(source, document);
+                CommitSourceImport(source, filePath, extracted);
+                return;
+            }
+            if (!ParseQqJsonByLines(filePath, extracted))
+                throw new InvalidDataException("大文件不是逐行 JSON 格式，且不支持非流式解析");
+#endif
+        }
+
+        private static void ParseQqBundleExport(string bundleDir, Dictionary<string, string> extracted)
+        {
+#if MACOS
+            ParseMacQceBundleStream(bundleDir, extracted);
+#else
+            string manifestPath = Path.Combine(bundleDir, "manifest.json");
+            if (!File.Exists(manifestPath)) throw new FileNotFoundException("导出包缺少 manifest.json", manifestPath);
+            var manifest = NewJson().DeserializeObject(ReadFileAutoEncoding(manifestPath)) as IDictionary<string, object>;
+            if (manifest == null) throw new InvalidDataException("manifest.json 格式无效");
+            var chatInfo = JGet(manifest, "chatInfo") as IDictionary<string, object>;
+            var chunksObj = JGet(manifest, "chunks") as IList;
+            if (chatInfo == null && chunksObj == null) throw new InvalidDataException("manifest.json 缺少 chatInfo 或 chunks");
+            var source = BeginSourceImport(bundleDir);
+            if (chatInfo != null) SourceImportChatInfo(source, chatInfo);
+            SourceImportSetSelfUin(source, FirstNonEmpty(JStr(manifest, "selfUin"), JStr(manifest, "self_uin"), JStr(manifest, "account")));
+            var chunkFiles = new List<string>();
+            if (chunksObj != null)
+            {
+                foreach (object item in chunksObj)
                 {
-                    var source = BeginSourceImport(filePath);
-                    WalkQqJson(document, "", extracted);
-                    ImportQceJson(source, document);
-                    CommitSourceImport(source, filePath);
-                    return;
+                    string rel = item as string;
+                    if (string.IsNullOrEmpty(rel))
+                    {
+                        var dict = item as IDictionary<string, object>;
+                        if (dict != null) rel = FirstNonEmpty(JStr(dict, "path"), JStr(dict, "file"), JStr(dict, "filename"), JStr(dict, "fileName"), JStr(dict, "name"));
+                    }
+                    if (string.IsNullOrEmpty(rel)) throw new InvalidDataException("manifest chunks 包含空路径");
+                    string normRel = rel.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
+                    if (Path.IsPathRooted(normRel)) throw new InvalidDataException("manifest 分片路径不能为绝对路径");
+                    string cand = Path.GetFullPath(Path.Combine(bundleDir, normRel));
+                    if (!File.Exists(cand) && normRel.IndexOf(Path.DirectorySeparatorChar) < 0)
+                    {
+                        string subCand = Path.GetFullPath(Path.Combine(bundleDir, "chunks", normRel));
+                        if (File.Exists(subCand)) cand = subCand;
+                    }
+                    if (!File.Exists(cand)) throw new FileNotFoundException("缺失分片文件：" + rel, cand);
+                    chunkFiles.Add(cand);
                 }
             }
-            if (!ParseQqJsonByLines(filePath, extracted)) ParseQqTextOrHtmlExport(filePath, extracted);
+            else
+            {
+                string chunksDir = Path.Combine(bundleDir, "chunks");
+                if (!Directory.Exists(chunksDir)) throw new DirectoryNotFoundException("导出包缺少 chunks 目录");
+                foreach (string f in Directory.GetFiles(chunksDir, "*.jsonl")) chunkFiles.Add(f);
+                chunkFiles.Sort(StringComparer.OrdinalIgnoreCase);
+            }
+            foreach (string cf in chunkFiles)
+                ParseQqJsonlIntoImport(cf, source, true);
+            CommitSourceImport(source, bundleDir, extracted);
+#endif
         }
 
         private static void ImportQceJson(SourceImport source, object document)
         {
             var wrapper = document as IDictionary<string, object>;
             SourceImportChatInfo(source, JGet(wrapper, "chatInfo") as IDictionary<string, object>);
+            SourceImportSetSelfUin(source, FirstNonEmpty(JStr(wrapper, "selfUin"), JStr(wrapper, "self_uin"), JStr(wrapper, "account")));
             var messages = document as IList ?? JGet(wrapper, "messages") as IList;
             if (messages != null)
             {
                 foreach (object message in messages) SourceImportMessage(source, message as IDictionary<string, object>, 0, null, 0);
             }
-            else SourceImportMessage(source, wrapper, 0, null, 0);
+            else if (wrapper != null && (wrapper.ContainsKey("sender") || wrapper.ContainsKey("content") || wrapper.ContainsKey("elements") || wrapper.ContainsKey("resources")))
+            {
+                SourceImportMessage(source, wrapper, 0, null, 0);
+            }
+        }
+
+        private static bool ParseQqJsonlIntoImport(string filePath, SourceImport src, bool allowEmptyFile)
+        {
+            var jss = NewJson();
+            int parsed = 0;
+            bool hasChatInfo = false;
+            using (var sr = OpenReaderAutoEncoding(filePath))
+            {
+                string line;
+                while ((line = sr.ReadLine()) != null)
+                {
+                    string t = line.Trim().TrimStart('\uFEFF');
+                    if (t.Length == 0) continue;
+                    if (t.StartsWith("\"chatInfo\"", StringComparison.Ordinal))
+                    {
+                        int brace = t.IndexOf('{');
+                        if (brace <= 0) throw new InvalidDataException("无效的 chatInfo 行");
+                        SourceImportChatInfo(src, jss.DeserializeObject(t.Substring(brace)) as IDictionary<string, object>);
+                        hasChatInfo = true;
+                        continue;
+                    }
+                    if (t.EndsWith(",")) t = t.Substring(0, t.Length - 1).TrimEnd();
+                    if (t.Length < 2 || t[0] != '{' || t[t.Length - 1] != '}')
+                        throw new InvalidDataException("无效的 JSONL 行");
+                    object obj = jss.DeserializeObject(t);
+                    var dict = obj as IDictionary<string, object>;
+                    if (dict == null) throw new InvalidDataException("JSONL 行必须是 JSON 对象");
+                    if (dict.ContainsKey("chatInfo")) hasChatInfo = true;
+                    ImportQceJson(src, obj);
+                    parsed++;
+                }
+            }
+            if (!allowEmptyFile && parsed == 0 && !hasChatInfo)
+                throw new InvalidDataException("JSONL 文件没有有效的 QCE 记录");
+            return parsed > 0 || hasChatInfo;
         }
 
         /// <summary>逐行解析「一行一个 JSON 对象」的导出文件（行尾逗号会被忽略）。返回是否至少解析出一行。</summary>
         private static bool ParseQqJsonByLines(string filePath, Dictionary<string, string> extracted)
         {
-            var jss = NewJson();
-            int parsed = 0, failed = 0;
             var src = BeginSourceImport(filePath);
-            using (var sr = OpenReaderAutoEncoding(filePath))
-            {
-                string line;
-                while ((line = sr.ReadLine()) != null)
-                {
-                    string t = line.Trim();
-                    if (t.EndsWith(",")) t = t.Substring(0, t.Length - 1).TrimEnd();
-                    if (t.StartsWith("\"chatInfo\"", StringComparison.Ordinal))
-                    {
-                        int brace = t.IndexOf('{');
-                        if (brace > 0) { try { SourceImportChatInfo(src, jss.DeserializeObject(t.Substring(brace)) as IDictionary<string, object>); } catch { } }
-                        continue;
-                    }
-                    if (t.Length < 2 || t[0] != '{' || t[t.Length - 1] != '}') continue;
-                    parsed++;
-                    if (!LineMayContainImageKey(t)) continue;
-                    try
-                    {
-                        object obj = jss.DeserializeObject(t);
-                        WalkQqJson(obj, "", extracted);
-                        ImportQceJson(src, obj);
-                    }
-                    catch { failed++; parsed--; }
-                }
-            }
-            if (parsed > 0)
-            {
-                LogInfo("QQ 导出逐行解析 " + QceLogFile(filePath) + "：" + parsed + " 条消息" + (failed > 0 ? "，失败 " + failed : ""));
-                CommitSourceImport(src, filePath);
-            }
-            return parsed > 0;
+            bool ok = ParseQqJsonlIntoImport(filePath, src, false);
+            if (ok) CommitSourceImport(src, filePath, extracted);
+            return ok;
         }
 
         private static void ParseQqJsonlExport(string filePath, Dictionary<string, string> extracted)
         {
-            if (ParseQqJsonByLines(filePath, extracted)) return;
-            var jss = NewJson();
-            using (var sr = OpenReaderAutoEncoding(filePath))
-            {
-                string line;
-                while ((line = sr.ReadLine()) != null)
-                {
-                    string t = line.Trim();
-                    if (string.IsNullOrEmpty(t)) continue;
-                    bool parsed = false;
-                    if (t.StartsWith("{")) { try { WalkQqJson(jss.DeserializeObject(t), "", extracted); parsed = true; } catch { } }
-                    if (!parsed)
-                    {
-                        Match mKey = KeyQqRe.Match(t);
-                        if (mKey.Success && !IsLikelyDate(mKey.Groups[1].Value)) ExtractImageKeysFromString(t, mKey.Groups[1].Value, extracted);
-                    }
-                }
-            }
-        }
-
-        private static void WalkQqJson(object node, string currentQq, Dictionary<string, string> extracted, bool insideFileElement = false)
-        {
-            if (node == null) return;
-            var dict = node as IDictionary<string, object>;
-            if (dict != null)
-            {
-                string localQq = TryExtractQqFromDict(dict);
-                if (string.IsNullOrEmpty(localQq)) localQq = currentQq;
-                object typeVal;
-                bool isFileElement = insideFileElement ||
-                    (dict.TryGetValue("type", out typeVal) && string.Equals(Convert.ToString(typeVal), "file", StringComparison.OrdinalIgnoreCase));
-                // type == "file" 元素里的普通文件名（如 image.png / archive.zip）不能写入 qq_map，否则会把同名普通文件误归属发送者
-                if (!isFileElement && !string.IsNullOrEmpty(localQq))
-                {
-                    foreach (var kv in dict)
-                    {
-                        string sv = kv.Value as string;
-                        if (string.IsNullOrEmpty(sv)) continue;
-                        string kl = kv.Key.ToLowerInvariant();
-                        if (kl.Contains("file") || kl.Contains("name") || kl.Contains("md5") || kl.Contains("hash") || kl.Contains("url") || kl.Contains("src") || kl.Contains("path") || kl.Contains("content") || kl.Contains("raw") || kl.Contains("text") || kl.Contains("image") || kl.Contains("pic"))
-                            ExtractImageKeysFromString(sv, localQq, extracted);
-                    }
-                }
-                foreach (var kv in dict) if (!(kv.Value is string)) WalkQqJson(kv.Value, localQq, extracted, isFileElement);
-                return;
-            }
-            var list = node as IEnumerable;
-            if (list != null && !(node is string)) foreach (object item in list) WalkQqJson(item, currentQq, extracted, insideFileElement);
-        }
-
-        private static string TryExtractQqFromDict(IDictionary<string, object> dict)
-        {
-            string[] directKeys = new string[] { "sender_qq", "senderUin", "sender_uin", "user_id", "uin", "qq", "fromUin", "senderId", "sender_id" };
-            foreach (string k in directKeys)
-                foreach (var kv in dict)
-                    if (kv.Key.Equals(k, StringComparison.OrdinalIgnoreCase) && kv.Value != null)
-                    {
-                        string q = CleanQqCandidate(kv.Value.ToString());
-                        if (!string.IsNullOrEmpty(q)) return q;
-                    }
-            foreach (var kv in dict)
-                if (kv.Key.Equals("sender", StringComparison.OrdinalIgnoreCase) || kv.Key.Equals("author", StringComparison.OrdinalIgnoreCase) || kv.Key.Equals("user", StringComparison.OrdinalIgnoreCase))
-                {
-                    var sub = kv.Value as IDictionary<string, object>;
-                    string q = sub != null ? TryExtractQqFromDict(sub) : (kv.Value != null ? CleanQqCandidate(kv.Value.ToString()) : "");
-                    if (!string.IsNullOrEmpty(q)) return q;
-                }
-            return "";
+#if MACOS
+            ParseMacQceJsonlStream(filePath, extracted);
+#else
+            if (!ParseQqJsonByLines(filePath, extracted))
+                throw new InvalidDataException("JSONL 文件没有有效的 QCE 记录");
+#endif
         }
 
         private static void ParseQqTextOrHtmlExport(string filePath, Dictionary<string, string> extracted)
@@ -227,15 +230,6 @@ namespace TiefseeFilterApp
             }
         }
 
-        private static string CleanQqCandidate(string raw)
-        {
-            if (string.IsNullOrWhiteSpace(raw)) return "";
-            string s = raw.Trim();
-            if (PureQqRe.IsMatch(s) && !IsLikelyDate(s)) return s;
-            Match m = ParenQqRe.Match(s);
-            return (m.Success && !IsLikelyDate(m.Groups[1].Value)) ? m.Groups[1].Value : "";
-        }
-
         private static string ReadFileAutoEncoding(string path)
         {
             using (var reader = OpenReaderAutoEncoding(path)) return reader.ReadToEnd();
@@ -271,16 +265,6 @@ namespace TiefseeFilterApp
                 return need > back ? n - back : n;
             }
             return n;
-        }
-
-        /// <summary>快速预筛：一行里没有 32 位十六进制串、图片扩展名、CQ 图片码或 img 标签时，不可能提取出任何图片键，跳过 JSON 解析。</summary>
-        private static bool LineMayContainImageKey(string t)
-        {
-            return t.IndexOf(".png", StringComparison.OrdinalIgnoreCase) >= 0 || t.IndexOf(".jpg", StringComparison.OrdinalIgnoreCase) >= 0
-                || t.IndexOf(".jpeg", StringComparison.OrdinalIgnoreCase) >= 0 || t.IndexOf(".webp", StringComparison.OrdinalIgnoreCase) >= 0
-                || t.IndexOf(".gif", StringComparison.OrdinalIgnoreCase) >= 0 || t.IndexOf(".image", StringComparison.OrdinalIgnoreCase) >= 0
-                || t.IndexOf("[CQ:image", StringComparison.OrdinalIgnoreCase) >= 0 || t.IndexOf("<img", StringComparison.OrdinalIgnoreCase) >= 0
-                || Hex32Re.IsMatch(t);
         }
     }
 }

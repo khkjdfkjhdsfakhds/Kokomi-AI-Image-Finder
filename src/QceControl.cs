@@ -937,6 +937,9 @@ namespace TiefseeFilterApp
                 string outDir = (_config.qce_export_dir ?? "").Trim();
                 if (string.IsNullOrEmpty(outDir)) outDir = DefaultQceExportsDir;
 
+                BeginQceQqMapBatch();
+                try
+                {
                 foreach (var target in targets)
                 {
                     if (job.Cancel) break;
@@ -1004,6 +1007,11 @@ namespace TiefseeFilterApp
                         lock (_qceJobLock) { job.Failed++; job.Results.Add(result); }
                     }
                     if (!job.Cancel && !_devMode) Thread.Sleep(300);
+                }
+                }
+                finally
+                {
+                    EndQceQqMapBatch();
                 }
 
                 SetJob(job, "syncing", "正在把新导出的记录同步进来源档案…");
@@ -1439,7 +1447,7 @@ namespace TiefseeFilterApp
             long chunkStart, long chunkEnd, int msgCount, string fileName, string filePath)
         {
             string resolved = !string.IsNullOrEmpty(filePath) ? filePath : (!string.IsNullOrEmpty(fileName) && !string.IsNullOrEmpty(outDir) ? Path.Combine(outDir, fileName) : "");
-            if (!string.IsNullOrEmpty(resolved)) SyncSingleQceFile(resolved);
+            if (!string.IsNullOrEmpty(resolved)) SyncSingleQceFile(resolved, true);
             cp.ChunksSucceeded++;
             cp.SessionMsgs += msgCount;
             cp.TotalMsgs += msgCount;

@@ -564,7 +564,9 @@ namespace TiefseeFilterApp
                     var selected = JGet(body, "paths") as System.Collections.IList;
                     string[] files = selected?.Cast<object>().OfType<string>().ToArray();
                     if (files == null || files.Length != selected.Count || files.Any(file =>
-                        !Path.IsPathRooted(file) || !File.Exists(file) || !ExportExts.Contains(Path.GetExtension(file))))
+                        !Path.IsPathRooted(file) ||
+                        !((File.Exists(file) && ExportExts.Contains(Path.GetExtension(file))) ||
+                          (Directory.Exists(file) && IsQceStreamingBundleDir(file)))))
                     { SendJson(ns, new Dictionary<string, object> { { "error", "请选择本机可读取的 QQ 聊天记录导出文件。" } }); return; }
                     SendJson(ns, ImportQqExportFiles(files.Distinct(PathComparer).ToArray()));
                     return;

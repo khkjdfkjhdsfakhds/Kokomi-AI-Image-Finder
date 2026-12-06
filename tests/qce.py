@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -1054,11 +1055,533 @@ def account_scoped_dm_checkpoints(binary):
         print("PASS account-scoped friend/DM checkpoints and selfUin fallback isolation")
 
 
+def streaming_json_bundle_and_failure_contract(binary):
+    from library import png
+    from images import scan
+
+    md5_big_early = "a1000000000000000000000000000001"
+    md5_big_late = "a1000000000000000000000000000002"
+    md5_bundle_p1 = "b2000000000000000000000000000001"
+    md5_bundle_p2 = "b2000000000000000000000000000002"
+    md5_corrupt = "c3000000000000000000000000000001"
+    md5_jsonl_trunc = "c3000000000000000000000000000002"
+    md5_text_fake = "c3000000000000000000000000000003"
+    md5_html = "d4000000000000000000000000000001"
+
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-s1-", dir="/tmp") as tmp:
+        root = Path(tmp).resolve()
+        home, data, _ = fixture(root)
+        pic = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_s1/nt_data/Pic/2026-06/Ori"
+        pic.mkdir(parents=True)
+        for m in (md5_big_early, md5_big_late, md5_bundle_p1, md5_bundle_p2, md5_corrupt, md5_jsonl_trunc, md5_text_fake, md5_html):
+            png(pic / f"{m}.png", {"Software": "NovelAI", "Description": f"img-{m}"})
+
+        exports = home / "exports"
+        exports.mkdir()
+        env = {"KOKOMI_QCE_TEST_ROOT": str(root)}
+
+        with qce_backend(binary, home, data, env) as url:
+            recs = scan(url, pic, ai_only=False, dedupe=False)
+            assert request(url, "/api/qce/config", {"export_dir": str(exports), "auto_sync_qce": False})["ok"]
+
+            # 1) > 25 MB 2-space indented .json with UTF-8 BOM and chatInfo placed AFTER messages
+            big_json = exports / "large_indented_trailing_chatinfo.json"
+            pad = "padding-message-text-" + ("x" * 1024)
+            ts_early = 1770001111
+            ts_late = 1770002222
+            with big_json.open("wb") as f:
+                f.write(b"\xef\xbb\xbf{\n  \"messages\": [\n")
+                first_msg = {
+                    "id": "big-early",
+                    "timestamp": ts_early,
+                    "sender": {"uin": "910011", "nickname": "LargeEarly"},
+                    "content": {"elements": [{"type": "image", "data": {"md5": md5_big_early, "filename": md5_big_early + ".png"}}]},
+                }
+                f.write(("    " + json.dumps(first_msg, indent=2, ensure_ascii=False).replace("\n", "\n    ")).encode("utf-8"))
+                # Pad past 26 MB
+                filler_obj = {
+                    "id": "filler",
+                    "timestamp": 1770001500,
+                    "sender": {"uin": "910019", "nickname": "Filler"},
+                    "content": {"elements": [{"type": "text", "data": {"text": pad}}]},
+                }
+                filler_block = ",\n    " + json.dumps(filler_obj, indent=2, ensure_ascii=False).replace("\n", "\n    ")
+                filler_bytes = filler_block.encode("utf-8")
+                written = 0
+                while written < 26 * 1024 * 1024:
+                    f.write(filler_bytes)
+                    written += len(filler_bytes)
+                last_msg = {
+                    "id": "big-late",
+                    "timestamp": ts_late,
+                    "sender": {"uin": "910012", "nickname": "LargeLate"},
+                    "content": {"elements": [{"type": "image", "data": {"md5": md5_big_late, "filename": md5_big_late + ".png"}}]},
+                }
+                f.write((",\n    " + json.dumps(last_msg, indent=2, ensure_ascii=False).replace("\n", "\n    ")).encode("utf-8"))
+                trailing = {
+                    "type": "group",
+                    "peerUid": "910088",
+                    "name": "Synthetic Large Indented Group",
+                }
+                f.write(("\n  ],\n  \"chatInfo\": " + json.dumps(trailing, indent=2, ensure_ascii=False).replace("\n", "\n  ") + "\n}\n").encode("utf-8"))
+            assert big_json.stat().st_size > 25 * 1024 * 1024
+            old_mtime = time.time() - 10
+            os.utime(big_json, (old_mtime, old_mtime))
+
+            sync1 = request(url, "/api/sync_qce_now", {}, timeout=15)
+            assert sync1.get("ok") and sync1.get("files") == 1, sync1
+            s_early = request(url, f"/api/image_sources?id={recs[md5_big_early + '.png']['id']}")
+            s_late = request(url, f"/api/image_sources?id={recs[md5_big_late + '.png']['id']}")
+            assert s_early.get("found") and s_early["primary"]["qq"] == "910011" and s_early["primary"]["group"] == "Synthetic Large Indented Group" and s_early["primary"]["time"], s_early
+            assert s_late.get("found") and s_late["primary"]["qq"] == "910012" and s_late["primary"]["group"] == "Synthetic Large Indented Group" and s_late["primary"]["time"], s_late
+            big_json.unlink()
+
+            # 2) export-streaming-jsonl directory bundle (manifest.json + chunks/part_001.jsonl + part_002.jsonl)
+            bundle = exports / "group_Bundle_910089_20261112_120000"
+            (bundle / "chunks").mkdir(parents=True)
+            (bundle / "manifest.json").write_bytes(b"\xef\xbb\xbf" + json.dumps({
+                "chatInfo": {"type": "group", "peerUid": "910089", "name": "Synthetic Bundle Group"},
+                "chunks": ["chunks/part_001.jsonl", {"path": "chunks/part_002.jsonl"}],
+            }).encode("utf-8"))
+            long_text = "B" * 80000  # > 64 KB single line crossing read chunk buffer
+            p1_msg = {
+                "id": "b-p1", "timestamp": 1770003333,
+                "sender": {"uin": "910013", "nickname": "BundleP1"},
+                "content": {"elements": [{"type": "text", "data": {"text": long_text}}, {"type": "image", "data": {"md5": md5_bundle_p1, "filename": md5_bundle_p1 + ".png"}}]},
+            }
+            p2_msg = {
+                "id": "b-p2", "timestamp": 1770004444,
+                "sender": {"uin": "910014", "nickname": "BundleP2"},
+                "content": {"elements": [{"type": "image", "data": {"md5": md5_bundle_p2, "filename": md5_bundle_p2 + ".png"}}]},
+            }
+            (bundle / "chunks" / "part_001.jsonl").write_text(json.dumps(p1_msg) + "\n", encoding="utf-8")
+            (bundle / "chunks" / "part_002.jsonl").write_text(json.dumps(p2_msg) + "\n", encoding="utf-8")
+            for p in (bundle, bundle / "manifest.json", bundle / "chunks" / "part_001.jsonl", bundle / "chunks" / "part_002.jsonl"):
+                os.utime(p, (old_mtime, old_mtime))
+
+            sync2 = request(url, "/api/sync_qce_now", {})
+            assert sync2.get("ok") and sync2.get("files") == 1, sync2
+            s_p1 = request(url, f"/api/image_sources?id={recs[md5_bundle_p1 + '.png']['id']}")
+            s_p2 = request(url, f"/api/image_sources?id={recs[md5_bundle_p2 + '.png']['id']}")
+            assert s_p1.get("found") and s_p1["primary"]["qq"] == "910013" and s_p1["primary"]["group"] == "Synthetic Bundle Group" and s_p1["primary"]["time"], s_p1
+            assert s_p2.get("found") and s_p2["primary"]["qq"] == "910014" and s_p2["primary"]["group"] == "Synthetic Bundle Group" and s_p2["primary"]["time"], s_p2
+            synced_keys = set(json.loads((data / "qce_synced_files.json").read_text(encoding="utf-8-sig")))
+            assert not any("part_001.jsonl" in k or "part_002.jsonl" in k or "manifest.json" in k for k in synced_keys), synced_keys
+            assert request(url, "/api/sync_qce_now", {}).get("files") == 0
+            shutil.rmtree(bundle)
+
+            # 3) Strict failure contract: corrupt truncated JSON (with valid prefix + regex bait)
+            corrupt_json = exports / "corrupt_trunc.json"
+            corrupt_json.write_text(
+                '{"chatInfo":{"type":"group","peerUid":"910091","name":"Bad"},"messages":['
+                + json.dumps({"id": "bad1", "timestamp": 1770005555, "sender": {"uin": "910015"},
+                              "content": {"elements": [{"type": "image", "data": {"md5": md5_corrupt, "filename": md5_corrupt + ".png"}}]}})
+                + ',{"id":"half_cut","sender":{"uin":"910015"',
+                encoding="utf-8",
+            )
+            os.utime(corrupt_json, (old_mtime, old_mtime))
+            bad_sync = request(url, "/api/sync_qce_now", {})
+            assert bad_sync.get("ok") is False, bad_sync
+            bad_import = request(url, "/api/import_qq_export", {"paths": [str(corrupt_json)]})
+            assert not bad_import.get("ok"), bad_import
+            assert not request(url, f"/api/image_sources?id={recs[md5_corrupt + '.png']['id']}").get("found")
+            health = request(url, "/api/sync_health")
+            assert any(f["name"] == "corrupt_trunc.json" and f["error"] for f in health["files"]), health["files"]
+            synced_after_bad = json.loads((data / "qce_synced_files.json").read_text(encoding="utf-8-sig"))
+            assert not any("corrupt_trunc.json" in k for k in synced_after_bad), synced_after_bad
+            corrupt_json.unlink()
+
+            # 4) Truncated JSONL (line 1 valid, line 2 truncated)
+            trunc_jsonl = exports / "trunc.jsonl"
+            trunc_jsonl.write_text(
+                json.dumps({"id": "j1", "timestamp": 1770006666, "sender": {"uin": "910016"},
+                            "content": {"elements": [{"type": "image", "data": {"md5": md5_jsonl_trunc, "filename": md5_jsonl_trunc + ".png"}}]}})
+                + '\n{"id":"j2","sender":{"uin":"910016"',
+                encoding="utf-8",
+            )
+            os.utime(trunc_jsonl, (old_mtime, old_mtime))
+            bad_jsonl = request(url, "/api/sync_qce_now", {})
+            assert bad_jsonl.get("ok") is False, bad_jsonl
+            assert not request(url, f"/api/image_sources?id={recs[md5_jsonl_trunc + '.png']['id']}").get("found")
+            synced_after_jsonl = json.loads((data / "qce_synced_files.json").read_text(encoding="utf-8-sig"))
+            assert not any("trunc.jsonl" in k for k in synced_after_jsonl), synced_after_jsonl
+            trunc_jsonl.unlink()
+
+            # 5) Bundle with missing chunk referenced in manifest.json
+            bad_bundle = exports / "group_BadBundle_910092_20261112_120000"
+            (bad_bundle / "chunks").mkdir(parents=True)
+            (bad_bundle / "manifest.json").write_text(json.dumps({
+                "chatInfo": {"type": "group", "peerUid": "910092", "name": "MissingChunkGroup"},
+                "chunks": ["chunks/missing_001.jsonl"],
+            }), encoding="utf-8")
+            os.utime(bad_bundle, (old_mtime, old_mtime))
+            os.utime(bad_bundle / "manifest.json", (old_mtime, old_mtime))
+            bad_bundle_sync = request(url, "/api/sync_qce_now", {})
+            assert bad_bundle_sync.get("ok") is False, bad_bundle_sync
+            synced_after_bundle = json.loads((data / "qce_synced_files.json").read_text(encoding="utf-8-sig"))
+            assert not any("BadBundle" in k for k in synced_after_bundle), synced_after_bundle
+            shutil.rmtree(bad_bundle)
+
+            # 6) Non-empty .json with zero valid JSON structure (plain text bait) -> must reject without ParseMacQceText fallback
+            fake_json = exports / "fake_text.json"
+            fake_json.write_text(f"2026-11-12 12:34:56 FakeUser(910017)\n[CQ:image,file={md5_text_fake}.png]\n", encoding="utf-8")
+            os.utime(fake_json, (old_mtime, old_mtime))
+            bad_fake = request(url, "/api/sync_qce_now", {})
+            assert bad_fake.get("ok") is False, bad_fake
+            assert not request(url, f"/api/image_sources?id={recs[md5_text_fake + '.png']['id']}").get("found")
+            fake_json.unlink()
+
+            # 7) Legitimate empty export + HTML export + GBK JSON + natural-sort bundle (no manifest chunks) via /api/import_qq_export
+            empty_valid = exports / "empty_valid.json"
+            empty_valid.write_text(json.dumps({"chatInfo": {"type": "group", "peerUid": "910093", "name": "EmptyGroup"}, "messages": []}), encoding="utf-8")
+            html_file = exports / "group_HtmlGroup_910094_20261112_120000.html"
+            html_file.write_text(f'<div data-qq="910018" data-nick="HtmlUser" data-time="2026-11-12 12:34:56"><img src="{md5_html}.png"></div>', encoding="utf-8")
+            gbk_json = exports / "gbk_encoded.json"
+            gbk_json.write_bytes(json.dumps({
+                "chatInfo": {"type": "group", "peerUid": "910095", "name": "中文GBK群"},
+                "messages": [{"id": "gbk-1", "timestamp": 1770007777, "sender": {"uin": "910022", "nickname": "中文发送者"},
+                              "content": {"elements": [{"type": "image", "data": {"md5": md5_big_early, "filename": md5_big_early + ".png"}}]}}]
+            }, ensure_ascii=False).encode("gbk"))
+            for p in (empty_valid, html_file, gbk_json):
+                os.utime(p, (old_mtime, old_mtime))
+            ok_sync = request(url, "/api/sync_qce_now", {})
+            assert ok_sync.get("ok") is True and ok_sync.get("files") == 3, ok_sync
+            s_html = request(url, f"/api/image_sources?id={recs[md5_html + '.png']['id']}")
+            assert s_html.get("found") and s_html["primary"]["qq"] == "910018", s_html
+
+            # Natural-sort bundle without explicit "chunks" array, imported via /api/import_qq_export
+            nat_bundle = home / "manual_bundle_910096"
+            (nat_bundle / "chunks").mkdir(parents=True)
+            (nat_bundle / "manifest.json").write_text(json.dumps({
+                "chatInfo": {"type": "group", "peerUid": "910096", "name": "ManualBundleGroup"},
+            }), encoding="utf-8")
+            (nat_bundle / "chunks" / "part_10.jsonl").write_text(json.dumps({
+                "id": "nb-10", "timestamp": 1770008888, "sender": {"uin": "910023", "nickname": "LaterTen"},
+                "content": {"elements": [{"type": "image", "data": {"md5": md5_bundle_p2, "filename": md5_bundle_p2 + ".png"}}]}
+            }) + "\n", encoding="utf-8")
+            (nat_bundle / "chunks" / "part_2.jsonl").write_text(json.dumps({
+                "id": "nb-2", "timestamp": 1770008800, "sender": {"uin": "910024", "nickname": "EarlierTwo"},
+                "content": {"elements": [{"type": "image", "data": {"md5": md5_bundle_p2, "filename": md5_bundle_p2 + ".png"}}]}
+            }) + "\n", encoding="utf-8")
+            man_imp = request(url, "/api/import_qq_export", {"paths": [str(nat_bundle)]})
+            assert man_imp.get("ok") and man_imp.get("files") == 1, man_imp
+            s_nat = request(url, f"/api/image_sources?id={recs[md5_bundle_p2 + '.png']['id']}")
+            assert any(g["name"] == "ManualBundleGroup" for g in s_nat["groups"]), s_nat
+            print("PASS Slice 1 >25MB indented BOM JSON (trailing chatInfo), streaming JSONL bundle, strict failure contract, GBK JSON, and HTML/empty exports")
+
+
+def structured_attribution_and_elem_path(binary):
+    import sqlite3
+    from library import png
+    from images import scan
+
+    md5_reply_only = "e1000000000000000000000000000001"
+    md5_reply_notime = "e1000000000000000000000000000002"
+    md5_same_msg = "e2000000000000000000000000000001"
+    md5_forward = "e3000000000000000000000000000001"
+    md5_orphan_res = "e4000000000000000000000000000001"
+    md5_reply_nosender = "e4000000000000000000000000000002"
+    md5_bad_mime_file = "e4000000000000000000000000000003"
+    md5_zip_file = "e4000000000000000000000000000004"
+    md5_enriched_file = "e5000000000000000000000000000001"
+
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-s2-", dir="/tmp") as tmp:
+        root = Path(tmp).resolve()
+        home, data, _ = fixture(root)
+        pic = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_s2/nt_data/Pic/2026-06/Ori"
+        file_ori = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_s2/nt_data/File/Ori"
+        pic.mkdir(parents=True)
+        file_ori.mkdir(parents=True)
+        for m in (md5_reply_only, md5_reply_notime, md5_same_msg, md5_forward, md5_orphan_res, md5_reply_nosender, md5_bad_mime_file, md5_zip_file):
+            png(pic / f"{m}.png", {"Software": "NovelAI", "Description": f"s2-{m}"})
+        enriched_path = file_ori / "enriched_photo.png"
+        png(enriched_path, {"Software": "NovelAI", "Description": "s2-enriched"})
+        # Write actual content md5 matching md5_enriched_file? Compute real md5 of enriched_path:
+        import hashlib
+        real_enriched_md5 = hashlib.md5(enriched_path.read_bytes()).hexdigest().lower()
+
+        # Pre-seed an old schema source_sighting table without msg_id/self_uin/elem_path to test schema migration!
+        # Also test numeric QQ preservation in qq_map.json
+        (data / "qq_map.json").write_bytes(b"\xef\xbb\xbf" + json.dumps({"legacy_numeric_key": 910099}).encode("utf-8"))
+
+        exports = home / "exports"
+        exports.mkdir()
+        env = {"KOKOMI_QCE_TEST_ROOT": str(root)}
+
+        with qce_backend(binary, home, data, env) as url:
+            recs = scan(url, pic.parents[2], ai_only=False, dedupe=False)
+            assert request(url, "/api/qce/config", {"export_dir": str(exports), "auto_sync_qce": False})["ok"]
+
+            # Simulate old SQLite schema for source_sighting (missing msg_id, self_uin, elem_path)
+            sqlite_path = data / "tiefsee_filter_cache.sqlite"
+            # Verify initial state then inject legacy source_sighting schema on restart:
+            assert request(url, "/api/sync_health")["ok"]
+
+        with sqlite3.connect(sqlite_path) as conn:
+            conn.execute("DROP TABLE IF EXISTS source_sighting;")
+            conn.execute("DELETE FROM source_archive_file;")
+            conn.execute("""
+                CREATE TABLE source_sighting (
+                    sighting_key INTEGER PRIMARY KEY,
+                    md5 TEXT NOT NULL,
+                    qq INTEGER NOT NULL,
+                    grp INTEGER NOT NULL,
+                    time INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    actor INTEGER NOT NULL,
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    file_ext TEXT NOT NULL DEFAULT ''
+                );
+            """)
+            conn.commit()
+
+        user_a = "910051"
+        user_b = "910052"
+        user_c = "910053"
+        self_uin = "910001"
+        t_base = 1770100000
+
+        export_doc = {
+            "chatInfo": {"type": "group", "peerUid": "910077", "name": "Attribution Group", "selfUin": self_uin},
+            "messages": [
+                # Case A1: B replies quoting A's image (no prior 'd' for A), and QCE duplicates md5_reply_only in msg.resources
+                {
+                    "id": "msg-a1", "timestamp": t_base + 50,
+                    "sender": {"uin": user_b, "nickname": "UserB"},
+                    "content": {"elements": [
+                        {"type": "reply", "data": {
+                            "senderUin": user_a, "senderName": "UserA", "timestamp": t_base,
+                            "previewElements": [{"type": "image", "data": {"md5": md5_reply_only, "filename": md5_reply_only + ".png"}}],
+                        }},
+                        {"type": "text", "data": {"text": "nice pic"}},
+                    ]},
+                    "resources": [{"type": "image", "md5": md5_reply_only, "filename": md5_reply_only + ".png"}],
+                },
+                # Case A2: B replies quoting A's image WITHOUT reply origTime -> must record origTime=0, NEVER replier's t!
+                {
+                    "id": "msg-a2", "timestamp": t_base + 60,
+                    "sender": {"uin": user_b, "nickname": "UserB"},
+                    "content": {"elements": [
+                        {"type": "reply", "data": {
+                            "senderUin": user_a, "senderName": "UserA",
+                            "previewElements": [{"type": "image", "data": {"md5": md5_reply_notime, "filename": md5_reply_notime + ".png"}}],
+                        }},
+                    ]},
+                },
+                # Case B: B replies quoting A's md5_same_msg AND ALSO directly sends md5_same_msg in the SAME message!
+                {
+                    "id": "msg-b1", "timestamp": t_base + 100,
+                    "sender": {"uin": user_b, "nickname": "UserB"},
+                    "content": {"elements": [
+                        {"type": "reply", "data": {
+                            "senderUin": user_a, "senderName": "UserA", "timestamp": t_base + 10,
+                            "previewElements": [{"type": "image", "data": {"md5": md5_same_msg, "filename": md5_same_msg + ".png"}}],
+                        }},
+                        {"type": "image", "data": {"md5": md5_same_msg, "filename": md5_same_msg + ".png"}},
+                    ]},
+                    "resources": [{"type": "image", "md5": md5_same_msg, "filename": md5_same_msg + ".png"}],
+                },
+                # Case C1: C sends merged forward containing A's md5_forward
+                {
+                    "id": "msg-c1", "timestamp": t_base + 200,
+                    "sender": {"uin": user_c, "nickname": "UserC"},
+                    "content": {"elements": [
+                        {"type": "forward", "data": {"messages": [
+                            {
+                                "id": "inner-1", "timestamp": t_base + 150,
+                                "sender": {"uin": user_a, "nickname": "UserA"},
+                                "content": {"elements": [{"type": "image", "data": {"md5": md5_forward, "filename": md5_forward + ".png"}}]},
+                            }
+                        ]}},
+                    ]},
+                },
+                # Case C2: Orphan msg.resources & reply without senderUin & invalid file elements
+                {
+                    "id": "msg-c2", "timestamp": t_base + 300,
+                    "sender": {"uin": user_b, "nickname": "UserB"},
+                    "content": {"elements": [
+                        {"type": "text", "data": {"text": "orphan test"}},
+                        {"type": "reply", "data": {
+                            "senderName": "Anon",
+                            "previewElements": [{"type": "image", "data": {"md5": md5_reply_nosender, "filename": md5_reply_nosender + ".png"}}],
+                        }},
+                        {"type": "file", "data": {"filename": "plain_no_md5.png", "fileSize": 100}},
+                        {"type": "file", "data": {"filename": "bad_mime.png", "md5": md5_bad_mime_file, "mimeType": "application/pdf", "fileSize": 100}},
+                        {"type": "file", "data": {"filename": "archive.zip", "md5": md5_zip_file, "fileSize": 100}},
+                        # Valid file element whose md5/size are enriched from matching resource by filename/elementId
+                        {"type": "file", "elementId": "el-enrich-1", "data": {"filename": "enriched_photo.png"}},
+                    ]},
+                    "resources": [
+                        {"type": "image", "md5": md5_orphan_res, "filename": md5_orphan_res + ".png"},
+                        {"type": "image", "md5": md5_reply_nosender, "filename": md5_reply_nosender + ".png"},
+                        {"type": "file", "elementId": "el-enrich-1", "md5": real_enriched_md5, "filename": "enriched_photo.png", "mimeType": "image/png", "fileSize": enriched_path.stat().st_size},
+                    ],
+                },
+            ],
+        }
+        exp_path = exports / "group_Attribution_910077_20261112_130000.json"
+        exp_path.write_text(json.dumps(export_doc), encoding="utf-8")
+        old_mtime = time.time() - 10
+        os.utime(exp_path, (old_mtime, old_mtime))
+
+        with qce_backend(binary, home, data, env) as url:
+            recs = scan(url, pic.parents[2], ai_only=False, dedupe=False)
+            sync_res = request(url, "/api/sync_qce_now", {})
+            assert sync_res.get("ok") and sync_res.get("files") == 1, sync_res
+
+            # Case A1: reply-only attributes A ('q', actor=B), NEVER B ('d')
+            src_a1 = request(url, f"/api/image_sources?id={recs[md5_reply_only + '.png']['id']}")
+            assert src_a1["found"] and src_a1["primary"]["qq"] == user_a and src_a1["primary"]["kind"] == "q", src_a1
+            assert src_a1["senders"] == [], src_a1
+            assert src_a1["quote_count"] == 1 and src_a1["quotes"][0]["by_qq"] == user_b, src_a1
+
+            # Case A2: missing origTime in reply -> time=0 -> quotes[0].orig_time == "" and primary.time == ""
+            src_a2 = request(url, f"/api/image_sources?id={recs[md5_reply_notime + '.png']['id']}")
+            assert src_a2["found"] and src_a2["primary"]["qq"] == user_a and src_a2["primary"]["time"] == "", src_a2
+            assert src_a2["quotes"][0]["orig_time"] == "", src_a2
+
+            # Case B: same-msg reply + direct send retains BOTH 'q' (qq=A, actor=B) AND 'd' (qq=B, actor=0)
+            src_b = request(url, f"/api/image_sources?id={recs[md5_same_msg + '.png']['id']}")
+            assert src_b["found"] and src_b["quote_count"] == 1, src_b
+            assert src_b["quotes"][0]["by_qq"] == user_b, src_b
+            assert [s["qq"] for s in src_b["senders"]] == [user_b], src_b
+            assert src_b["primary"]["qq"] == user_b and src_b["primary"]["kind"] == "d", src_b
+
+            # Case C1: merged forward -> 'f' (qq=A, actor=C)
+            src_c1 = request(url, f"/api/image_sources?id={recs[md5_forward + '.png']['id']}")
+            assert src_c1["found"] and src_c1["forward_count"] == 1, src_c1
+            assert src_c1["forwards"][0]["author_qq"] == user_a and src_c1["forwards"][0]["by_qq"] == user_c, src_c1
+
+            # Case C2: orphan resources, missing senderUin, bad MIME, and non-image zip stay unattributed
+            for bad_md5 in (md5_orphan_res, md5_reply_nosender, md5_bad_mime_file, md5_zip_file):
+                assert not request(url, f"/api/image_sources?id={recs[bad_md5 + '.png']['id']}").get("found"), bad_md5
+
+            # Enriched file element matched via content_md5
+            by_path = {it["path"]: it for it in request(url, "/api/query", {"source": "all"})["items"]}
+            src_enr = request(url, f"/api/image_sources?id={by_path[str(enriched_path)]['id']}")
+            assert src_enr.get("found") and src_enr["primary"]["qq"] == user_b, src_enr
+
+        # Check TSV columns (col 10 self_uin, col 11 elem_path), SQLite columns, and qq_map.json cleanliness + numeric preservation
+        tsv_lines = [ln.split("\t") for ln in (data / "image_sources.tsv").read_text(encoding="utf-8").splitlines() if ln and not ln.startswith("#")]
+        same_rows = [cols for cols in tsv_lines if cols[0] == md5_same_msg]
+        assert len(same_rows) == 2, same_rows
+        by_kind = {cols[4]: cols for cols in same_rows}
+        assert by_kind["q"][1] == user_a and by_kind["q"][5] == user_b and len(by_kind["q"]) >= 11 and by_kind["q"][9] == self_uin and by_kind["q"][10] == "e0/p0", by_kind["q"]
+        assert by_kind["d"][1] == user_b and by_kind["d"][5] == "0" and len(by_kind["d"]) >= 11 and by_kind["d"][9] == self_uin and by_kind["d"][10] == "e1", by_kind["d"]
+
+        fwd_rows = [cols for cols in tsv_lines if cols[0] == md5_forward]
+        assert len(fwd_rows) == 1 and fwd_rows[0][4] == "f" and fwd_rows[0][10] == "e0/m0/e0" and fwd_rows[0][9] == self_uin, fwd_rows
+
+        qq_map = json.loads((data / "qq_map.json").read_text(encoding="utf-8-sig"))
+        assert qq_map.get("legacy_numeric_key") == "910099", qq_map
+        for forbidden in ("plain_no_md5.png", "plain_no_md5", md5_orphan_res, md5_reply_nosender, md5_bad_mime_file, md5_zip_file, "enriched_photo.png"):
+            assert forbidden not in qq_map, (forbidden, qq_map)
+        assert qq_map.get(md5_reply_only) == user_a, qq_map
+
+        with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(source_sighting);")}
+            assert {"msg_id", "self_uin", "elem_path"} <= cols, cols
+            db_same = conn.execute("SELECT kind, qq, actor, self_uin, elem_path, msg_id FROM source_sighting WHERE md5 = ?", (md5_same_msg,)).fetchall()
+            assert len(db_same) == 2, db_same
+            assert ("q", int(user_a), int(user_b), int(self_uin), "e0/p0", "msg-b1") in db_same, db_same
+            assert ("d", int(user_b), 0, int(self_uin), "e1", "msg-b1") in db_same, db_same
+        print("PASS Slice 2 structured event model (self_uin, elem_path), same-msg reply+direct, forward, orphan/file guards, SQLite migration, and qq_map hygiene")
+
+
+def symlink_export_dir_and_batch_persist(binary):
+    from library import png
+    from images import scan
+
+    md5_sym = "f2000000000000000000000000000001"
+    md5_c1 = "f2000000000000000000000000000002"
+    md5_c2 = "f2000000000000000000000000000003"
+
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-s3-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, _ = fixture(root)
+        real_exports = home / "real_exports"
+        real_exports.mkdir()
+        link_exports = home / "link_exports"
+        link_exports.symlink_to(real_exports)
+        mock.exports = real_exports
+
+        pic = home / "images"
+        pic.mkdir()
+        for m in (md5_sym, md5_c1, md5_c2):
+            png(pic / f"{m}.png", {"Software": "NovelAI", "Description": f"s3-{m}"})
+
+        sym_file = real_exports / "group_Sym_910081_20261112_150000.json"
+        chat_export(sym_file, "910081", "Symlink Group", 1770300000)
+        old_t = time.time() - 10
+        os.utime(sym_file, (old_t, old_t))
+
+        env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+        with qce_backend(binary, home, data, env) as url:
+            recs = scan(url, pic, ai_only=False, dedupe=False)
+
+            # 1) Symlinked qce_export_dir must NOT re-parse the same underlying file twice
+            assert request(url, "/api/qce/config", {"export_dir": str(real_exports), "auto_sync_qce": False})["ok"]
+            s1 = request(url, "/api/sync_qce_now", {})
+            assert s1.get("ok") and s1.get("files") == 1, s1
+            assert request(url, "/api/qce/config", {"export_dir": str(link_exports), "auto_sync_qce": False})["ok"]
+            s2 = request(url, "/api/sync_qce_now", {})
+            assert s2.get("ok") and s2.get("files") == 0, s2
+
+            # 2) Multi-chunk batch update flushes image_sources.tsv per chunk, while deferring qq_map.json write to once at end
+            qq_map_path = data / "qq_map.json"
+            qq_map_before = qq_map_path.read_text(encoding="utf-8-sig")
+            tsv_path = data / "image_sources.tsv"
+            chunk_seen = {"c1_tsv_ready": False, "c1_map_deferred": False}
+
+            def poll_two_chunks(task):
+                tid = task["id"]
+                if task["polls"] == 1:
+                    return {"success": True, "data": {"status": "running", "progress": 50}}
+                export = task["export"]
+                end = export["filter"]["endTime"]
+                out_file = Path(export["options"]["outputDir"]) / f"group_batch_910002_{end}_{tid}.json"
+                if tid == "1":
+                    out_file.write_text(json.dumps({
+                        "chatInfo": {"type": "group", "peerUid": "910002", "name": "Synthetic online group"},
+                        "messages": [{"id": "c1-m1", "timestamp": end - 100, "sender": {"uin": "910011", "nickname": "C1"},
+                                      "content": {"elements": [{"type": "image", "data": {"md5": md5_c1, "filename": md5_c1 + ".png"}}]}}]
+                    }), encoding="utf-8")
+                else:
+                    # During chunk 2, chunk 1 must ALREADY be in image_sources.tsv, while qq_map.json has NOT been rewritten yet!
+                    tsv_now = tsv_path.read_text(encoding="utf-8") if tsv_path.exists() else ""
+                    chunk_seen["c1_tsv_ready"] = md5_c1 in tsv_now
+                    chunk_seen["c1_map_deferred"] = md5_c1 not in qq_map_path.read_text(encoding="utf-8-sig")
+                    out_file.write_text(json.dumps({
+                        "chatInfo": {"type": "group", "peerUid": "910002", "name": "Synthetic online group"},
+                        "messages": [{"id": "c2-m1", "timestamp": end - 100, "sender": {"uin": "910012", "nickname": "C2"},
+                                      "content": {"elements": [{"type": "image", "data": {"md5": md5_c2, "filename": md5_c2 + ".png"}}]}}]
+                    }), encoding="utf-8")
+                return {"success": True, "data": {"status": "completed", "messageCount": 1, "filePath": str(out_file)}}
+
+            mock.on_task_poll = poll_two_chunks
+            assert request(url, "/api/qce/config", {
+                "export_dir": str(real_exports), "groups": ["910002"], "new_group_days": 60, "auto_sync_qce": False,
+            })["ok"]
+            assert request(url, "/api/qce/update", {})["ok"]
+            wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=30)
+            assert chunk_seen["c1_tsv_ready"] is True, "Chunk 1 must flush image_sources.tsv immediately"
+            assert chunk_seen["c1_map_deferred"] is True, "qq_map.json write must be deferred during multi-chunk batch"
+            qq_map_after = json.loads(qq_map_path.read_text(encoding="utf-8-sig"))
+            assert qq_map_after.get(md5_c1) == "910011" and qq_map_after.get(md5_c2) == "910012", qq_map_after
+            assert qq_map_after != json.loads(qq_map_before)
+            assert request(url, f"/api/image_sources?id={recs[md5_c1 + '.png']['id']}")["primary"]["qq"] == "910011"
+            assert request(url, f"/api/image_sources?id={recs[md5_c2 + '.png']['id']}")["primary"]["qq"] == "910012"
+        print("PASS Slice 3 symlink qce_export_dir deduplication and batch-deferred single qq_map.json write")
+
+
 if __name__ == "__main__":
     import sys
     os.environ["no_proxy"] = "127.0.0.1,localhost"
     binary = Path(sys.argv[1]).resolve()
-    for case in (gap_no_skip_and_cancel, empty_group_no_backfill_loop, account_scoped_dm_checkpoints,
+    for case in (streaming_json_bundle_and_failure_contract,
+                 structured_attribution_and_elem_path,
+                 symlink_export_dir_and_batch_persist,
+                 gap_no_skip_and_cancel, empty_group_no_backfill_loop, account_scoped_dm_checkpoints,
                  no_older_messages, rate_limit_backfill, friend_export, real_error_surfacing,
                  discovery, isolation, passwordless, control, incremental, auto_close,
                  cancel_before_ready, readiness_failure):
