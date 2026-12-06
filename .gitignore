@@ -30,6 +30,7 @@ tiefsee_filter.log*
 # 开发用的本地文件
 CLAUDE.md
 legacy/
+.codex-local/
 
 # macOS .NET build and test output
 bin/
