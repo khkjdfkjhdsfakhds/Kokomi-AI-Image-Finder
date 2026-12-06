@@ -1566,9 +1566,9 @@ async function init() {
   loadMonthFolders();
   if (cfg.first_run) openGuide(); // 第一次打开（没用过任何图库）：引导选 QQ 聊天图片或图片文件夹
   else if (new URLSearchParams(location.search).get('qce') === '1') { history.replaceState(null, '', '/'); setTimeout(openQce, 300); } // 托盘「打开 QCE 网页」时 QCE 没在运行
-  // 轮询：标签页在后台时放慢（不看的时候不用每 3 秒查一次，审查 P10）
-  const tick = () => { bgSyncCheck(); setTimeout(tick, document.hidden ? 15000 : 4000); };
-  setTimeout(tick, 4000);
+  // 轮询：标签页在后台时放慢（不看的时候不用每 3 秒查一次，审查 P10）；后台对账进行期加密至 1 秒以便新图即时显现
+  const tick = () => { bgSyncCheck(); setTimeout(tick, document.hidden ? 15000 : (lastBgReconciling ? 1000 : 4000)); };
+  setTimeout(tick, lastBgReconciling ? 1000 : 4000);
   setTimeout(refreshUpdateStatus, 2000); // 新版本提示（后台启动约 30 秒后才查，这里之后每分钟读一次结果）
   const qtick = () => { if (qqLibMode !== false) refreshQceStatus(); setTimeout(qtick, document.hidden ? 20000 : (isQceMenuOpen() ? 2000 : 6000)); };
   qtick();
@@ -1628,6 +1628,7 @@ async function resumeOrScan(folder) {
   defaultAiOnly = !!(isMac && st.ai_only);
   lastWatchVersion = st.watch_version || 0; lastWatchAdded = st.watch_added || 0;
   if (st.scanning) { isScanning = true; schedulePoll(0); return; }
+  lastBgReconciling = !!st.reconciling;
   applyLibraryMode(st.qq_library); // 程序启动时已在后台载入上次的图库：等它载完
   lastDataVersion = st.version || 0;
   if (typeof st.deduped === 'number') lastDeduped = st.deduped;
@@ -1694,13 +1695,14 @@ async function onColsChange() {
   applyGridCols(); await saveOptions();
 }
 
-let bgChecking = false;
+let bgChecking = false, lastBgReconciling = false;
 async function bgSyncCheck() {
   if (isScanning || bgChecking) return; // 上一次还没回来就不再叠加（审查 F5）
   bgChecking = true;
   try {
     const st = await api('/api/scan_status');
     if (st.error) return;
+    lastBgReconciling = !!st.reconciling;
     // 后台换了一个进程（重启 / 部署了新版本）：旧页面里的图片 id 全部失效，提示刷新
     if (bootRunId && st.run_id && st.run_id !== bootRunId && !updatedBuild) { updatedBuild = (st.app_version || '') + (st.build && st.build !== bootBuild ? '，' + st.build + ' 编译' : ''); renderBanners(); }
     const warns = st.data_warnings || [];
@@ -1725,7 +1727,7 @@ async function bgSyncCheck() {
       if (activeNativeDrag && activeNativeDrag.pageVersion !== lastDataVersion) cancelNativeDrag('version-change');
       updateSourceCounts(st.stats || {}); loadFacets();
       // 「新图直接显示」只在第 1 页自动刷新；翻到后面的页时自动刷新会让整页图往后挪、正在看的图跳走，改为提示条（审查 C2）
-      if (watchDelta > 0 && watchDelta >= verDelta && !pageDragging && (!$('chkWatchAuto').checked || currentPage > 1)) {
+      if (watchDelta > 0 && (watchDelta >= verDelta || (currentPage > 1 && added > 0)) && !pageDragging && (!$('chkWatchAuto').checked || currentPage > 1)) {
         // 只是监控收录了新图、且用户选了「先提示」：不打乱正在看的页面，在网格上方提示「有 N 张新图」（审查功能建议 8）
         watchPendingAdded += Math.max(0, added); watchPendingChanges += watchDelta;
         renderNoticeBar();
