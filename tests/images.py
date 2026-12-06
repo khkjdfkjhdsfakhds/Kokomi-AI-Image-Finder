@@ -334,5 +334,132 @@ def test(binary):
             print("PASS Slice 4 Tomato background screener, SimGlobal current-lib merge, and Stealth/PNG-only cache invalidation")
 
 
+def test_simglobal_multicopy_hashmtime_and_2500_candidate_attribution(binary):
+    import hashlib
+    from PIL.PngImagePlugin import PngInfo
+    with tempfile.TemporaryDirectory(prefix="kokomi-simglobal-fix-") as tmp:
+        home = Path(tmp).resolve()
+        other_qq = home / "qq_other_lib"
+        ori_dir = other_qq / "2026-10" / "Ori"
+        thumb_dir = other_qq / "2026-10" / "Thumb"
+        ori_dir.mkdir(parents=True)
+        thumb_dir.mkdir(parents=True)
+
+        md5_pair = hashlib.md5(b"simglobal-multicopy-pair").hexdigest()
+        tiny_img = Image.new("RGB", (64, 64), (30, 120, 210))
+        # Large Ori copy vs smaller Thumb copy with distinct mtimes & sizes
+        ori_path = ori_dir / f"{md5_pair}.png"
+        thumb_path = thumb_dir / f"{md5_pair}_720.jpg"
+        info = PngInfo()
+        info.add_itxt("Software", "NovelAI")
+        info.add_itxt("Description", "ori pair")
+        tiny_img.save(ori_path, format="PNG", compress_level=0, pnginfo=info)
+        tiny_img.save(thumb_path, format="JPEG", quality=70)
+        assert thumb_path.stat().st_size < ori_path.stat().st_size
+        os.utime(ori_path, (1770001000, 1770001000))
+        os.utime(thumb_path, (1770000500, 1770000500))
+
+        # Second scenario dirs: >2500 raw candidates (600 stale + 1940 live foreign + current-lib match after index 2500)
+        cur_lib = home / "cur_sim_lib"
+        cur_lib.mkdir()
+        bulk_lib = home / "bulk_sim_lib"
+        bulk_lib.mkdir()
+
+        seed_png = cur_lib / "query_target.png"
+        # Use textured image (not uniform solid) so pHash/dHash distance is well-defined
+        tex = Image.new("RGB", (64, 64))
+        for y in range(64):
+            for x in range(64):
+                tex.putpixel((x, y), ((x * 7 + y * 3) % 256, (y * 11) % 256, ((x ^ y) * 5) % 256))
+        tex.save(seed_png, format="PNG", compress_level=1)
+        os.utime(seed_png, (1770002000, 1770002000))
+
+        seed_bytes = seed_png.read_bytes()
+        match_cur = cur_lib / "z_match_in_cur.png"
+        match_cur.write_bytes(seed_bytes)
+        os.utime(match_cur, (1760000000, 1760000000))  # Older than bulk_lib -> sorted past index 2500
+
+        stale_seed = bulk_lib / "stale_0000.png"
+        stale_seed.write_bytes(seed_bytes)
+        os.utime(stale_seed, (1780000000, 1780000000))
+        stale_paths = [stale_seed]
+        for i in range(1, 600):
+            p = bulk_lib / f"stale_{i:04d}.png"
+            os.link(stale_seed, p)
+            stale_paths.append(p)
+        live_seed = bulk_lib / "live_0000.png"
+        live_seed.write_bytes(seed_bytes)
+        os.utime(live_seed, (1775000000, 1775000000))
+        for i in range(1, 1940):
+            p = bulk_lib / f"live_{i:04d}.png"
+            os.link(live_seed, p)
+
+        data = home / "state"
+        data.mkdir()
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "ai_only": False, "sim_index": False,
+        }), encoding="utf-8")
+
+        log_path = data / "运行日志.log"
+
+        # 1) First run: index other_qq + bulk_lib + cur_lib, then enable sim_index and finish hashing
+        with backend(binary, home, data) as (_, url, _):
+            scan(url, other_qq, ai_only=False)
+            assert request(url, "/api/query", {"source": "all"})["total"] == 1
+            scan(url, bulk_lib, ai_only=False)
+            assert request(url, "/api/query", {"source": "all"})["total"] == 2540
+            cur_recs = scan(url, cur_lib, ai_only=False)
+            assert len(cur_recs) == 2
+
+            assert request(url, "/api/set_options", {"sim_index": True})["ok"]
+            wait_for(lambda: (
+                (st := request(url, "/api/scan_status"))
+                and st.get("sim_all_total", 0) >= 2543
+                and st.get("sim_all_done") == st.get("sim_all_total")
+                and not st.get("sim_running")
+            ), seconds=40)
+
+        # 2) Restart backend: multi-copy Ori/Thumb in other_qq MUST already be joined in file_analysis (no re-hash!)
+        log_offset = len(log_path.read_text(encoding="utf-8-sig"))
+        with backend(binary, home, data) as (_, url, _):
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and not st["scanning"] and not st.get("reconciling"), seconds=15)
+            st2 = wait_for(lambda: (
+                (st := request(url, "/api/scan_status"))
+                and st.get("sim_all_total", 0) >= 2543
+                and st.get("sim_all_done") == st.get("sim_all_total")
+                and not st.get("sim_running")
+                and st
+            ), seconds=20)
+            assert st2["sim_all_done"] == st2["sim_all_total"], st2
+            second_log = log_path.read_text(encoding="utf-8-sig")[log_offset:]
+            assert "接着在后台算其它图库里的" not in second_log, second_log
+
+            # 3) Delete 600 newest bulk_lib files -> match_cur sits past index 2500 in raw, yet within first 2000 live hits!
+            for p in stale_paths:
+                p.unlink()
+            cur_recs2 = query = {it["name"]: it for it in request(url, "/api/query", {"source": "all"})["items"]}
+            target_id = cur_recs2["query_target.png"]["id"]
+            match_id = cur_recs2["z_match_in_cur.png"]["id"]
+            sim_res = request(url, "/api/query", {
+                "similar_to": target_id, "similar_scope": "all", "similar_threshold": 90, "page_size": 500,
+            })
+            assert sim_res["total"] == 1942, sim_res["total"]
+            # Find z_match_in_cur.png on the last page (page 4 of 500)
+            last_page = (sim_res["total"] + 499) // 500
+            last_res = request(url, "/api/query", {
+                "similar_to": target_id, "similar_scope": "all", "similar_threshold": 90, "page": last_page, "page_size": 500,
+            })
+            by_name = {it["name"]: it for it in last_res["items"]}
+            assert "z_match_in_cur.png" in by_name, (last_page, len(last_res["items"]), list(by_name)[:5])
+            hit = by_name["z_match_in_cur.png"]
+            assert hit["id"] == match_id and "lib" not in hit, f"Expected current-lib record id={match_id} without foreign lib, got {hit}"
+        print("PASS SimGlobal multi-copy HashMtime/HashSize persistence and >2500 candidate current-library attribution")
+
+
 if __name__ == "__main__":
-    test(Path(sys.argv[1]).resolve())
+    binary = Path(sys.argv[1]).resolve()
+    if sys.argv[2:] == ["--fix-sim"]:
+        test_simglobal_multicopy_hashmtime_and_2500_candidate_attribution(binary)
+    else:
+        test(binary)
+        test_simglobal_multicopy_hashmtime_and_2500_candidate_attribution(binary)

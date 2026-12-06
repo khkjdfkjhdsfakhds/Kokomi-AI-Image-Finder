@@ -349,7 +349,8 @@ namespace TiefseeFilterApp
             string key = string.Join("\n", extras);
             lock (_acctShareLock)
             {
-                if (_sharedExtraAccounts.TryGetValue(key, out var cached)) return cached;
+                string[] cached;
+                if (_sharedExtraAccounts.TryGetValue(key, out cached)) return cached;
                 var arr = extras.ToArray();
                 if (_sharedExtraAccounts.Count < 1024) _sharedExtraAccounts[key] = arr;
                 return arr;
@@ -409,7 +410,8 @@ namespace TiefseeFilterApp
 
         private static List<string> RecordAccountIds(ImageRecord r)
         {
-            var res = new List<string>(1 + (r?.extra_accounts?.Length ?? 0));
+            int extraCount = (r != null && r.extra_accounts != null) ? r.extra_accounts.Length : 0;
+            var res = new List<string>(1 + extraCount);
             ForEachRecordAccount(r, id => res.Add(id));
             return res;
         }
@@ -424,7 +426,7 @@ namespace TiefseeFilterApp
                 return true;
             }
             if (RecordHasAccount(dst, acctId)) return false;
-            var list = new List<string>((dst.extra_accounts?.Length ?? 0) + 1);
+            var list = new List<string>((dst.extra_accounts != null ? dst.extra_accounts.Length : 0) + 1);
             if (dst.extra_accounts != null) list.AddRange(dst.extra_accounts);
             list.Add(acctId);
             dst.extra_accounts = InternExtraAccounts(list);

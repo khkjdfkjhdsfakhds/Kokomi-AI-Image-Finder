@@ -1224,6 +1224,47 @@ def test_library_identity_dynamic_all_and_offline_roots(binary):
         print("PASS Slice 3 explicit library_id, qq->qq_single migration, 3-root qq_single, dynamic qq_all, partial snapshot, offline preservation, and qq_multi subset")
 
 
+def test_qq_library_kind_flag_for_non_ntqq_paths(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-qq-kind-") as tmp:
+        home = Path(tmp).resolve()
+        sync_a = home / "synced_qq_one"
+        sync_b = home / "synced_qq_two"
+        sync_a.mkdir()
+        sync_b.mkdir()
+        png(sync_a / "plain_one.png", {"Software": "NovelAI", "Description": "sync one"})
+        png(sync_b / "plain_two.png", {"Software": "NovelAI", "Description": "sync two"})
+
+        data = home / "state"
+        data.mkdir()
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "ai_only": False, "sim_index": False,
+        }), encoding="utf-8")
+
+        with backend(binary, home, data) as (_, url, _):
+            r_single = request(url, "/api/scan", {
+                "folder": str(sync_a), "kind": "qq_single", "recursive": True, "ai_only": False, "wait": True,
+            })
+            assert r_single.get("ok"), r_single
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and not st["scanning"])
+            st_single = request(url, "/api/scan_status")
+            assert st_single["qq_library"] is True, st_single
+
+            add_multi = request(url, "/api/folder_favs/add", {
+                "kind": "qq_multi", "name": "自选同步QQ", "roots": [str(sync_a), str(sync_b)],
+            })
+            assert add_multi.get("ok"), add_multi
+            m_fav = add_multi["added"]
+            r_multi = request(url, "/api/scan", {
+                "folder": m_fav["path"], "kind": "qq_multi", "library_id": m_fav["library_id"],
+                "roots": [str(sync_a), str(sync_b)], "recursive": True, "ai_only": False, "wait": True,
+            })
+            assert r_multi.get("ok"), r_multi
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and not st["scanning"])
+            st_multi = request(url, "/api/scan_status")
+            assert st_multi["qq_library"] is True, st_multi
+        print("PASS qq_single and qq_multi report qq_library=True even for non-nt_data synced paths")
+
+
 def test_watcher_zero_disk_storm_and_io_guard(binary):
     import hashlib
     import sqlite3
@@ -1495,6 +1536,8 @@ if __name__ == "__main__":
         test_watcher_zero_disk_storm_and_io_guard(binary)
     elif sys.argv[2:] == ["--t5-slice3"]:
         test_fsevents_dir_delete_vs_temp_noise(binary)
+    elif sys.argv[2:] == ["--fix-qq-kind"]:
+        test_qq_library_kind_flag_for_non_ntqq_paths(binary)
     else:
         test_discovery(binary)
         if sys.argv[2:] != ["--discovery-only"]:
@@ -1508,3 +1551,4 @@ if __name__ == "__main__":
             test_library_identity_dynamic_all_and_offline_roots(binary)
             test_watcher_zero_disk_storm_and_io_guard(binary)
             test_fsevents_dir_delete_vs_temp_noise(binary)
+            test_qq_library_kind_flag_for_non_ntqq_paths(binary)

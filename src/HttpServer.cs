@@ -726,11 +726,14 @@ namespace TiefseeFilterApp
         private static List<string> GetBodyStrList(Dictionary<string, object> d, string k)
         {
             var res = new List<string>();
-            if (d == null || !d.TryGetValue(k, out object v) || v == null || v is string) return res;
-            if (v is IEnumerable arr)
+            object v;
+            if (d == null || !d.TryGetValue(k, out v) || v == null || v is string) return res;
+            var arr = v as IEnumerable;
+            if (arr != null)
                 foreach (object o in arr)
                 {
-                    string s = o?.ToString()?.Trim();
+                    string raw = o != null ? o.ToString() : null;
+                    string s = raw != null ? raw.Trim() : null;
                     if (!string.IsNullOrEmpty(s)) res.Add(s);
                 }
             return res;

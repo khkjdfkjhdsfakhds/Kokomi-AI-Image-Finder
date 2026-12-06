@@ -3353,10 +3353,11 @@ function cancelNativeDrag(reason, opts) {
   const had = activeNativeDrag;
   activeNativeDrag = null;
   const { cancel } = getNativeDragHandlers();
-  if (!cancel || !had) return;
+  const resetPv = !!(opts && opts.resetPageVersion);
+  if (!cancel || (!had && !resetPv)) return;
   const pv = Number.isInteger(lastDataVersion) && lastDataVersion >= 0 ? lastDataVersion : 0;
-  const payload = { dragSeq: had.dragSeq, pageVersion: pv, reason: String(reason || 'cancelled') };
-  if (opts && opts.resetPageVersion) payload.resetPageVersion = true;
+  const payload = { dragSeq: had ? had.dragSeq : nativeDragSeq, pageVersion: pv, reason: String(reason || 'cancelled') };
+  if (resetPv) payload.resetPageVersion = true;
   try { cancel.postMessage(payload); } catch (e) {}
 }
 function cardItem(card) { const id = Number(card && card.dataset.id); return currentItems.find(x => x.id === id) || null; }

@@ -147,7 +147,7 @@ namespace TiefseeFilterApp
 
         private static void ApplyQqMapSubset(string folder, List<ImageRecord> recs)
         {
-            ApplyQqMapSubset(string.IsNullOrEmpty(folder) ? Array.Empty<string>() : new[] { folder }, recs);
+            ApplyQqMapSubset(string.IsNullOrEmpty(folder) ? new string[0] : new[] { folder }, recs);
         }
 
         private static void ApplyQqMapSubset(IReadOnlyList<string> roots, List<ImageRecord> recs)
@@ -181,7 +181,7 @@ namespace TiefseeFilterApp
 
         private static Dictionary<string, string> LoadQqMapForKeys(string folder, HashSet<string> wantKeys)
         {
-            return LoadQqMapForKeys(string.IsNullOrEmpty(folder) ? Array.Empty<string>() : new[] { folder }, wantKeys);
+            return LoadQqMapForKeys(string.IsNullOrEmpty(folder) ? new string[0] : new[] { folder }, wantKeys);
         }
 
         private static List<string> CollectQqMapCandidates(IReadOnlyList<string> roots)

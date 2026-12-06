@@ -27,10 +27,10 @@ namespace TiefseeFilterApp
         private const int MaxWatchRetries = 6;
         private static readonly ConcurrentDictionary<string, DateTime> _watchDeniedRoots = new ConcurrentDictionary<string, DateTime>(PathComparer);
         private static readonly TimeSpan WatchDeniedCooldown = TimeSpan.FromSeconds(60);
+#if MACOS
         private static readonly Dictionary<string, FileSystemWatcher> _ntDataWatchers = new Dictionary<string, FileSystemWatcher>(PathComparer);
         private static readonly ConcurrentDictionary<string, byte> _pendingNewSubRoots = new ConcurrentDictionary<string, byte>(PathComparer);
         private static DateTime _nextNtDataProbeUtc = DateTime.MinValue;
-#if MACOS
         private static readonly ConcurrentDictionary<string, (string Root, bool Deleted, DateTime At)> _pendingSubtreeReconciles = new ConcurrentDictionary<string, (string Root, bool Deleted, DateTime At)>(PathComparer);
         private static readonly object _watchDebounceLock = new object();
         private static System.Threading.Timer _watchDebounceTimer;
@@ -67,7 +67,7 @@ namespace TiefseeFilterApp
 #endif
             try
             {
-                foreach (var _ in Directory.EnumerateFileSystemEntries(dir)) break;
+                foreach (string entry in Directory.EnumerateFileSystemEntries(dir)) break;
                 return true;
             }
             catch (UnauthorizedAccessException ex) { denialReason = ex.Message; return false; }
@@ -141,7 +141,8 @@ namespace TiefseeFilterApp
             ClearPendingWatchForFolder(folder);
             lock (_watcherLock)
             {
-                if (_imgWatchers.TryGetValue(norm, out var w))
+                FileSystemWatcher w;
+                if (_imgWatchers.TryGetValue(norm, out w))
                 {
                     try { w.EnableRaisingEvents = false; w.Dispose(); } catch { }
                     _imgWatchers.Remove(norm);
@@ -162,7 +163,8 @@ namespace TiefseeFilterApp
         private static void StartRootWatcherLocked(string folder, bool recursive)
         {
             string norm = TrimDirectoryEnd(folder);
-            if (_imgWatchers.TryGetValue(norm, out var prev))
+            FileSystemWatcher prev;
+            if (_imgWatchers.TryGetValue(norm, out prev))
             {
                 try { prev.EnableRaisingEvents = false; prev.Dispose(); } catch { }
                 _imgWatchers.Remove(norm);
@@ -190,13 +192,14 @@ namespace TiefseeFilterApp
 
         private static void UpdateImageWatcher(string folder, bool recursive, bool enabled)
         {
-            UpdateImageWatchers(string.IsNullOrEmpty(folder) ? Array.Empty<string>() : new[] { folder }, recursive, enabled);
+            UpdateImageWatchers(string.IsNullOrEmpty(folder) ? new string[0] : new[] { folder }, recursive, enabled);
         }
 
         private static void UpdateImageWatchers(IReadOnlyList<string> roots, bool recursive, bool enabled)
         {
             var normRoots = NormalizeDistinctRoots(roots);
-            foreach (string r in normRoots) _watchDeniedRoots.TryRemove(TrimDirectoryEnd(r), out _);
+            DateTime ignoredDenied;
+            foreach (string r in normRoots) _watchDeniedRoots.TryRemove(TrimDirectoryEnd(r), out ignoredDenied);
             if (!enabled || normRoots.Count == 0)
             {
                 StopImageWatcher();
@@ -313,13 +316,13 @@ namespace TiefseeFilterApp
                 try { w.EnableRaisingEvents = false; w.Dispose(); } catch { }
             }
             _imgWatchers.Clear();
+#if MACOS
             foreach (var w in _ntDataWatchers.Values)
             {
                 try { w.EnableRaisingEvents = false; w.Dispose(); } catch { }
             }
             _ntDataWatchers.Clear();
             _pendingNewSubRoots.Clear();
-#if MACOS
             _pendingSubtreeReconciles.Clear();
             lock (_watchDebounceLock)
             {
@@ -376,22 +379,6 @@ namespace TiefseeFilterApp
             if (name.EndsWith("~", StringComparison.Ordinal)) return true;
             string ext = Path.GetExtension(name);
             return !string.IsNullOrEmpty(ext) && WatcherNoiseExts.Contains(ext);
-        }
-
-        private static bool IsKnownQqDirectoryNameMac(string path)
-        {
-            string name = Path.GetFileName(TrimDirectoryEnd(path));
-            if (string.IsNullOrEmpty(name)) return false;
-            if (string.Equals(name, "Ori", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(name, "Thumb", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(name, ".thumb", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(name, "Pic", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(name, "File", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(name, "dataline", StringComparison.OrdinalIgnoreCase))
-                return true;
-            return name.Length == 7 && name[4] == '-'
-                && char.IsDigit(name[0]) && char.IsDigit(name[1]) && char.IsDigit(name[2]) && char.IsDigit(name[3])
-                && char.IsDigit(name[5]) && char.IsDigit(name[6]);
         }
 
         // FSEvents can report a directory rename/removal without child file events.
@@ -464,7 +451,8 @@ namespace TiefseeFilterApp
         private static void OnImageWatcherError(object sender, ErrorEventArgs e)
         {
             Exception ex = e.GetException();
-            string watchRoot = (sender as FileSystemWatcher)?.Path;
+            var fsw = sender as FileSystemWatcher;
+            string watchRoot = fsw != null ? fsw.Path : null;
             if (string.IsNullOrEmpty(watchRoot)) lock (_stateLock) { watchRoot = _currentRoots.FirstOrDefault() ?? _currentFolder; }
             string denial;
             if (ex is UnauthorizedAccessException || (!string.IsNullOrEmpty(watchRoot) && !CanReadDirectory(watchRoot, out denial)))
@@ -511,9 +499,9 @@ namespace TiefseeFilterApp
 
         private static bool HasPendingWatchWork()
         {
-            if (!_pendingImages.IsEmpty || !_pendingDeletes.IsEmpty || !_watcherOverflows.IsEmpty || !_pendingNewSubRoots.IsEmpty) return true;
+            if (!_pendingImages.IsEmpty || !_pendingDeletes.IsEmpty || !_watcherOverflows.IsEmpty) return true;
 #if MACOS
-            if (!_pendingSubtreeReconciles.IsEmpty) return true;
+            if (!_pendingNewSubRoots.IsEmpty || !_pendingSubtreeReconciles.IsEmpty) return true;
 #endif
             List<string> roots; bool scanning; bool recursiveNow;
             lock (_stateLock)
@@ -747,7 +735,8 @@ namespace TiefseeFilterApp
                 {
                     string root = readableRoots[i];
                     string normRoot = TrimDirectoryEnd(root);
-                    if (_watcherOverflows.TryRemove(normRoot, out _))
+                    int ignoredOverflow;
+                    if (_watcherOverflows.TryRemove(normRoot, out ignoredOverflow))
                     {
                         bool reconciled = false;
                         try { reconciled = ReconcileWatchedFolder(root, recursive); }
@@ -1056,7 +1045,8 @@ namespace TiefseeFilterApp
                             RemoveRecordLocked(old);
                             removedCount++;
                         }
-                        if (dedupe && !string.IsNullOrEmpty(nr.md5) && _recByMd5.TryGetValue(nr.md5, out var rep))
+                        ImageRecord rep;
+                        if (dedupe && !string.IsNullOrEmpty(nr.md5) && _recByMd5.TryGetValue(nr.md5, out rep))
                         {
                             if (MergeRecordAccounts(rep, nr)) upgradedCount++;
                         }

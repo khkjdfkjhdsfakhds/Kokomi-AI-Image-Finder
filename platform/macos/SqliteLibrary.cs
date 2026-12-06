@@ -17,6 +17,32 @@ internal static partial class Program
     private static readonly BoundedLruCache<(long FileId, long Mtime, long Size), (string Prompt, string PromptLower, int NegStart)> _macPayloadLru = new(128);
     private static readonly List<ImageRecord> _macTransientRecords = new();
 
+    private static string GetCurrentLibraryKeyMac()
+    {
+        lock (_stateLock) { return _currentLibraryKey ?? ""; }
+    }
+
+    private static void CaptureLibraryStateSnapshotMac(
+        IReadOnlyList<string> explicitRoots,
+        out string libKey, out string libId, out string curFolder, out string libKind, out List<string> rootsCopy)
+    {
+        lock (_stateLock)
+        {
+            libKey = _currentLibraryKey ?? "";
+            libId = _currentLibraryId ?? "";
+            curFolder = _currentFolder ?? "";
+            libKind = _currentLibraryKind ?? "";
+            if (explicitRoots != null)
+                rootsCopy = new List<string>(explicitRoots);
+            else if (_currentRoots.Count > 0)
+                rootsCopy = new List<string>(_currentRoots);
+            else if (curFolder.Length > 0)
+                rootsCopy = new List<string> { curFolder };
+            else
+                rootsCopy = new List<string>();
+        }
+    }
+
     private static void InvalidateMacRecordCache()
     {
         Interlocked.Increment(ref _macProjCacheGen);
@@ -491,9 +517,9 @@ internal static partial class Program
         out int resultCount, out int totalFiles, out int dedupedCount)
     {
         resultCount = 0; totalFiles = 0; dedupedCount = 0;
-        var normRoots = NormalizeDistinctRoots(roots);
+        CaptureLibraryStateSnapshotMac(roots, out _, out string libId, out string curFolder, out string libKind, out var rootsCopy);
+        var normRoots = NormalizeDistinctRoots(rootsCopy);
         if (normRoots.Count == 0) return false;
-        string libId = _currentLibraryId;
         string libKey = ComputeLibraryKeyMac(libId, normRoots, recursive, dedupe);
         var sortedRoots = new List<string>(normRoots);
         sortedRoots.Sort(PathComparer);
@@ -534,8 +560,8 @@ internal static partial class Program
                 }
                 totalFiles = resultCount + dedupedCount;
             }
-            _currentLibraryKey = libKey;
-            RefreshLibraryStatsFromSqliteLocked(db, libKey, normRoots, dedupedCount);
+            lock (_stateLock) { _currentLibraryKey = libKey; }
+            RefreshLibraryStatsFromSqliteLocked(db, libKey, normRoots, dedupedCount, curFolder, libKind);
             return true;
         }
     }
@@ -544,18 +570,20 @@ internal static partial class Program
         List<string> roots, List<AccountDescriptor> accounts, bool recursive, bool dedupe,
         out int resultCount, out int dedupedCount)
     {
-        var normRoots = NormalizeDistinctRoots(roots);
-        string libKey = ComputeLibraryKeyMac(_currentLibraryId, normRoots, recursive, dedupe);
+        CaptureLibraryStateSnapshotMac(roots, out _, out string libId, out string curFolder, out string libKind, out var rootsCopy);
+        var normRoots = NormalizeDistinctRoots(rootsCopy);
+        string libKey = ComputeLibraryKeyMac(libId, normRoots, recursive, dedupe);
         lock (_cacheFileLock)
         {
             IntPtr db = EnsureCacheDbOpenedLocked();
             RebuildLibraryProjectionLocked(db, libKey, normRoots, accounts, recursive, dedupe, out resultCount, out dedupedCount);
-            _currentLibraryKey = libKey;
-            RefreshLibraryStatsFromSqliteLocked(db, libKey, normRoots, dedupedCount);
+            lock (_stateLock) { _currentLibraryKey = libKey; }
+            RefreshLibraryStatsFromSqliteLocked(db, libKey, normRoots, dedupedCount, curFolder, libKind);
         }
     }
 
-    private static void RefreshLibraryStatsFromSqliteLocked(IntPtr db, string libraryKey, IReadOnlyList<string> roots, int dedupedCount)
+    private static void RefreshLibraryStatsFromSqliteLocked(
+        IntPtr db, string libraryKey, IReadOnlyList<string> roots, int dedupedCount, string curFolder, string libKind)
     {
         var stats = NewEmptyStats();
         var qqCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -635,9 +663,9 @@ internal static partial class Program
             if (!string.IsNullOrEmpty(r.origin_tag) || !string.IsNullOrEmpty(r.md5)) ntqq++;
         }
 
-        bool isQqLib = string.Equals(_currentLibraryKind, "qq_all", StringComparison.OrdinalIgnoreCase)
+        bool isQqLib = IsQqLibraryKind(libKind)
             || (roots != null && roots.Any(IsQqLibraryFolder))
-            || IsQqLibraryFolder(_currentFolder)
+            || IsQqLibraryFolder(curFolder)
             || (stats["all"] > 0 && ntqq * 10 >= stats["all"] * 3);
 
         int unmatched = 0;
@@ -819,7 +847,7 @@ internal static partial class Program
             for (int i = 0; i < _macTransientRecords.Count; i++)
                 if (_macTransientRecords[i].id == id) return _macTransientRecords[i];
         }
-        string libKey = _currentLibraryKey;
+        string libKey = GetCurrentLibraryKeyMac();
         if (string.IsNullOrEmpty(libKey)) return null;
         int gen = Volatile.Read(ref _macProjCacheGen);
         long lruKey = ((long)gen << 32) | (uint)id;
@@ -922,7 +950,7 @@ internal static partial class Program
     private static ImageRecord SqliteFindLibraryRecordByMd5Mac(string md5)
     {
         if (string.IsNullOrEmpty(md5)) return null;
-        string libKey = _currentLibraryKey;
+        string libKey = GetCurrentLibraryKeyMac();
         if (string.IsNullOrEmpty(libKey)) return null;
         int id = 0;
         lock (_cacheFileLock)
@@ -992,7 +1020,7 @@ internal static partial class Program
     {
         var ctx = new PreparedQueryContext
         {
-            LibraryKey = _currentLibraryKey,
+            LibraryKey = "",
             NormSrc = (spec.source ?? "all").Trim().ToLowerInvariant(),
             Origin = string.IsNullOrEmpty(spec.origin) ? "all" : spec.origin,
             Model = spec.model ?? "",
@@ -1006,21 +1034,19 @@ internal static partial class Program
 
         string subdir = (spec.subdir ?? "").Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
         ctx.Subdir = subdir;
-        if (subdir.Length > 0)
-        {
-            string cur; int rootCount;
-            lock (_stateLock) { cur = _currentFolder ?? ""; rootCount = _currentRoots.Count; }
-            if (rootCount <= 1 && cur.Length > 0 && Path.IsPathRooted(cur))
-                ctx.SubRoot = DirectoryPrefix(cur);
-        }
-
+        string curFolderSnap; int rootCount;
         List<QqFavorite> favSnap;
         List<AccountDescriptor> acctSnap;
         lock (_stateLock)
         {
+            ctx.LibraryKey = _currentLibraryKey ?? "";
+            curFolderSnap = _currentFolder ?? "";
+            rootCount = _currentRoots.Count;
             favSnap = _config.fav_qqs != null ? new List<QqFavorite>(_config.fav_qqs) : new List<QqFavorite>();
             acctSnap = new List<AccountDescriptor>(_currentAccounts);
         }
+        if (subdir.Length > 0 && rootCount <= 1 && curFolderSnap.Length > 0 && Path.IsPathRooted(curFolderSnap))
+            ctx.SubRoot = DirectoryPrefix(curFolderSnap);
         string acctId = spec.account ?? "";
         if (acctId.Length > 0 && !acctSnap.Any(a => string.Equals(a.Id, acctId, StringComparison.OrdinalIgnoreCase)))
         {
@@ -1368,8 +1394,21 @@ internal static partial class Program
         List<ImageRecord> trans;
         lock (_stateLock) { trans = new List<ImageRecord>(_macTransientRecords); }
         if (trans.Count == 0) return trans;
-        // Apply standard in-memory filter on transient records (rare <= few items)
-        return FilterRecordList(trans, spec);
+        if (!string.IsNullOrEmpty(spec.group))
+        {
+            var md5s = new List<string>();
+            foreach (var r in trans)
+            {
+                string m = !string.IsNullOrEmpty(r.md5) ? r.md5 : r.content_md5;
+                if (!string.IsNullOrEmpty(m) && m.Length == 32) md5s.Add(m);
+            }
+            if (md5s.Count > 0)
+            {
+                var fetched = SqliteQuerySourcesForMd5sMac(md5s, out int archGen, out bool srcFailed);
+                lock (_srcLock) { MergeFetchedSourcesIntoMemLocked(fetched, md5s, archGen, false, srcFailed); }
+            }
+        }
+        return FilterRecordsFromSnapshot(trans, spec);
     }
 
     private static Dictionary<string, object> QueryRecordsMac(FilterSpec spec, int page, int pageSize, string jumpDate, int jumpId)
@@ -1826,7 +1865,7 @@ internal static partial class Program
     // ---------- Facets ----------
     private static void EnsureLibrarySourcesLoadedMac()
     {
-        string libKey = _currentLibraryKey;
+        string libKey = GetCurrentLibraryKeyMac();
         if (string.IsNullOrEmpty(libKey)) return;
         var md5s = new List<string>();
         lock (_cacheFileLock)
@@ -1855,7 +1894,7 @@ internal static partial class Program
 
     private static Dictionary<string, object> GetFacetsMac()
     {
-        string libKey = _currentLibraryKey;
+        string libKey = GetCurrentLibraryKeyMac();
         if (string.IsNullOrEmpty(libKey))
             return new Dictionary<string, object>
             {
@@ -2258,7 +2297,7 @@ internal static partial class Program
     {
         addedCount = 0; upgradedCount = 0; removedCount = 0;
         upsertedFileIds = new List<long>();
-        string libKey = _currentLibraryKey;
+        CaptureLibraryStateSnapshotMac(roots, out string libKey, out _, out string curFolder, out string libKind, out var rootsCopy);
         if (string.IsNullOrEmpty(libKey)) return;
 
         var affectedLogicalKeys = new HashSet<string>(StringComparer.Ordinal);
@@ -2360,7 +2399,7 @@ internal static partial class Program
                 }
 
                 // 4) Reproject affected logical keys (preserving library_image.id!)
-                ReprojectLogicalKeysLocked(db, libKey, roots, accounts, recursive, dedupe, affectedLogicalKeys);
+                ReprojectLogicalKeysLocked(db, libKey, rootsCopy, accounts, recursive, dedupe, affectedLogicalKeys);
 
                 // 5) Compute added/upgraded/removed counts by comparing before/after snapshots
                 using (var aStmt = new SqliteStmtScope(db,
@@ -2419,7 +2458,7 @@ internal static partial class Program
                 SqliteNative.ExecOrThrow(db, "COMMIT;");
                 committed = true;
                 InvalidateMacRecordCache();
-                RefreshLibraryStatsFromSqliteLocked(db, libKey, roots, dedupedCount);
+                RefreshLibraryStatsFromSqliteLocked(db, libKey, rootsCopy, dedupedCount, curFolder, libKind);
             }
             finally
             {
@@ -2431,11 +2470,10 @@ internal static partial class Program
     private static void SqliteApplyMovedRecordsMac(List<KeyValuePair<ImageRecord, string>> moves)
     {
         if (moves == null || moves.Count == 0) return;
-        string libKey = _currentLibraryKey;
-        List<string> roots; List<AccountDescriptor> accounts; bool recursive, dedupe;
+        CaptureLibraryStateSnapshotMac(null, out string libKey, out _, out string curFolder, out string libKind, out var roots);
+        List<AccountDescriptor> accounts; bool recursive, dedupe;
         lock (_stateLock)
         {
-            roots = _currentRoots.Count > 0 ? new List<string>(_currentRoots) : (string.IsNullOrEmpty(_currentFolder) ? new List<string>() : new List<string> { _currentFolder });
             accounts = new List<AccountDescriptor>(_currentAccounts);
             recursive = _currentRecursive;
             dedupe = _currentDedupe;
@@ -2520,7 +2558,7 @@ internal static partial class Program
                 committed = true;
                 InvalidateMacRecordCache();
                 if (!string.IsNullOrEmpty(libKey))
-                    RefreshLibraryStatsFromSqliteLocked(db, libKey, roots, dedupedCount);
+                    RefreshLibraryStatsFromSqliteLocked(db, libKey, roots, dedupedCount, curFolder, libKind);
                 lock (_stateLock) { _dataVersion++; }
             }
             finally
@@ -2532,13 +2570,8 @@ internal static partial class Program
 
     private static int SqliteRefreshSourceArchiveMac()
     {
-        string libKey = _currentLibraryKey;
+        CaptureLibraryStateSnapshotMac(null, out string libKey, out _, out string curFolder, out string libKind, out var roots);
         if (string.IsNullOrEmpty(libKey)) return 0;
-        List<string> roots;
-        lock (_stateLock)
-        {
-            roots = _currentRoots.Count > 0 ? new List<string>(_currentRoots) : (string.IsNullOrEmpty(_currentFolder) ? new List<string>() : new List<string> { _currentFolder });
-        }
         bool hasArchive = HasSourceArchiveData();
         int changed = 0;
         lock (_cacheFileLock)
@@ -2646,7 +2679,7 @@ internal static partial class Program
                 SetMetaTextLocked(db, "proj_sources_sig:" + libKey, srcFailed ? "" : GetExternalSourcesSigMac(roots));
             }
             int.TryParse(GetMetaTextLocked(db, "proj_deduped:" + libKey), NumberStyles.Integer, CultureInfo.InvariantCulture, out int dedupedCount);
-            RefreshLibraryStatsFromSqliteLocked(db, libKey, roots, dedupedCount);
+            RefreshLibraryStatsFromSqliteLocked(db, libKey, roots, dedupedCount, curFolder, libKind);
         }
         if (changed > 0) lock (_stateLock) { _dataVersion++; }
         return changed;
@@ -2654,13 +2687,8 @@ internal static partial class Program
 
     private static int SqliteRefreshQqMapMac()
     {
-        string libKey = _currentLibraryKey;
+        CaptureLibraryStateSnapshotMac(null, out string libKey, out _, out string curFolder, out string libKind, out var roots);
         if (string.IsNullOrEmpty(libKey)) return 0;
-        List<string> roots;
-        lock (_stateLock)
-        {
-            roots = _currentRoots.Count > 0 ? new List<string>(_currentRoots) : (string.IsNullOrEmpty(_currentFolder) ? new List<string>() : new List<string> { _currentFolder });
-        }
         var paths = new List<(int Id, long FileId, string Path, string OldQq, string Md5, List<string> MemberPaths)>();
         var byId = new Dictionary<int, List<string>>();
         lock (_cacheFileLock)
@@ -2758,7 +2786,7 @@ internal static partial class Program
                 committed = true;
                 InvalidateMacRecordCache();
                 int.TryParse(GetMetaTextLocked(db, "proj_deduped:" + libKey), NumberStyles.Integer, CultureInfo.InvariantCulture, out int dedupedCount);
-                RefreshLibraryStatsFromSqliteLocked(db, libKey, roots, dedupedCount);
+                RefreshLibraryStatsFromSqliteLocked(db, libKey, roots, dedupedCount, curFolder, libKind);
             }
             finally
             {
@@ -2839,6 +2867,7 @@ internal static partial class Program
     private static void SqliteRecordTomatoResultMac(ImageRecord r, bool isTomato, int dir, string srcPath, bool stateChanged)
     {
         if (r == null || string.IsNullOrEmpty(r.path)) return;
+        CaptureLibraryStateSnapshotMac(null, out string libKey, out _, out string curFolder, out string libKind, out var roots);
         lock (_cacheFileLock)
         {
             IntPtr db = EnsureCacheDbOpenedLocked();
@@ -2882,7 +2911,6 @@ internal static partial class Program
                     SqliteNative.StepDoneOrThrow(db, upLib.Stmt);
                 }
                 BumpMetaCounterLocked(db, "proj_file_ver");
-                string libKey = _currentLibraryKey;
                 if (!string.IsNullOrEmpty(libKey))
                     SetMetaTextLocked(db, "proj_file_ver:" + libKey, GetMetaTextLocked(db, "proj_file_ver"));
 
@@ -2897,10 +2925,10 @@ internal static partial class Program
             {
                 if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
             }
-            if (!string.IsNullOrEmpty(_currentLibraryKey))
+            if (!string.IsNullOrEmpty(libKey))
             {
-                int.TryParse(GetMetaTextLocked(db, "proj_deduped:" + _currentLibraryKey), NumberStyles.Integer, CultureInfo.InvariantCulture, out int deduped);
-                RefreshLibraryStatsFromSqliteLocked(db, _currentLibraryKey, _currentRoots, deduped);
+                int.TryParse(GetMetaTextLocked(db, "proj_deduped:" + libKey), NumberStyles.Integer, CultureInfo.InvariantCulture, out int deduped);
+                RefreshLibraryStatsFromSqliteLocked(db, libKey, roots, deduped, curFolder, libKind);
             }
         }
         if (stateChanged) lock (_stateLock) { _dataVersion++; }
@@ -2909,7 +2937,7 @@ internal static partial class Program
     private static List<ImageRecord> SqliteFetchUncheckedTomatoBatchMac(int limit, HashSet<long> transientSkips)
     {
         var list = new List<ImageRecord>();
-        string libKey = _currentLibraryKey;
+        string libKey = GetCurrentLibraryKeyMac();
         if (string.IsNullOrEmpty(libKey)) return list;
         lock (_cacheFileLock)
         {
@@ -2945,7 +2973,7 @@ internal static partial class Program
     {
         totalCount = 0; doneCount = 0; animCount = 0;
         var list = new List<ImageRecord>();
-        string libKey = _currentLibraryKey;
+        string libKey = GetCurrentLibraryKeyMac();
         if (string.IsNullOrEmpty(libKey)) return list;
         lock (_cacheFileLock)
         {
@@ -2993,6 +3021,7 @@ internal static partial class Program
     private static void SqliteBatchSaveAnimResultsMac(List<(long FileId, long Mtime, long Size, char Anim)> batch)
     {
         if (batch == null || batch.Count == 0) return;
+        CaptureLibraryStateSnapshotMac(null, out string libKey, out _, out string curFolder, out string libKind, out var roots);
         bool anyAnimFound = false;
         lock (_cacheFileLock)
         {
@@ -3031,16 +3060,16 @@ internal static partial class Program
                 if (anyAnimFound)
                 {
                     BumpMetaCounterLocked(db, "proj_file_ver");
-                    if (!string.IsNullOrEmpty(_currentLibraryKey))
-                        SetMetaTextLocked(db, "proj_file_ver:" + _currentLibraryKey, GetMetaTextLocked(db, "proj_file_ver"));
+                    if (!string.IsNullOrEmpty(libKey))
+                        SetMetaTextLocked(db, "proj_file_ver:" + libKey, GetMetaTextLocked(db, "proj_file_ver"));
                 }
                 SqliteNative.ExecOrThrow(db, "COMMIT;");
                 committed = true;
                 if (anyAnimFound) InvalidateMacRecordCache();
-                if (anyAnimFound && !string.IsNullOrEmpty(_currentLibraryKey))
+                if (anyAnimFound && !string.IsNullOrEmpty(libKey))
                 {
-                    int.TryParse(GetMetaTextLocked(db, "proj_deduped:" + _currentLibraryKey), NumberStyles.Integer, CultureInfo.InvariantCulture, out int deduped);
-                    RefreshLibraryStatsFromSqliteLocked(db, _currentLibraryKey, _currentRoots, deduped);
+                    int.TryParse(GetMetaTextLocked(db, "proj_deduped:" + libKey), NumberStyles.Integer, CultureInfo.InvariantCulture, out int deduped);
+                    RefreshLibraryStatsFromSqliteLocked(db, libKey, roots, deduped, curFolder, libKind);
                 }
             }
             finally
@@ -3093,7 +3122,7 @@ internal static partial class Program
     private static Dictionary<int, int> SqliteResolveCurrentLibIdsForFilesMac(List<(long FileId, string Md5)> candidates)
     {
         var resolved = new Dictionary<int, int>(); // index -> library_image.id
-        string libKey = _currentLibraryKey;
+        string libKey = GetCurrentLibraryKeyMac();
         if (string.IsNullOrEmpty(libKey) || candidates == null || candidates.Count == 0) return resolved;
 
         var byFileId = new Dictionary<long, int>();
@@ -3150,7 +3179,7 @@ internal static partial class Program
     {
         byMd5Hash = new Dictionary<string, (int State, ulong P, ulong D)>(StringComparer.OrdinalIgnoreCase);
         var list = new List<ImageRecord>();
-        string libKey = _currentLibraryKey;
+        string libKey = GetCurrentLibraryKeyMac();
         if (string.IsNullOrEmpty(libKey)) return list;
 
         lock (_cacheFileLock)
@@ -3201,27 +3230,5 @@ internal static partial class Program
             }
         }
         return list;
-    }
-
-    private static List<ImageRecord> FilterRecordList(List<ImageRecord> sourceList, FilterSpec spec)
-    {
-        var matched = new List<ImageRecord>();
-        string normSrc = (spec.source ?? "all").Trim().ToLowerInvariant();
-        string origin = string.IsNullOrEmpty(spec.origin) ? "all" : spec.origin;
-        foreach (var r in sourceList)
-        {
-            if (r == null) continue;
-            if (spec.only_ids != null && spec.only_ids.Count > 0 && !spec.only_ids.Contains(r.id)) continue;
-            if (normSrc == "anim") { if (!IsAnimRecord(r)) continue; }
-            else if (normSrc == "ai") { if (r.source == "none" && !IsTomatoRecord(r) && !IsAnimRecord(r)) continue; }
-            else if (normSrc == "tomato") { if (!(r.source == "none" && IsTomatoRecord(r))) continue; }
-            else if (normSrc == "meta") { if (r.source == "none") continue; }
-            else if (normSrc != "all" && r.source != normSrc) continue;
-            if (origin == "ori" && r.origin_tag != "ori") continue;
-            if (origin == "thumb" && r.origin_tag != "thumb") continue;
-            if (origin == "other" && !string.IsNullOrEmpty(r.origin_tag)) continue;
-            matched.Add(r);
-        }
-        return SortRecords(matched, spec.sort);
     }
 }

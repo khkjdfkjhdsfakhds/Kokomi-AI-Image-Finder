@@ -76,11 +76,14 @@ namespace TiefseeFilterApp
             var sw = Stopwatch.StartNew();
             var roots = new List<KeyValuePair<string, string>>();   // (数据文件夹, 怎么找到的)
             var seen = new HashSet<string>(PathComparer);
-            void AddRoot(string root, string how)
+            Action<string, string> AddRoot = delegate (string root, string how)
             {
                 if (root != null && seen.Add(root)) roots.Add(new KeyValuePair<string, string>(root, how));
-            }
-            void AddCandidate(string path, string how) => AddRoot(NormalizeQqRoot(path), how);
+            };
+            Action<string, string> AddCandidate = delegate (string path, string how)
+            {
+                AddRoot(NormalizeQqRoot(path), how);
+            };
 
 #if MACOS
             bool permissionDenied = false;

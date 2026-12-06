@@ -577,6 +577,127 @@ def test_reconcile_vanished_and_denied_files(binary):
         print("PASS background reconcile vanished-file cleanup and chmod 000 cache protection with 0 ERROR logs")
 
 
+def test_transient_records_respect_all_filters(binary):
+    import hashlib
+    with tempfile.TemporaryDirectory(prefix="kokomi-transient-filters-") as tmp:
+        home = Path(tmp).resolve()
+        qq_base = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ"
+        acct_a = "nt_qq_trans_alpha"
+        acct_b = "nt_qq_trans_bravo"
+        pic_a = qq_base / acct_a / "nt_data/Pic/2024-06/Ori"
+        pic_b = qq_base / acct_b / "nt_data/Pic/2026-06/Ori"
+        pic_a.mkdir(parents=True)
+        pic_b.mkdir(parents=True)
+
+        md5_a = hashlib.md5(b"transient-alpha-qq").hexdigest()
+        md5_b = hashlib.md5(b"cached-bravo-qq").hexdigest()
+        cached_b = pic_b / f"{md5_b}.png"
+        png(cached_b, {
+            "Software": "NovelAI", "Source": "NovelAI Diffusion V5 0ADF9AB7",
+            "Description": "1girl, cat, sky", "Comment": {"prompt": "1girl, cat, sky", "uc": "fog"},
+        })
+        os.utime(cached_b, (1781000000, 1781000000))  # 2026-06
+
+        data = home / "state"
+        data.mkdir()
+        (data / "image_sources.tsv").write_text(
+            "#md5\tqq\tgroup\ttime\tkind\tactor\tmsg_id\n"
+            f"{md5_a}\t911111111\t7000001\t1718409600\td\t0\tmsg-a\n"
+            f"{md5_b}\t922222222\t7000002\t1781000000\td\t0\tmsg-b\n",
+            encoding="utf-8",
+        )
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "ai_only": False, "sim_index": False,
+            "fav_qqs": [{"qq": "922222222", "note": "BravoFav"}],
+        }), encoding="utf-8")
+
+        # Seed qq_multi across acct_a + acct_b first so it saves into folder_favs & last_library
+        with backend(binary, home, data) as (_, url, _):
+            add_multi = request(url, "/api/folder_favs/add", {
+                "kind": "qq_multi", "name": "TransientFilterMulti", "account_ids": [acct_a, acct_b],
+            })
+            assert add_multi.get("ok"), add_multi
+            m_fav = add_multi["added"]
+            assert request(url, "/api/scan", {
+                "folder": m_fav["path"], "kind": "qq_multi", "library_id": m_fav["library_id"],
+                "account_ids": [acct_a, acct_b], "recursive": True, "ai_only": False, "wait": True,
+            }).get("ok")
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and not st["scanning"])
+            star_id = query(url, source="all")[cached_b.name]["id"]
+            assert request(url, "/api/star", {"ids": [star_id], "starred": True})["ok"]
+
+        # Create uncached transient file in acct_a and chmod 0 during reconcile parse pause
+        trans_a = pic_a / f"{md5_a}.png"
+        png(trans_a, {})
+        os.utime(trans_a, (1718409600, 1718409600))  # 2024-06-15
+        trans_mode = stat.S_IMODE(trans_a.stat().st_mode)
+        log_path = data / "运行日志.log"
+        log_off = len(log_path.read_text(encoding="utf-8-sig"))
+
+        try:
+            with backend(binary, home, data, env={
+                "KOKOMI_TEST_RECONCILE_DELAY_MS": "200",
+                "KOKOMI_TEST_RECONCILE_PAUSE_BEFORE_PARSE_MS": "2000",
+            }) as (_, url, _):
+                wait_for(lambda: "测试钩子：对账枚举完成，解析前暂停" in log_path.read_text(encoding="utf-8-sig")[log_off:])
+                trans_a.chmod(0)
+                wait_for(lambda: not request(url, "/api/scan_status").get("reconciling"), seconds=15)
+
+                all_items = query(url, source="all")
+                assert {trans_a.name, cached_b.name} == set(all_items), all_items
+                trans_id = all_items[trans_a.name]["id"]
+
+                # Active filters MUST exclude the transient record when it does not match!
+                assert trans_a.name not in query(url, source="all", account=acct_b)
+                assert trans_a.name not in query(url, source="all", qq="922222222")
+                assert trans_a.name not in query(url, source="all", group="7000002")
+                assert trans_a.name not in query(url, source="all", fav_only=True)
+                assert trans_a.name not in query(url, source="all", starred_only=True)
+                assert trans_a.name not in query(url, source="all", date_from="2026-01-01")
+                assert trans_a.name not in query(url, source="all", family="NAI V5 Full")
+                assert trans_a.name not in query(url, source="all", model="NovelAI Diffusion V5")
+                assert trans_a.name not in query(url, source="all", prompt="cat", prompt_scope="pos")
+
+                # Filters that DO match transient record must include it (plus keep_ids)!
+                assert set(query(url, source="all", account=acct_a)) == {trans_a.name}
+                assert set(query(url, source="all", qq="911111111")) == {trans_a.name}
+                assert set(query(url, source="all", group="7000001")) == {trans_a.name}
+                assert set(query(url, source="all", date_from="2024-06-14", date_to="2024-06-16")) == {trans_a.name}
+                assert set(query(url, source="all", starred_only=True, keep_ids=[trans_id])) == {cached_b.name, trans_a.name}
+        finally:
+            if trans_a.exists():
+                trans_a.chmod(trans_mode)
+
+        # Also verify subdir filter for transient file in a normal folder library
+        sub_home = home / "folder_sub_trans"
+        (sub_home / "sub_keep").mkdir(parents=True)
+        (sub_home / "sub_other").mkdir(parents=True)
+        sub_cached = sub_home / "sub_other" / "cached.png"
+        png(sub_cached, {"Software": "NovelAI", "Description": "cached sub"})
+        sub_data = home / "state_sub"
+        with backend(binary, home, sub_data) as (_, url, _):
+            scan(url, sub_home, ai_only=False)
+        sub_trans = sub_home / "sub_keep" / "denied_sub.png"
+        png(sub_trans, {})
+        sub_mode = stat.S_IMODE(sub_trans.stat().st_mode)
+        sub_log = sub_data / "运行日志.log"
+        sub_off = len(sub_log.read_text(encoding="utf-8-sig"))
+        try:
+            with backend(binary, home, sub_data, env={
+                "KOKOMI_TEST_RECONCILE_DELAY_MS": "200",
+                "KOKOMI_TEST_RECONCILE_PAUSE_BEFORE_PARSE_MS": "2000",
+            }) as (_, url, _):
+                wait_for(lambda: "测试钩子：对账枚举完成，解析前暂停" in sub_log.read_text(encoding="utf-8-sig")[sub_off:])
+                sub_trans.chmod(0)
+                wait_for(lambda: not request(url, "/api/scan_status").get("reconciling"), seconds=15)
+                assert set(query(url, source="all", subdir="sub_other")) == {sub_cached.name}
+                assert set(query(url, source="all", subdir="sub_keep")) == {sub_trans.name}
+        finally:
+            if sub_trans.exists():
+                sub_trans.chmod(sub_mode)
+        print("PASS transient unreadable records honor all FilterSpec predicates (account/qq/group/fav/star/date/family/model/prompt/subdir)")
+
+
 def test_bom_png_chunks(binary):
     with tempfile.TemporaryDirectory(prefix="kokomi-bom-png-") as tmp:
         home = Path(tmp).resolve()
@@ -941,6 +1062,96 @@ def test_virtual_multi_delete_and_lock_safety(binary):
         print("PASS Slice 3 virtual qq_all/qq_multi projection-only delete preserves shared underlying rows and single library")
 
 
+def test_virtual_fav_does_not_block_single_purge(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-fix-delete-") as tmp:
+        home = Path(tmp).resolve()
+        qq_base = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ"
+        acct_a = "nt_qq_purge_a"
+        acct_b = "nt_qq_purge_b"
+        pic_a = qq_base / acct_a / "nt_data/Pic"
+        pic_b = qq_base / acct_b / "nt_data/Pic"
+        (pic_a / "2026-06/Ori").mkdir(parents=True)
+        (pic_b / "2026-06/Ori").mkdir(parents=True)
+        other_dir = home / "other_unrelated"
+        other_dir.mkdir()
+
+        img_a = pic_a / "2026-06/Ori/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png"
+        img_b = pic_b / "2026-06/Ori/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png"
+        img_other = other_dir / "other.png"
+        png(img_a, {"Software": "NovelAI", "Description": "purge alpha"})
+        png(img_b, {"Software": "NovelAI", "Description": "purge bravo"})
+        png(img_other, {"Software": "NovelAI", "Description": "purge other"})
+
+        data = home / "state"
+        data.mkdir()
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "ai_only": False, "sim_index": False,
+        }), encoding="utf-8")
+        sqlite_path = data / "tiefsee_filter_cache.sqlite"
+
+        with backend(binary, home, data) as (_, url, _):
+            r_a = request(url, "/api/scan", {"folder": str(pic_a), "kind": "qq_single", "recursive": True, "ai_only": False, "wait": True})
+            assert r_a.get("ok"), r_a
+            wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
+
+            r_b = request(url, "/api/scan", {"folder": str(pic_b), "kind": "qq_single", "recursive": True, "ai_only": False, "wait": True})
+            assert r_b.get("ok"), r_b
+            wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
+
+            r_all = request(url, "/api/scan", {"folder": "全部 QQ 账号", "kind": "qq_all", "recursive": True, "ai_only": False, "wait": True})
+            assert r_all.get("ok"), r_all
+            wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
+
+            # 1) Switch to unrelated folder so qq_all is INACTIVE -> deleting qq_single A MUST purge img_a!
+            assert request(url, "/api/scan", {"folder": str(other_dir), "recursive": True, "ai_only": False, "wait": True}).get("ok")
+            wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
+
+            prev_inactive = request(url, "/api/library_delete_preview", {"path": str(pic_a), "library_id": r_a["library_id"]})
+            assert prev_inactive.get("ok") and prev_inactive["shared"] == 0 and prev_inactive["index"] >= 1, prev_inactive
+            del_inactive = request(url, "/api/library_delete", {"path": str(pic_a), "library_id": r_a["library_id"]})
+            assert del_inactive.get("ok") and del_inactive["index"] >= 1, del_inactive
+
+            with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+                paths_now = {row[0] for row in conn.execute("SELECT path FROM file")}
+            assert str(img_a) not in paths_now and {str(img_b), str(img_other)} <= paths_now, paths_now
+
+            # 2) Re-add qq_single A, then make qq_all ACTIVE -> deleting qq_single A MUST keep img_a protected!
+            r_a2 = request(url, "/api/scan", {"folder": str(pic_a), "kind": "qq_single", "recursive": True, "ai_only": False, "wait": True})
+            assert r_a2.get("ok"), r_a2
+            wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
+            assert request(url, "/api/scan", {"folder": "全部 QQ 账号", "kind": "qq_all", "library_id": r_all["library_id"], "recursive": True, "ai_only": False, "wait": True}).get("ok")
+            wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
+
+            prev_active = request(url, "/api/library_delete_preview", {"path": str(pic_a), "library_id": r_a2["library_id"]})
+            assert prev_active.get("ok") and prev_active["shared"] >= 1 and prev_active["index"] == 0, prev_active
+            del_active = request(url, "/api/library_delete", {"path": str(pic_a), "library_id": r_a2["library_id"]})
+            assert del_active.get("ok") and del_active["index"] == 0, del_active
+
+            with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+                paths_now = {row[0] for row in conn.execute("SELECT path FROM file")}
+            assert str(img_a) in paths_now, paths_now
+
+            # 3) Another physical library (e.g. parent folder of pic_a) sharing img_a also protects it when qq_all is inactive!
+            r_a3 = request(url, "/api/scan", {"folder": str(pic_a), "kind": "qq_single", "recursive": True, "ai_only": False, "wait": True})
+            assert r_a3.get("ok"), r_a3
+            wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
+            r_parent = request(url, "/api/scan", {"folder": str(pic_a.parent), "kind": "folder", "recursive": True, "ai_only": False, "wait": True})
+            assert r_parent.get("ok"), r_parent
+            wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
+            assert request(url, "/api/scan", {"folder": str(other_dir), "recursive": True, "ai_only": False, "wait": True}).get("ok")
+            wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
+
+            prev_shared = request(url, "/api/library_delete_preview", {"path": str(pic_a), "library_id": r_a3["library_id"]})
+            assert prev_shared.get("ok") and prev_shared["shared"] >= 1 and prev_shared["index"] == 0, prev_shared
+            del_shared = request(url, "/api/library_delete", {"path": str(pic_a), "library_id": r_a3["library_id"]})
+            assert del_shared.get("ok") and del_shared["index"] == 0, del_shared
+
+            with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+                paths_now = {row[0] for row in conn.execute("SELECT path FROM file")}
+            assert str(img_a) in paths_now, paths_now
+        print("PASS inactive qq_all does not block qq_single purge while active qq_all and sibling folder favorite protect shared cache rows")
+
+
 def test_reconcile_subphase_profiling_and_accuracy(binary):
     import re
     with tempfile.TemporaryDirectory(prefix="kokomi-t5-slice1-") as tmp:
@@ -1005,6 +1216,113 @@ def test_reconcile_subphase_profiling_and_accuracy(binary):
         print("PASS Slice 1 reconcile sub-phase timing breakdown, covering index plan, and add/update/delete accuracy")
 
 
+def test_reconcile_10k_benchmark(binary):
+    import hashlib
+    import re
+    with tempfile.TemporaryDirectory(prefix="kokomi-t5-10k-bench-") as tmp:
+        home = Path(tmp).resolve()
+        pic = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_bench/nt_data/Pic"
+        dirs = []
+        for year, months in ((2025, range(1, 13)), (2026, range(1, 9))):
+            for m in months:
+                for sub in ("Ori", "Thumb"):
+                    d = pic / f"{year:04d}-{m:02d}" / sub
+                    d.mkdir(parents=True)
+                    dirs.append(d)
+        assert len(dirs) == 40, len(dirs)
+
+        seed_a = home / "bench_seed_a.png"
+        png(seed_a, {"Software": "NovelAI", "Description": "bench-initial"})
+        fixed_t = 1770000000
+        os.utime(seed_a, (fixed_t, fixed_t))
+
+        all_files = []
+        for idx in range(10000):
+            md5_hex = hashlib.md5(f"bench-init-{idx}".encode()).hexdigest()
+            p = dirs[idx % 40] / f"{md5_hex}.png"
+            os.link(seed_a, p)
+            all_files.append(p)
+
+        data = home / "state"
+        data.mkdir()
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "ai_only": False, "sim_index": False,
+        }), encoding="utf-8")
+        log_path = data / "运行日志.log"
+
+        # 1) Initial 10k scan
+        with backend(binary, home, data) as (_, url, _):
+            assert request(url, "/api/scan", {
+                "folder": str(pic), "kind": "qq_single", "recursive": True, "ai_only": False, "wait": True,
+            }).get("ok")
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and not st["scanning"], seconds=45)
+            assert request(url, "/api/query", {"source": "all"})["total"] == 10000
+
+        # 2) Steady 0-delta reconcile benchmark
+        log_off = len(log_path.read_text(encoding="utf-8-sig"))
+        with backend(binary, home, data) as (_, url, _):
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and st.get("folder") and not st["scanning"] and not st.get("reconciling"), seconds=30)
+            assert request(url, "/api/query", {"source": "all"})["total"] == 10000
+        steady_log = log_path.read_text(encoding="utf-8-sig")[log_off:]
+        steady_lines = [ln for ln in steady_log.splitlines() if "后台对账完成 " in ln]
+        assert steady_lines, steady_log
+        steady_line = steady_lines[-1]
+        for metric in ("totalMs=", "enumDirsMs=", "enumEntriesMs=", "sqliteDiffMs=", "deleteStaleMs=", "parseMs=", "publishMs="):
+            assert re.search(metric + r"\d+", steady_line), f"Missing {metric} in {steady_line}"
+        assert "文件 10000" in steady_line and "新解析 0，移除 0" in steady_line, steady_line
+        steady_total_ms = int(re.search(r"totalMs=(\d+)", steady_line).group(1))
+        assert steady_total_ms < 15000, f"10k steady reconcile too slow: {steady_line}"
+
+        # 3) Delta reconcile: 100 deleted, 100 updated (unlink before write to keep seed inode clean!), 100 added
+        del_files = all_files[:100]
+        upd_files = all_files[100:200]
+        for p in del_files:
+            p.unlink()
+        upd_seed = home / "bench_seed_upd.png"
+        png(upd_seed, {"Software": "NovelAI", "Description": "bench-updated"})
+        os.utime(upd_seed, (fixed_t + 30, fixed_t + 30))
+        for p in upd_files:
+            p.unlink()
+            os.link(upd_seed, p)
+        add_dir = pic / "2026-09/Ori"
+        add_dir.mkdir(parents=True)
+        add_seed = home / "bench_seed_add.png"
+        png(add_seed, {"Software": "NovelAI", "Description": "bench-added"})
+        os.utime(add_seed, (fixed_t + 60, fixed_t + 60))
+        add_files = []
+        for idx in range(100):
+            md5_hex = hashlib.md5(f"bench-add-{idx}".encode()).hexdigest()
+            p = add_dir / f"{md5_hex}.png"
+            os.link(add_seed, p)
+            add_files.append(p)
+
+        log_off2 = len(log_path.read_text(encoding="utf-8-sig"))
+        with backend(binary, home, data) as (_, url, _):
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and st.get("folder") and not st["scanning"] and not st.get("reconciling"), seconds=30)
+            q_all = request(url, "/api/query", {"source": "all"})
+            assert q_all["total"] == 10000, q_all["total"]
+            q_upd = request(url, "/api/query", {"source": "all", "prompt": '"bench-updated"'})
+            assert q_upd["total"] == 100, q_upd["total"]
+            q_add = request(url, "/api/query", {"source": "all", "prompt": '"bench-added"'})
+            assert q_add["total"] == 100, q_add["total"]
+            q_init = request(url, "/api/query", {"source": "all", "prompt": '"bench-initial"'})
+            assert q_init["total"] == 9800, q_init["total"]
+
+        full_log = log_path.read_text(encoding="utf-8-sig")
+        assert "[ERROR]" not in full_log, full_log
+        delta_lines = [ln for ln in full_log[log_off2:].splitlines() if "后台对账完成 " in ln]
+        assert delta_lines, full_log[log_off2:]
+        delta_line = delta_lines[-1]
+        for metric in ("totalMs=", "enumDirsMs=", "enumEntriesMs=", "sqliteDiffMs=", "deleteStaleMs=", "parseMs=", "publishMs="):
+            assert re.search(metric + r"\d+", delta_line), f"Missing {metric} in {delta_line}"
+        assert "文件 10000" in delta_line and "新解析 200，移除 100" in delta_line, delta_line
+        delta_total_ms = int(re.search(r"totalMs=(\d+)", delta_line).group(1))
+        assert delta_total_ms < 15000, f"10k delta reconcile too slow: {delta_line}"
+        steady_metrics = " ".join(re.findall(r"\w+Ms=\d+", steady_line))
+        delta_metrics = " ".join(re.findall(r"\w+Ms=\d+", delta_line))
+        print(f"PASS 10k synthetic reconcile benchmark (steady: {steady_metrics}; delta_100d_100u_100a: {delta_metrics}; 0 ERRORs)")
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     only = sys.argv[2:]
@@ -1016,6 +1334,12 @@ if __name__ == "__main__":
         test_virtual_multi_delete_and_lock_safety(binary)
     elif only == ["--t5-slice1"]:
         test_reconcile_subphase_profiling_and_accuracy(binary)
+    elif only == ["--fix-transient"]:
+        test_transient_records_respect_all_filters(binary)
+    elif only == ["--fix-delete"]:
+        test_virtual_fav_does_not_block_single_purge(binary)
+    elif only == ["--bench-10k"]:
+        test_reconcile_10k_benchmark(binary)
     else:
         test(binary)
         test_bom_png_chunks(binary)
@@ -1024,5 +1348,8 @@ if __name__ == "__main__":
         test_sqlite_v2_query_and_facets_slice2(binary)
         test_library_delete_rollback(binary)
         test_virtual_multi_delete_and_lock_safety(binary)
+        test_virtual_fav_does_not_block_single_purge(binary)
         test_reconcile_vanished_and_denied_files(binary)
+        test_transient_records_respect_all_filters(binary)
         test_reconcile_subphase_profiling_and_accuracy(binary)
+        test_reconcile_10k_benchmark(binary)

@@ -185,7 +185,7 @@ namespace TiefseeFilterApp
 
         private static bool SameRoots(IReadOnlyList<string> r1, IReadOnlyList<string> r2)
         {
-            int c1 = r1?.Count ?? 0, c2 = r2?.Count ?? 0;
+            int c1 = r1 != null ? r1.Count : 0, c2 = r2 != null ? r2.Count : 0;
             if (c1 != c2) return false;
             for (int i = 0; i < c1; i++)
                 if (!string.Equals(TrimDirectoryEnd(r1[i]), TrimDirectoryEnd(r2[i]), PathComparison)) return false;
@@ -336,7 +336,8 @@ namespace TiefseeFilterApp
 
         private static List<FileInfo> EnumerateImagesSafe(string folder, bool recursive, out bool permissionDenied)
         {
-            return EnumerateImagesSafe(folder, recursive, out permissionDenied, out _);
+            bool ignoredIncomplete;
+            return EnumerateImagesSafe(folder, recursive, out permissionDenied, out ignoredIncomplete);
         }
 
         private static List<FileInfo> EnumerateImagesSafe(string folder, bool recursive, out bool permissionDenied, out bool incomplete)
@@ -1190,10 +1191,24 @@ namespace TiefseeFilterApp
                 if (needRebuild)
                 {
                     var transList = transientReadFailed.IsEmpty ? new List<ImageRecord>() : transientReadFailed.ToList();
-                    foreach (var tr in transList)
+                    if (transList.Count > 0)
                     {
-                        InitRecordAccount(tr, accounts);
-                        tr.id = Interlocked.Increment(ref _nextRecordId);
+                        var transMd5s = new List<string>();
+                        foreach (var tr in transList)
+                            if (!string.IsNullOrEmpty(tr.md5) && tr.md5.Length == 32) transMd5s.Add(tr.md5);
+                        int transArchGen = 0; bool transSrcFailed = false;
+                        var transFetched = transMd5s.Count > 0 ? SqliteQuerySourcesForMd5sMac(transMd5s, out transArchGen, out transSrcFailed) : null;
+                        lock (_srcLock)
+                        {
+                            if (transFetched != null) MergeFetchedSourcesIntoMemLocked(transFetched, transMd5s, transArchGen, false, transSrcFailed);
+                            foreach (var tr in transList) HydrateSourceDisplayFieldsLocked(tr);
+                        }
+                        foreach (var tr in transList)
+                        {
+                            tr.display_time = ResolveDisplayTime(tr);
+                            InitRecordAccount(tr, accounts);
+                            tr.id = Interlocked.Increment(ref _nextRecordId);
+                        }
                     }
                     lock (_stateLock)
                     {
@@ -1213,10 +1228,10 @@ namespace TiefseeFilterApp
                 }
                 else
                 {
-                    if (string.IsNullOrEmpty(_currentLibraryKey))
+                    if (string.IsNullOrEmpty(GetCurrentLibraryKeyMac()))
                         SqliteTryLoadLibrarySnapshotMac(roots, accounts, recursive, dedupeOriThumb, out resultCount, out _, out deduped);
                     else
-                        resultCount = _stats != null && _stats.TryGetValue("all", out int curAll) ? curAll : 0;
+                        lock (_stateLock) { resultCount = _stats != null && _stats.TryGetValue("all", out int curAll) ? curAll : 0; }
                     lock (_stateLock)
                     {
                         if (token != _scanToken) return;
@@ -1516,9 +1531,7 @@ namespace TiefseeFilterApp
                 if (!string.IsNullOrEmpty(r.sender_qq)) { qqCounts.TryGetValue(r.sender_qq, out c); qqCounts[r.sender_qq] = c + 1; }
                 if (!string.IsNullOrEmpty(r.origin_tag) || !string.IsNullOrEmpty(r.md5)) ntqq++;
             }
-            _isQqLibrary = string.Equals(_currentLibraryKind, "qq_all", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(_currentLibraryKind, "qq_multi", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(_currentLibraryKind, "qq_single", StringComparison.OrdinalIgnoreCase)
+            _isQqLibrary = IsQqLibraryKind(_currentLibraryKind)
                 || _currentRoots.Any(IsQqLibraryFolder)
                 || IsQqLibraryFolder(_currentFolder)
                 || (_records.Count > 0 && ntqq * 10 >= _records.Count * 3);
@@ -1534,6 +1547,14 @@ namespace TiefseeFilterApp
         // 当前图库是不是 QQ 缓存图（2026-12-03）：路径在 QQ 的 nt_qq 目录下，或三成以上的图在 Ori / Thumb 目录里、文件名是 QQ 的 32 位编码。
         // 不是时网页隐藏 QQ 专属的功能（去重、发送者、群、Ori/Thumb 目录、QQ 收藏、QCE）。
         private static bool _isQqLibrary = true;
+
+        internal static bool IsQqLibraryKind(string kind)
+        {
+            return string.Equals(kind, "qq_all", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(kind, "qq_multi", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(kind, "qq_single", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(kind, "qq", StringComparison.OrdinalIgnoreCase);
+        }
 
         private static bool IsQqLibraryFolder(string folder)
         {
