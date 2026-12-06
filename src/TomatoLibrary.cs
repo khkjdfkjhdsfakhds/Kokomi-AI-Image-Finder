@@ -45,14 +45,17 @@ namespace TiefseeFilterApp
         }
         private static void ScheduleTomatoScan(int delayMs)
         {
-            var old = _tomatoBgTimer;
-            _tomatoBgTimer = new System.Threading.Timer(delegate
+            lock (_tomatoLock)
             {
-                if (!_running || _scanning || _reconciling) return;
-                lock (_tomatoLock) { EnsureTomatoThreadStartedLocked(); }
-                _tomatoSignal.Set();
-            }, null, delayMs, System.Threading.Timeout.Infinite);
-            if (old != null) { try { old.Dispose(); } catch { } }
+                var old = _tomatoBgTimer;
+                _tomatoBgTimer = new System.Threading.Timer(delegate
+                {
+                    if (!_running || _scanning || _reconciling) return;
+                    lock (_tomatoLock) { EnsureTomatoThreadStartedLocked(); }
+                    _tomatoSignal.Set();
+                }, null, delayMs, System.Threading.Timeout.Infinite);
+                if (old != null) { try { old.Dispose(); } catch { } }
+            }
         }
 #endif
 
@@ -199,12 +202,12 @@ namespace TiefseeFilterApp
                         catch (Exception ex) { LogError("检查小番茄混淆失败 " + r.path, ex); RecordTomatoResultMac(r, false, null); }
                         continue;
                     }
-                    if (_scanning || _reconciling || string.IsNullOrEmpty(_currentLibraryKey))
+                    string curLib = GetCurrentLibraryKeyMac();
+                    if (_scanning || _reconciling || string.IsNullOrEmpty(curLib))
                     {
                         _tomatoRunning = false;
                         break;
                     }
-                    string curLib = _currentLibraryKey;
                     if (!string.Equals(curLib, skipLib, StringComparison.Ordinal))
                     {
                         _tomatoTransientSkips.Clear();
@@ -219,7 +222,7 @@ namespace TiefseeFilterApp
                     _tomatoRunning = true;
                     for (int i = 0; i < batch.Count; i++)
                     {
-                        if (!_running || _scanning || _reconciling || !string.Equals(curLib, _currentLibraryKey, StringComparison.Ordinal)) break;
+                        if (!_running || _scanning || _reconciling || !string.Equals(curLib, GetCurrentLibraryKeyMac(), StringComparison.Ordinal)) break;
                         bool hasQueued;
                         lock (_tomatoLock) { hasQueued = _tomatoQueue.Count > 0; }
                         if (hasQueued) break;
@@ -234,7 +237,7 @@ namespace TiefseeFilterApp
                         bgChecked++;
                         if ((bgChecked & 15) == 0) Thread.Sleep(2);
                     }
-                    if (!_running || _scanning || _reconciling || !string.Equals(curLib, _currentLibraryKey, StringComparison.Ordinal))
+                    if (!_running || _scanning || _reconciling || !string.Equals(curLib, GetCurrentLibraryKeyMac(), StringComparison.Ordinal))
                     {
                         _tomatoRunning = false;
                         break;

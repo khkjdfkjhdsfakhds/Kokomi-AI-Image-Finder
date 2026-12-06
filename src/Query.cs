@@ -68,7 +68,7 @@ namespace TiefseeFilterApp
             return ticks;
         }
 
-        private static bool IsPathSep(char c) => c == '/' || c == '\\';
+        private static bool IsPathSep(char c) { return c == '/' || c == '\\'; }
 
         private static bool SegmentEqualsIgnoreCase(string s, int start, int len, string target)
         {
@@ -187,6 +187,14 @@ namespace TiefseeFilterApp
 
         private static List<ImageRecord> FilterMatchedRecords(FilterSpec spec)
         {
+            List<ImageRecord> snapshot;
+            lock (_stateLock) { snapshot = new List<ImageRecord>(_records); }
+            return FilterRecordsFromSnapshot(snapshot, spec);
+        }
+
+        private static List<ImageRecord> FilterRecordsFromSnapshot(List<ImageRecord> snapshot, FilterSpec spec)
+        {
+            if (snapshot == null || snapshot.Count == 0) return new List<ImageRecord>();
             string normSrc = (spec.source ?? "all").Trim().ToLowerInvariant();
             string origin = string.IsNullOrEmpty(spec.origin) ? "all" : spec.origin;
             string model = spec.model ?? "";
@@ -199,12 +207,10 @@ namespace TiefseeFilterApp
             var qqTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var favSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             List<QqFavorite> favSnap;
-            List<ImageRecord> snapshot;
             List<AccountDescriptor> accountSnap;
             lock (_stateLock)
             {
                 favSnap = _config.fav_qqs != null ? new List<QqFavorite>(_config.fav_qqs) : new List<QqFavorite>();
-                snapshot = new List<ImageRecord>(_records);
                 accountSnap = new List<AccountDescriptor>(_currentAccounts);
             }
             string accountFilterId = spec.account ?? "";
@@ -528,7 +534,8 @@ namespace TiefseeFilterApp
             var labels = new List<string>(accts.Count);
             foreach (string aid in accts)
             {
-                if (acctLabels != null && acctLabels.TryGetValue(aid, out string lbl) && !string.IsNullOrEmpty(lbl)) labels.Add(lbl);
+                string lbl;
+                if (acctLabels != null && acctLabels.TryGetValue(aid, out lbl) && !string.IsNullOrEmpty(lbl)) labels.Add(lbl);
                 else labels.Add(aid);
             }
             string primaryLabel = labels.Count > 0 ? labels[0] : "";
@@ -717,7 +724,8 @@ namespace TiefseeFilterApp
                 ForEachRecordAccount(r, aid =>
                 {
                     if (!seenInRec.Add(aid)) return;
-                    counts.TryGetValue(aid, out int c);
+                    int c;
+                    counts.TryGetValue(aid, out c);
                     counts[aid] = c + 1;
                     if (!labels.ContainsKey(aid))
                     {

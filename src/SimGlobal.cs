@@ -18,7 +18,7 @@ namespace TiefseeFilterApp
             public string Key, Path, HashPath;
 #if MACOS
             public long FileId, HashFileId;
-            public long Mtime, Size;
+            public long Mtime, Size, HashMtime;
             public bool HasMeta;
 #else
             public CacheEntry Ce;
@@ -78,12 +78,12 @@ namespace TiefseeFilterApp
                         byKey[key] = new SimEntry
                         {
                             Key = key, FileId = fid, HashFileId = fid, Path = p, Mtime = t, Size = s,
-                            HasMeta = newMeta, HashPath = p, HashSize = s, Lib = li,
+                            HasMeta = newMeta, HashPath = p, HashMtime = t, HashSize = s, Lib = li,
                             Has = simSt == 1, Failed = simSt == 0, P = simP, D = simD
                         };
                         return;
                     }
-                    if (s < e.HashSize) { e.HashPath = p; e.HashSize = s; e.HashFileId = fid; }
+                    if (s < e.HashSize) { e.HashPath = p; e.HashMtime = t; e.HashSize = s; e.HashFileId = fid; }
                     if (simSt == 1 && !e.Has) { e.Has = true; e.Failed = false; e.P = simP; e.D = simD; }
                     else if (simSt == 0 && !e.Has) { e.Failed = true; }
                     if ((newMeta && !e.HasMeta) || (newMeta == e.HasMeta && s > e.Size))
@@ -234,33 +234,38 @@ namespace TiefseeFilterApp
             });
             // 当前图库里有的用当前图库的记录（同一 MD5 用去重后留下的那份），其余做成临时记录；文件已经不在的去掉索引
 #if MACOS
-            var candKeys = new List<(long FileId, string Md5)>(Math.Min(raw.Count, 2500));
-            for (int ci = 0; ci < raw.Count && ci < 2500; ci++)
-                candKeys.Add((raw[ci].Key.FileId, ExtractNtqqMd5Key(raw[ci].Key.Path)));
-            var curLibMap = SqliteResolveCurrentLibIdsForFilesMac(candKeys);
             bool targetSeen = false;
-            for (int ri = 0; ri < raw.Count; ri++)
+            const int ResolveBatchSize = 2500;
+            for (int batchStart = 0; batchStart < raw.Count && hits.Count < 2000; batchStart += ResolveBatchSize)
             {
-                if (hits.Count >= 2000) break;
-                var kv = raw[ri];
-                var e = kv.Key;
-                bool isT = targetKey != null && e.Key == targetKey;
-                if (!isT && !File.Exists(e.Path))
+                int batchEnd = Math.Min(raw.Count, batchStart + ResolveBatchSize);
+                var candKeys = new List<(long FileId, string Md5)>(batchEnd - batchStart);
+                for (int ci = batchStart; ci < batchEnd; ci++)
+                    candKeys.Add((raw[ci].Key.FileId, ExtractNtqqMd5Key(raw[ci].Key.Path)));
+                var curLibMap = SqliteResolveCurrentLibIdsForFilesMac(candKeys);
+                for (int ri = batchStart; ri < batchEnd; ri++)
                 {
-                    if (e.HashPath != e.Path && File.Exists(e.HashPath)) e.Path = e.HashPath;
-                    else { SimRemoveInvalid(e.Key); removed++; continue; }
+                    if (hits.Count >= 2000) break;
+                    var kv = raw[ri];
+                    var e = kv.Key;
+                    bool isT = targetKey != null && e.Key == targetKey;
+                    if (!isT && !File.Exists(e.Path))
+                    {
+                        if (e.HashPath != e.Path && File.Exists(e.HashPath)) e.Path = e.HashPath;
+                        else { SimRemoveInvalid(e.Key); removed++; continue; }
+                    }
+                    ImageRecord rec = null;
+                    if (curLibMap.TryGetValue(ri - batchStart, out int curLibId) && curLibId > 0)
+                    {
+                        rec = GetLibraryRecordByIdMac(curLibId);
+                        if (rec != null && e.Has) { rec.simP = e.P; rec.simD = e.D; rec.simHashed = true; }
+                    }
+                    if (rec == null) rec = GetOrCreateForeignRecord(e);
+                    if (rec == null) continue;
+                    isT = isT || rec.id == target.id;
+                    if (isT) targetSeen = true;
+                    hits.Add(new SimHit { Rec = rec, Dp = kv.Value, Dd = dds[e], IsTarget = isT });
                 }
-                ImageRecord rec = null;
-                if (curLibMap.TryGetValue(ri, out int curLibId) && curLibId > 0)
-                {
-                    rec = GetLibraryRecordByIdMac(curLibId);
-                    if (rec != null && e.Has) { rec.simP = e.P; rec.simD = e.D; rec.simHashed = true; }
-                }
-                if (rec == null) rec = GetOrCreateForeignRecord(e);
-                if (rec == null) continue;
-                isT = isT || rec.id == target.id;
-                if (isT) targetSeen = true;
-                hits.Add(new SimHit { Rec = rec, Dp = kv.Value, Dd = dds[e], IsTarget = isT });
             }
 #else
             Dictionary<string, ImageRecord> byPath, byMd5;
@@ -311,7 +316,7 @@ namespace TiefseeFilterApp
                 RunHashWorkers(my, todo.Count, i => todo[i].HashPath, i => todo[i].Key, (i, ok, p, d) =>
                 {
                     var te = todo[i];
-                    SqliteRecordSimHashMac(te.HashFileId, te.HashPath, te.Mtime, te.Size, ExtractNtqqMd5Key(te.Path), ok, p, d);
+                    SqliteRecordSimHashMac(te.HashFileId, te.HashPath, te.HashMtime, te.HashSize, ExtractNtqqMd5Key(te.Path), ok, p, d);
                 });
 #else
                 todo.Sort((a, b) => b.Ce.t.CompareTo(a.Ce.t));

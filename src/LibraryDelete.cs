@@ -301,6 +301,7 @@ namespace TiefseeFilterApp
             foreach (var f in favs)
             {
                 if (MatchesTargetFav(f, rawTarget, normTarget, resolvedLibId)) continue;
+                if (IsMultiRootFav(f)) continue;
                 foreach (string r in FolderFavRoots(f))
                     others.Add(new KeyValuePair<string, string>(DirectoryPrefix(r), f.name));
             }
@@ -488,6 +489,9 @@ namespace TiefseeFilterApp
 #if MACOS
                     if (!SqliteDeleteVirtualProjection(targetFav.library_id, out indexRemoved))
                         return new Dictionary<string, object> { { "error", "缓存数据库正被占用或写入失败，这次没有删除（图库还在列表里，稍后再删一次即可）。" } };
+#else
+                    // 虚拟多账号图库在 Windows 端不维护独立物理投影，仅清理收藏配置条目
+                    indexRemoved = 0;
 #endif
                 }
                 else
