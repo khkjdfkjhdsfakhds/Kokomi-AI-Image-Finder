@@ -145,8 +145,8 @@ final class GridFileDrag: NSObject, WKScriptMessageHandler, NSDraggingSource {
                 guard !Task.isCancelled, epoch == preparationEpoch, mouseIsHeld,
                       let event = dragEvent, let view = transfers.view,
                       event.window === view.window, transfers.isLocal(view.url),
-                      request.clientSeq.map({ $0 > lastCancelledSeq }) ?? true,
-                      request.pageVersion.map({ $0 >= latestPageVersion }) ?? true else {
+                      request.clientSeq.map({ $0 > self.lastCancelledSeq }) ?? true,
+                      request.pageVersion.map({ $0 >= self.latestPageVersion }) ?? true else {
                     removePayload(payload)
                     if !Task.isCancelled && epoch == preparationEpoch {
                         preparation = nil
