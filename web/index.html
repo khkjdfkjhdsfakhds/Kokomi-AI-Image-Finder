@@ -1524,8 +1524,8 @@ async function init() {
   applyStarSortMode(); // 只看星标时用它自己记住的排序（默认最近加星标）
   if (cfg.last_folder) document.getElementById('folderInput').value = cfg.last_folder;
   if (Array.isArray(cfg.last_roots)) currentRoots = cfg.last_roots;
-  if (cfg.last_library_kind) currentLibKind = cfg.last_library_kind;
-  else if (cfg.last_folder === '全部 QQ 账号' || currentRoots.length > 1) currentLibKind = 'qq_all';
+  if (cfg.last_library_kind) currentLibKind = cfg.last_library_kind === 'qq' ? 'qq_single' : cfg.last_library_kind;
+  else if (cfg.last_folder === '全部 QQ 账号') currentLibKind = 'qq_all';
   currentLibId = resolveLibraryId(cfg.last_folder, cfg.last_library_id);
   restoreLastStateEarly(cfg.last_folder, false, currentLibId); // 打开页面马上放回上次的筛选（在全局默认值之后还原，避免被覆盖）
   initNoticeFade();
@@ -1754,15 +1754,11 @@ function dismissNotice() { watchPendingAdded = 0; watchPendingChanges = 0; rende
 
 // ===== 首次打开的引导（v2.1）：选「QQ 聊天图片」（自动找 QQ 的数据文件夹 → 选 QQ 号 → 选全部月份或某个月）或「图片文件夹」，
 // 选好后只把路径填进路径框，再引导点「扫描 / 刷新」开始导入。顶栏「选择图库目录」也打开它。
-let lastScannedFolder = '', currentRoots = [], currentLibKind = '', currentLibId = '';
+let lastScannedFolder = '', currentRoots = [], currentLibKind = '', currentLibId = '', pendingScanTarget = null;
 const guide = { step: 'start', roots: null, root: null, account: null, months: null, month: 'all', unified: null, allAccounts: [], addFav: true };
 function onFolderInputEdit() {
   const v = $('folderInput').value.trim();
-  if (normPath(v) !== normPath(lastScannedFolder) && v !== '全部 QQ 账号') {
-    currentRoots = [];
-    currentLibKind = '';
-    currentLibId = '';
-  }
+  if (pendingScanTarget && normPath(v) !== normPath(pendingScanTarget.folder)) pendingScanTarget = null;
   renderMonthSelect();
   updateFolderFavButton();
 }
@@ -1771,6 +1767,7 @@ function openGuide(step) {
   guide.step = step || 'start';
   $('guideModal').style.display = 'flex';
   if (guide.step === 'qq') { guide.roots = null; guide.unified = null; guideGo('qq'); }
+  else if (guide.step === 'qq-multi') { guide.roots = null; guide.unified = null; guide.multiSelected = new Set(); guide.multiName = ''; guideGo('qq-multi'); }
   else if (guide.step === 'qce') guideGo('qce');
   else renderGuide(); // QCE / QQ 引导先检测
 }
@@ -1793,10 +1790,10 @@ async function guideGo(step) {
     guide.qceDir = (guide.qceFind.candidates || [])[0] || null;
     if (!guide.qceDir) guide.step = 'qce-intro';
   }
-  if (step === 'qq' && !guide.roots) {
-    guideSet(ico('chat') + 'QQ 聊天图片', `<div class='dhint'>${isMac ? "正在检查 macOS QQ 容器和常见 QQ 数据位置…" : "正在查找这台电脑上 QQ 保存聊天图片的位置…（找不到时会搜一遍各个磁盘，最多十几秒）"}</div>`, `<button onclick='guideGo("start")'>上一步</button>`);
+  if ((step === 'qq' || step === 'qq-multi') && !guide.roots) {
+    guideSet(ico('chat') + (step === 'qq-multi' ? '组合多个 QQ 账号' : 'QQ 聊天图片'), `<div class='dhint'>${isMac ? "正在检查 macOS QQ 容器和常见 QQ 数据位置…" : "正在查找这台电脑上 QQ 保存聊天图片的位置…（找不到时会搜一遍各个磁盘，最多十几秒）"}</div>`, `<button onclick='${step === 'qq-multi' ? 'closeGuide()' : 'guideGo("start")'}'>${step === 'qq-multi' ? '取消' : '上一步'}</button>`);
     const r = await api('/api/qq_detect');
-    if (guide.step !== 'qq') return;
+    if (guide.step !== step) return;
     guide.roots = r && !r.error ? (r.roots || []) : [];
     guide.unified = r && !r.error && r.unified ? r.unified : null;
     guide.allAccounts = r && !r.error && Array.isArray(r.all_accounts) ? r.all_accounts : [];
@@ -1922,13 +1919,18 @@ function renderGuide() {
         `<button onclick='guideGo("start")'>上一步</button><button class='primary' onclick='guidePickQqRoot()'>${ico('folder-open', 'sm')}手动选择…</button>`);
       return;
     }
-    const unifiedBtn = g.unified && Array.isArray(g.unified.roots) && g.unified.roots.length >= 2
-      ? `<button class='qce' id='btnGuideQqAll' onclick='guideFinishQqAll()' title='合并全部 ${g.unified.accounts.length} 个 QQ 账号的聊天图片，跨账号自动去重'>全部 QQ 账号（${g.unified.accounts.length} 个）</button>`
+    const multiAccCount = (g.allAccounts || []).length;
+    const unifiedAccCount = (g.unified && Array.isArray(g.unified.accounts)) ? g.unified.accounts.length : 0;
+    const unifiedBtn = (g.unified && unifiedAccCount >= 2)
+      ? `<button class='qce' id='btnGuideQqAll' onclick='guideFinishQqAll()' title='合并全部 ${unifiedAccCount} 个 QQ 账号的聊天图片，跨账号自动去重'>全部 QQ 账号（${unifiedAccCount} 个）</button>`
+      : '';
+    const customMultiBtn = multiAccCount >= 2
+      ? `<button id='btnGuideQqMulti' onclick='guideStartMulti()' title='自选 2 个及以上 QQ 账号组成自定义虚拟合集'>自选多账号组合…</button>`
       : '';
     guideSet(ico('chat') + 'QQ 聊天图片',
       `${permissionHelp}<div>找到了 QQ 保存聊天图片的文件夹${roots.length > 1 ? '（找到好几个，选要用的那个）' : ''}，是这个吗？</div>
        <div class='guide-list'>${roots.map((r, i) => `<label class='guide-opt ${g.root === r ? 'on' : ''}'><input type='radio' name='gRoot' ${g.root === r ? 'checked' : ''} onchange='guide.root = guide.roots[${i}]; renderGuide()'><div><div class='go-main'>${esc(r.root)}</div><div class='go-sub'>${esc(r.how)} · ${r.accounts.length} 个 QQ 号有聊天图片</div></div></label>`).join('')}</div>`,
-      `<button onclick='guideGo("start")'>上一步</button><button onclick='guidePickQqRoot()'>${ico('folder-open', 'sm')}不是，我自己找…</button>${unifiedBtn}<button class='primary' onclick='guideGo("qq-account")' ${g.root ? '' : 'disabled'}>是这个，下一步</button>`);
+      `<button onclick='guideGo("start")'>上一步</button><button onclick='guidePickQqRoot()'>${ico('folder-open', 'sm')}不是，我自己找…</button>${customMultiBtn}${unifiedBtn}<button class='primary' onclick='guideGo("qq-account")' ${g.root ? '' : 'disabled'}>是这个，下一步</button>`);
     return;
   }
   if (g.step === 'qq-account') {
@@ -1939,13 +1941,41 @@ function renderGuide() {
       return;
     }
     if (!g.account || accs.indexOf(g.account) < 0) g.account = accs[0];
-    const unifiedAccBtn = g.unified && Array.isArray(g.unified.roots) && g.unified.roots.length >= 2
-      ? `<button class='qce' id='btnGuideQqAllAcc' onclick='guideFinishQqAll()' title='合并全部 ${g.unified.accounts.length} 个 QQ 账号的聊天图片，跨账号自动去重'>全部 QQ 账号（${g.unified.accounts.length} 个）</button>`
+    const multiAccCount = (g.allAccounts || []).length;
+    const unifiedAccCount = (g.unified && Array.isArray(g.unified.accounts)) ? g.unified.accounts.length : 0;
+    const unifiedAccBtn = (g.unified && unifiedAccCount >= 2)
+      ? `<button class='qce' id='btnGuideQqAllAcc' onclick='guideFinishQqAll()' title='合并全部 ${unifiedAccCount} 个 QQ 账号的聊天图片，跨账号自动去重'>全部 QQ 账号（${unifiedAccCount} 个）</button>`
+      : '';
+    const customMultiAccBtn = multiAccCount >= 2
+      ? `<button id='btnGuideQqMultiAcc' onclick='guideStartMulti()' title='自选 2 个及以上 QQ 账号组成自定义虚拟合集'>自选多账号组合…</button>`
       : '';
     guideSet(ico('user') + '选择要导入的 QQ 号',
       `<div class='guide-bar'>${esc(g.root.root)}</div>
        <div class='guide-list'>${accs.map((a, i) => `<label class='guide-opt ${g.account === a ? 'on' : ''}'><input type='radio' name='gAcc' ${g.account === a ? 'checked' : ''} onchange='guide.account = guide.root.accounts[${i}]; renderGuide()'><div><div class='go-main'>${esc(qqAccName(a))}</div><div class='go-sub'>${a.month_count ? `${a.month_count} 个月的图片（${esc(a.first_month)} ~ ${esc(a.latest_month)}）` : '还没有按月份存的图片'}${a.last_used ? ' · 最近一次 ' + esc(a.last_used) : ''}</div></div></label>`).join('')}</div>`,
-      `<button onclick='guideGo("qq")'>上一步</button>${unifiedAccBtn}<button class='primary' onclick='guideGo("qq-month")'>下一步</button>`);
+      `<button onclick='guideGo("qq")'>上一步</button>${customMultiAccBtn}${unifiedAccBtn}<button class='primary' onclick='guideGo("qq-month")'>下一步</button>`);
+    return;
+  }
+  if (g.step === 'qq-multi') {
+    const allAccs = g.allAccounts || [];
+    if (!(g.multiSelected instanceof Set)) g.multiSelected = new Set();
+    const selList = allAccs.filter(a => g.multiSelected.has(a.qq));
+    if (allAccs.length < 2) {
+      guideSet(ico('chat') + '组合多个 QQ 账号',
+        `<div class='guide-tip'>当前本机只检测到 ${allAccs.length} 个可读的 QQ 账号，至少需要 2 个 QQ 账号才能创建多账号虚拟合集。</div>`,
+        `<button onclick='closeGuide()'>关闭</button>`);
+      return;
+    }
+    guideSet(ico('chat') + '组合多个 QQ 账号',
+      `<div class='guide-tip'>勾选 2 个及以上 QQ 账号，将它们的聊天图片合并去重为一个独立虚拟图库（可单独记住筛选状态，删除时不会清掉单账号缓存）。</div>
+       <div style='margin:8px 0 10px;'>
+         <label style='display:block;font-size:12px;opacity:.8;margin-bottom:4px;'>合集名称（已选 ${selList.length} 个，至少选 2 个）</label>
+         <input id='multiQqNameInput' type='text' maxlength='60' style='width:100%;box-sizing:border-box;padding:6px 8px;' placeholder='例如：常用双号合集（留空则自动命名）' value='${esc(g.multiName || '')}' oninput='guide.multiName = this.value'>
+       </div>
+       <div class='guide-list'>${allAccs.map(a => {
+         const checked = g.multiSelected.has(a.qq);
+         return `<label class='guide-opt ${checked ? 'on' : ''}'><input type='checkbox' data-multi-acct='${esc(a.qq)}' ${checked ? 'checked' : ''} onchange='guideToggleMultiAcct(${JSON.stringify(a.qq)})'><div><div class='go-main'>${esc(qqAccName(a))}</div><div class='go-sub'>${a.month_count ? `${a.month_count} 个月` : 'QQ 账号'}${a.last_used ? ' · 最近 ' + esc(a.last_used) : ''}</div></div></label>`;
+       }).join('')}</div>`,
+      `<button onclick='${g.roots && g.roots.length ? 'guideGo("qq")' : 'closeGuide()'}'>${g.roots && g.roots.length ? '返回' : '取消'}</button><button class='primary' id='btnGuideCreateMultiQq' onclick='guideFinishQqMulti()' ${selList.length >= 2 ? '' : 'disabled'}>保存并打开（${selList.length}）</button>`);
     return;
   }
   if (g.step === 'qq-month' && g.months) {
@@ -2003,7 +2033,60 @@ async function guideFinishQq() {
   const path = m ? m.path : g.months.pic;
   if (!path) return;
   closeGuide();
+  if (!m && g.account) {
+    pendingScanTarget = {
+      folder: path,
+      roots: Array.isArray(g.account.roots) ? g.account.roots.slice() : [path],
+      kind: 'qq_single',
+      account_ids: g.account.qq ? [g.account.qq] : [],
+      library_id: g.account.library_id || ''
+    };
+    $('folderInput').value = path;
+    $('chkRecursive').checked = true;
+    monthInfo = null; renderMonthSelect(); updateFolderFavButton();
+    showScanGuide(true);
+    return;
+  }
   applyGuidePath(path, true);
+}
+function guideStartMulti() {
+  guide.multiSelected = new Set();
+  guide.multiName = '';
+  guideGo('qq-multi');
+}
+function guideToggleMultiAcct(qq) {
+  if (!(guide.multiSelected instanceof Set)) guide.multiSelected = new Set();
+  if (guide.multiSelected.has(qq)) guide.multiSelected.delete(qq);
+  else guide.multiSelected.add(qq);
+  renderGuide();
+}
+async function guideFinishQqMulti() {
+  const allAccs = guide.allAccounts || [];
+  if (!(guide.multiSelected instanceof Set)) return;
+  const chosen = allAccs.filter(a => guide.multiSelected.has(a.qq));
+  if (chosen.length < 2) return toast('至少需要选择 2 个 QQ 账号', 'warn');
+  const acctIds = chosen.map(a => a.qq);
+  const roots = [];
+  chosen.forEach(a => {
+    const rts = Array.isArray(a.roots) && a.roots.length ? a.roots : (a.pic ? [a.pic] : []);
+    rts.forEach(p => { if (p && roots.indexOf(p) < 0) roots.push(p); });
+  });
+  const customName = (guide.multiName || '').trim() || `QQ 多账号 · ${acctIds.length} 个`;
+  const r = await api('/api/folder_favs/add', {
+    kind: 'qq_multi', name: customName, account_ids: acctIds, roots: roots
+  });
+  if (!r || r.error) return toast((r && r.error) || '创建多账号图库失败', 'err');
+  folderFavs = r.folder_favs || folderFavs;
+  const fav = r.added || folderFavs.find(f => f && f.kind === 'qq_multi');
+  closeGuide();
+  updateFolderFavButton();
+  if (!fav) return;
+  const nextRoots = Array.isArray(fav.roots) ? fav.roots.slice() : roots;
+  pendingScanTarget = null;
+  $('folderInput').value = fav.path || fav.library_id;
+  $('chkRecursive').checked = true;
+  monthInfo = null; renderMonthSelect();
+  startScan({ roots: nextRoots, kind: 'qq_multi', account_ids: fav.account_ids || acctIds, library_id: fav.library_id || '' });
 }
 function guideFinishQqAll() {
   const u = guide.unified;
@@ -2012,16 +2095,27 @@ function guideFinishQqAll() {
   applyGuideUnified(u);
 }
 function applyGuideUnified(u) {
-  currentRoots = u.roots.slice();
-  currentLibKind = u.kind || 'qq_all';
-  $('folderInput').value = u.path || '全部 QQ 账号';
+  const path = u.path || '全部 QQ 账号';
+  pendingScanTarget = {
+    folder: path,
+    roots: u.roots.slice(),
+    kind: u.kind || 'qq_all',
+    account_ids: [],
+    library_id: u.library_id || 'qq_all'
+  };
+  $('folderInput').value = path;
   $('chkRecursive').checked = true;
   monthInfo = null; renderMonthSelect(); updateFolderFavButton();
   showScanGuide(true);
 }
 function applyGuidePath(path, isQq) {
-  currentRoots = [];
-  currentLibKind = '';
+  pendingScanTarget = {
+    folder: path,
+    roots: [],
+    kind: isQq ? 'qq_single' : 'folder',
+    account_ids: [],
+    library_id: ''
+  };
   $('folderInput').value = path;
   $('chkRecursive').checked = true; // QQ 的图在「月份\Ori」「月份\Thumb」子文件夹里；普通文件夹也连子文件夹一起导入
   monthInfo = null; renderMonthSelect(); updateFolderFavButton();
@@ -2092,37 +2186,40 @@ function toggleFolderFavMenu(e) {
   $('ffPop').style.display = ''; $('ffTrigger').classList.add('open');
 }
 document.addEventListener('mousedown', e => { if (isFolderFavMenuOpen() && !$('ffMenu').contains(e.target)) closeFolderFavMenu(); });
-function isMultiRootFav(f) { return !!f && (f.kind === 'qq_all' || (Array.isArray(f.roots) && f.roots.length > 1) || f.path === '全部 QQ 账号'); }
+function isMultiRootFav(f) { return !!f && (f.kind === 'qq_all' || f.kind === 'qq_multi' || f.path === '全部 QQ 账号'); }
 function renderFolderFavMenu() {
   const cur = normPath(lastScannedFolder || $('folderInput').value);
   let h = `<div class='ff-head'>已有图库 · 点一下切换（扫描过的图库会自动加进来）</div>`;
   if (!folderFavs.length) h += `<div class='ff-empty'>还没有图库。选好图库目录、点「扫描 / 刷新」以后，它就会出现在这里，以后点一下就能切换。</div>`;
   else h += `<div class='ff-list'>` + folderFavs.map((f, i) => {
     const multi = isMultiRootFav(f);
-    const subText = multi ? `${(f.roots || []).length} 个 QQ 账号目录 · 合并去重` : shortPath(f.path);
-    const iconName = (f.kind === 'qq' || multi) ? 'chat' : 'folder';
-    return `<div class='ff-item ${normPath(f.path) === cur ? 'cur' : ''}' onclick='switchFolderFav(${i})' title='${esc(f.path)}'>${ico(iconName)}<div class='ff-text'><div class='ff-name'>${esc(f.name)}</div><div class='ff-path'>${esc(subText)}</div></div><button class='ff-act' onclick='event.stopPropagation(); renameFolderFav(${i})' title='改名'>${ico('edit', 'sm')}</button><button class='ff-act ff-del' onclick='event.stopPropagation(); deleteLibrary(${i})' title='删除这个图库（连同它的索引、星标、缩略图等缓存数据；不会删除原图）'>${ico('trash', 'sm')}</button></div>`;
+    const acctCount = Array.isArray(f.account_ids) && f.account_ids.length ? f.account_ids.length : (f.roots || []).length;
+    const subText = f.kind === 'qq_all'
+      ? `${acctCount} 个 QQ 账号 · 合并去重`
+      : (f.kind === 'qq_multi' ? `自选 ${acctCount} 个 QQ 账号 · 合并去重` : shortPath(f.path));
+    const iconName = (f.kind === 'qq_single' || f.kind === 'qq' || multi) ? 'chat' : 'folder';
+    const isCur = (currentLibId && f.library_id && f.library_id === currentLibId) || normPath(f.path) === cur;
+    return `<div class='ff-item ${isCur ? 'cur' : ''}' data-lib-id='${esc(f.library_id || '')}' data-lib-kind='${esc(f.kind || '')}' onclick='switchFolderFav(${i})' title='${esc(f.path)}'>${ico(iconName)}<div class='ff-text'><div class='ff-name'>${esc(f.name)}</div><div class='ff-path'>${esc(subText)}</div></div><button class='ff-act' onclick='event.stopPropagation(); renameFolderFav(${i})' title='改名'>${ico('edit', 'sm')}</button><button class='ff-act ff-del' onclick='event.stopPropagation(); deleteLibrary(${i})' title='删除这个图库（连同它的索引、星标、缩略图等缓存数据；不会删除原图）'>${ico('trash', 'sm')}</button></div>`;
   }).join('') + `</div>`;
-  const hasAllFav = folderFavs.some(isMultiRootFav);
-  h += `<div class='ff-foot'>${hasAllFav ? '' : `<button id='btnFfQqAll' onclick='closeFolderFavMenu(); switchToAllQqAccounts()' title='自动合并本机可访问的全部 QQ 账号'>${ico('chat', 'sm')}全部 QQ 账号</button>`}<button onclick='openGuide()' title='找 QQ 聊天图片或选择图片文件夹'>${ico('folder', 'sm')}选择新图库…</button></div>`;
+  const hasAllFav = folderFavs.some(f => f && (f.kind === 'qq_all' || f.path === '全部 QQ 账号'));
+  h += `<div class='ff-foot'>${hasAllFav ? '' : `<button id='btnFfQqAll' onclick='closeFolderFavMenu(); switchToAllQqAccounts()' title='自动合并本机可访问的全部 QQ 账号'>${ico('chat', 'sm')}全部 QQ 账号</button>`}<button id='btnFfQqMulti' onclick="closeFolderFavMenu(); openGuide('qq-multi')" title='勾选 2 个及以上 QQ 账号组成自定义合集'>${ico('chat', 'sm')}组合多个 QQ 账号…</button><button onclick='openGuide()' title='找 QQ 聊天图片或选择图片文件夹'>${ico('folder', 'sm')}选择新图库…</button></div>`;
   $('ffPop').innerHTML = h;
 }
 async function switchToAllQqAccounts() {
   const d = await api('/api/qq_detect');
   let libId = '';
+  let nextRoots = [];
   if (d && d.unified && Array.isArray(d.unified.roots) && d.unified.roots.length >= 1) {
-    currentRoots = d.unified.roots.slice();
-    currentLibKind = d.unified.kind || 'qq_all';
+    nextRoots = d.unified.roots.slice();
     libId = d.unified.library_id || '';
     $('folderInput').value = d.unified.path || '全部 QQ 账号';
   } else {
-    currentRoots = [];
-    currentLibKind = 'qq_all';
     $('folderInput').value = '全部 QQ 账号';
   }
+  pendingScanTarget = null;
   $('chkRecursive').checked = true;
   updateFolderFavButton();
-  startScan({ roots: currentRoots, kind: 'qq_all', library_id: libId });
+  startScan({ roots: nextRoots, kind: 'qq_all', library_id: libId });
 }
 function sameRootsArray(a, b) {
   const r1 = Array.isArray(a) ? a.map(normPath) : [];
@@ -2133,13 +2230,22 @@ function switchFolderFav(i) {
   const f = folderFavs[i]; if (!f) return;
   closeFolderFavMenu();
   const fRoots = Array.isArray(f.roots) ? f.roots.slice() : [];
-  if (normPath(f.path) === normPath(lastScannedFolder) && sameRootsArray(fRoots, currentRoots) && !isScanning) { $('folderInput').value = f.path; toast('已经是当前图库', 'ok', { timeout: 1800 }); return; }
+  const sameId = !!(f.library_id && currentLibId && f.library_id === currentLibId);
+  if ((sameId || (normPath(f.path) === normPath(lastScannedFolder) && sameRootsArray(fRoots, currentRoots))) && !isScanning) {
+    $('folderInput').value = f.path;
+    toast('已经是当前图库', 'ok', { timeout: 1800 });
+    return;
+  }
+  pendingScanTarget = null;
   $('folderInput').value = f.path;
-  currentRoots = fRoots;
-  currentLibKind = f.kind || '';
   $('chkRecursive').checked = true; // 切换图库时都连子文件夹一起（上次取消过的话只扫最外层，看起来图少了一大截）
   updateFolderFavButton();
-  startScan({ roots: currentRoots, kind: currentLibKind, library_id: f.library_id || '' });
+  startScan({
+    roots: fRoots,
+    kind: f.kind === 'qq' ? 'qq_single' : (f.kind || ''),
+    account_ids: Array.isArray(f.account_ids) ? f.account_ids.slice() : [],
+    library_id: f.library_id || ''
+  });
 }
 async function addFolderFav(path, silent) {
   const r = await api('/api/folder_favs/add', { path: path });
@@ -2162,31 +2268,35 @@ async function renameFolderFav(i) {
   closeFolderFavMenu();
   const v = await uiForm('收藏改名', f.path, [{ id: 'name', label: '名字', value: f.name, required: true, maxlength: 60 }], '保存');
   if (!v) return;
-  await saveFolderFavs(folderFavs.map((x, j) => ({ path: x.path, name: j === i ? v.name : x.name })));
+  await saveFolderFavs(folderFavs.map((x, j) => ({ library_id: x.library_id || '', path: x.path, name: j === i ? v.name : x.name })));
 }
 // 删除图库（v2.4）：先统计会删掉哪些缓存数据，页面内弹框写清楚再确认；和别的图库重叠的数据保留；正在打开的图库不能删
 async function deleteLibrary(i) {
   const f = folderFavs[i]; if (!f) return;
   closeFolderFavMenu();
-  if (normPath(f.path) === normPath(lastScannedFolder)) return uiAlert('不能删除正在打开的图库', `「${f.name}」是现在正在看的图库。先在「已有图库」里切换到别的图库，再回来删除它。`);
+  if ((f.library_id && currentLibId && f.library_id === currentLibId) || normPath(f.path) === normPath(lastScannedFolder)) return uiAlert('不能删除正在打开的图库', `「${f.name}」是现在正在看的图库。先在「已有图库」里切换到别的图库，再回来删除它。`);
   if (isScanning) return uiAlert('正在扫描', '等扫描结束再删除图库。'); // 审查 D8
   setStatus('正在统计这个图库的缓存数据…');
-  const p = await api('/api/library_delete_preview', { path: f.path });
+  const p = await api('/api/library_delete_preview', { path: f.path, library_id: f.library_id || '' });
   setStatus(formatStatusCount(totalMatched));
   if (p.error) return toast(p.error, 'err');
   if (p.is_current) return uiAlert('不能删除正在打开的图库', '先切换到别的图库，再回来删除它。');
-  const items = [
-    `<li>索引（已经读取过的图片信息）<b>${p.index}</b> 条${p.index ? '：删除后再打开这个文件夹要重新逐张读取，图多的话要几分钟' : ''}</li>`,
-    `<li>缩略图${p.thumbs_estimated ? '约 ' : ' '}<b>${p.thumbs}</b> 个（${fmtBytes(p.thumb_bytes || 0)}）</li>`
-  ].join('');
+  const items = p.virtual
+    ? [
+      `<li>独立虚拟合集索引 <b>${p.index}</b> 条：删除只移除这个合集本身，不会删掉单账号或其它图库的索引与缩略图</li>`
+    ].join('')
+    : [
+      `<li>索引（已经读取过的图片信息）<b>${p.index}</b> 条${p.index ? '：删除后再打开这个文件夹要重新逐张读取，图多的话要几分钟' : ''}</li>`,
+      `<li>缩略图${p.thumbs_estimated ? '约 ' : ' '}<b>${p.thumbs}</b> 个（${fmtBytes(p.thumb_bytes || 0)}）</li>`
+    ].join('');
   const body = `<div>删除图库会把它的缓存数据一起删掉：</div><ul style='margin:6px 0 4px 18px;padding:0;'>${items}</ul>`
-    + (p.shared ? `<div class='guide-tip'>其中 ${p.shared} 张图也属于「${esc((p.shared_with || []).join('」「'))}」，它们的数据会保留。</div>` : '')
+    + (p.shared ? `<div class='guide-tip'>${p.virtual ? `底层已有 ${p.shared} 条图片记录会全部保留在单账号 / 原文件夹缓存中。` : `其中 ${p.shared} 张图也属于「${esc((p.shared_with || []).join('」「'))}」，它们的数据会保留。`}</div>` : '')
     + `<div class='guide-tip'>不会删除：原图文件、星标${p.stars ? `（这个图库里的 ${p.stars} 个星标会保留，以后重新扫描这个文件夹还在）` : ''}、聊天记录档案（发送者信息）。</div><div><b>删除后不能撤销。</b></div>`
     + `<div class='guide-tip'>${esc(f.path)}</div>`;
   const c = await uiChoice(`删除图库「${f.name}」？`, body, [{ key: '', label: '取消' }, { key: 'del', label: '删除图库和缓存数据', cls: 'danger' }], { html: true });
   if (c !== 'del') return;
   setStatus('正在删除图库的缓存数据…');
-  const r = await api('/api/library_delete', { path: f.path });
+  const r = await api('/api/library_delete', { path: f.path, library_id: f.library_id || '' });
   setStatus(formatStatusCount(totalMatched));
   if (r.error) return toast('删除失败：' + r.error, 'err');
   folderFavs = r.folder_favs || folderFavs.filter((x, j) => j !== i);
@@ -2397,16 +2507,21 @@ async function startScan(opts) {
   const prevRoots = currentRoots.slice();
   const prevKind = currentLibKind;
   const prevLibId = currentLibId;
-  let rootsToSend = Array.isArray(opts.roots) ? opts.roots.slice() : [];
-  let kindToSend = opts.kind || '';
-  let libIdToSend = opts.library_id || '';
-  if (!rootsToSend.length) {
-    const matchingFav = folderFavs.find(f => normPath(f.path) === normPath(folder) && Array.isArray(f.roots) && f.roots.length > 0);
+  const staged = pendingScanTarget && normPath(pendingScanTarget.folder) === normPath(folder) ? pendingScanTarget : null;
+  pendingScanTarget = null;
+  let rootsToSend = Array.isArray(opts.roots) ? opts.roots.slice() : (staged ? staged.roots.slice() : []);
+  let kindToSend = opts.kind || (staged ? staged.kind : '');
+  let libIdToSend = opts.library_id || (staged ? staged.library_id : '');
+  let acctIdsToSend = Array.isArray(opts.account_ids) ? opts.account_ids.slice() : (staged && Array.isArray(staged.account_ids) ? staged.account_ids.slice() : []);
+  if (!rootsToSend.length && !acctIdsToSend.length && !staged) {
+    const matchingFav = (libIdToSend && folderFavs.find(f => f && f.library_id === libIdToSend))
+      || folderFavs.find(f => normPath(f.path) === normPath(folder) && (isMultiRootFav(f) || (Array.isArray(f.roots) && f.roots.length > 0)));
     if (matchingFav) {
-      rootsToSend = matchingFav.roots.slice();
-      kindToSend = kindToSend || matchingFav.kind || 'qq_all';
+      rootsToSend = Array.isArray(matchingFav.roots) ? matchingFav.roots.slice() : [];
+      kindToSend = kindToSend || matchingFav.kind || '';
       libIdToSend = libIdToSend || matchingFav.library_id || '';
-    } else if (currentRoots.length > 0 && (folder === '全部 QQ 账号' || normPath(folder) === normPath(prevFolder))) {
+      if (Array.isArray(matchingFav.account_ids)) acctIdsToSend = matchingFav.account_ids.slice();
+    } else if (currentRoots.length > 0 && (normPath(folder) === normPath(prevFolder) || (folder === '全部 QQ 账号' && prevKind === 'qq_all'))) {
       rootsToSend = currentRoots.slice();
       kindToSend = kindToSend || currentLibKind;
       libIdToSend = libIdToSend || currentLibId;
@@ -2414,7 +2529,7 @@ async function startScan(opts) {
       kindToSend = kindToSend || 'qq_all';
     }
   }
-  const switchingCandidate = normPath(folder) !== normPath(prevFolder) || !sameRootsArray(rootsToSend, prevRoots) || (!!libIdToSend && !!prevLibId && libIdToSend !== prevLibId);
+  const switchingCandidate = (!!libIdToSend && !!prevLibId && libIdToSend !== prevLibId) || normPath(folder) !== normPath(prevFolder) || !sameRootsArray(rootsToSend, prevRoots);
   if (switchingCandidate) cancelNativeDrag('library-switch', { resetPageVersion: true });
   if (isMac && !isScanning && switchingCandidate) saveLastState();
   isScanning = true;
@@ -2426,6 +2541,7 @@ async function startScan(opts) {
     ai_only: $('chkAiOnly').checked
   };
   if (rootsToSend.length) payload.roots = rootsToSend;
+  if (acctIdsToSend.length) payload.account_ids = acctIdsToSend;
   if (kindToSend) payload.kind = kindToSend;
   if (libIdToSend) payload.library_id = libIdToSend;
   const r = await api('/api/scan', payload);
@@ -2985,7 +3101,7 @@ function renderSideMeta(it) {
   const fav = it.sender_qq ? findFav(it.sender_qq) : null;
   const qqName = (fav && fav.note) || it.sender_name || '';
   const lines = [`生成工具：${SOURCE_LABEL[it.source] || it.source}` + (qqLibMode === false || it.drop ? '' : `　·　目录：${ORIGIN_LABEL[it.origin_tag || ''] || '其他目录'}`)];
-  if (!it.drop && (currentLibKind === 'qq_all' || currentRoots.length > 1 || (it.account_labels && it.account_labels.length > 1))) {
+  if (!it.drop && (currentLibKind === 'qq_all' || currentLibKind === 'qq_multi' || (it.account_labels && it.account_labels.length > 1))) {
     const accList = (it.account_labels && it.account_labels.length) ? it.account_labels.join('、') : (it.account_label || it.account || '');
     if (accList) lines.push(`账号：${accList}`);
   }
@@ -3112,7 +3228,7 @@ async function loadFacets() {
   asel.innerHTML = ah;
   if (acur && !Array.from(asel.options).some(op => op.value === acur)) { const op = document.createElement('option'); op.value = acur; op.text = acur + ' (0)'; asel.add(op); }
   asel.value = acur;
-  asel.style.display = (qqLibMode !== false && (acItems.length > 1 || acur || currentLibKind === 'qq_all')) ? '' : 'none';
+  asel.style.display = (qqLibMode !== false && (acItems.length > 1 || acur || currentLibKind === 'qq_all' || currentLibKind === 'qq_multi')) ? '' : 'none';
   // 群下拉：按张数倒序 + 来源未知
   const g = facets.groups || {}, gsel = document.getElementById('groupFilter'), gcur = gsel.value;
   let gh = `<option value=''>全部群</option>`;
