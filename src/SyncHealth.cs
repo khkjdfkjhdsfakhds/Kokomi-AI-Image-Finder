@@ -43,7 +43,12 @@ namespace TiefseeFilterApp
                 int sightings, uniqueImages;
                 ScanAllSourceStatsLocked(out sightings, out uniqueImages, latest, count);
                 var stateAll = LoadQceExportStateAll();
-                var state = stateAll.Groups;
+                var state = new Dictionary<string, Dictionary<string, object>>(StringComparer.OrdinalIgnoreCase);
+                foreach (var kv in stateAll.Unclaimed.Groups) state[kv.Key] = kv.Value;
+                foreach (var acct in stateAll.Accounts.Values)
+                    foreach (var kv in acct.Groups) state[kv.Key] = kv.Value;
+                if (!string.IsNullOrEmpty(stateAll.LastSelfUin))
+                    foreach (var kv in stateAll.GetGroupsMap(stateAll.LastSelfUin, false)) state[kv.Key] = kv.Value;
                 var ids = new HashSet<long>(count.Keys);
                 foreach (string code in state.Keys) { long g; if (long.TryParse(code, out g)) ids.Add(g); }
                 foreach (long g in ids.OrderByDescending(x => { long t; latest.TryGetValue(x, out t); return t; }))
@@ -92,6 +97,19 @@ namespace TiefseeFilterApp
             var warnings = new List<string>();
             foreach (string w in GetDataWarnings()) warnings.Add(w);
             if (_qqMapWriteFailed) warnings.Add("QQ 映射表上次没有写成功（文件可能被占用），下次同步会重试");
+            long jsonlBytes, resBytes;
+            bool jsonlWarn, resWarn;
+            int resFiles;
+            InspectQceStorage(out jsonlBytes, out jsonlWarn, out resFiles, out resBytes, out resWarn);
+            res["resources_jsonl_bytes"] = jsonlBytes;
+            res["resources_jsonl_warn"] = jsonlWarn;
+            res["resources_dir_files"] = resFiles;
+            res["resources_dir_bytes"] = resBytes;
+            res["resources_dir_warn"] = resWarn;
+            if (jsonlWarn)
+                warnings.Add(string.Format(CultureInfo.InvariantCulture, "QCE 资源索引日志 resources.jsonl 已达到 {0:F1} MB（超过 50 MB 警戒线），建议在 QCE 设置中清理轮转。", jsonlBytes / (1024.0 * 1024.0)));
+            if (resWarn)
+                warnings.Add(string.Format(CultureInfo.InvariantCulture, "检测到 ~/.qq-chat-exporter/resources 目录存在 {0} 个残留媒体文件（{1} 字节），请确认跳过下载资源开关。", resFiles, resBytes));
             res["warnings"] = warnings;
             return res;
         }

@@ -243,8 +243,8 @@ namespace TiefseeFilterApp
                 if (path == "/api/update_status") { SendJson(ns, GetUpdateStatus()); return; }
                 if (path == "/api/tiefsee_detect") { SendJson(ns, DetectTiefseeForUi()); return; }
                 if (path == "/api/qce/find") { SendJson(ns, FindQceForUi()); return; }
-                if (path == "/api/qce/status") { SendJson(ns, GetQceStatus()); return; }
-                if (path == "/api/qce/groups") { SendJson(ns, GetQceGroupsForUi(ParseQueryInt(query, "include_friends", 0) == 1)); return; }
+                if (path == "/api/qce/status") { SendJson(ns, GetQceStatus(ParseQueryStr(query, "account_uin", ""))); return; }
+                if (path == "/api/qce/groups") { SendJson(ns, GetQceGroupsForUi(ParseQueryInt(query, "include_friends", 0) == 1, ParseQueryStr(query, "account_uin", ""))); return; }
                 if (path == "/api/image_sources") { SendJson(ns, GetImageSources(GetRecordById(ParseQueryInt(query, "id", -1)))); return; }
                 if (path == "/api/export_meta_png")
                 {
@@ -487,12 +487,14 @@ namespace TiefseeFilterApp
 #endif
                     return;
                 }
-                if (path == "/api/qce/start") { SendJson(ns, StartQce(GetBodyBool(body, "close_qq", false), GetBodyBool(body, "keep_qq", false))); return; }
 #if MACOS
+                if (path == "/api/qce/start") { SendJson(ns, StartQce(GetBodyBool(body, "close_qq", false), GetBodyBool(body, "keep_qq", false), false, GetBodyStr(body, "quick_login_uin", ""))); return; }
                 if (path == "/api/qce/stop") { SendJson(ns, StopQce(GetBodyBool(body, "reopen_qq", false))); return; }
 #else
+                if (path == "/api/qce/start") { SendJson(ns, StartQce(GetBodyBool(body, "close_qq", false), GetBodyBool(body, "keep_qq", false))); return; }
                 if (path == "/api/qce/stop") { SendJson(ns, StopQce(GetBodyBool(body, "reopen_qq", true))); return; }
 #endif
+                if (path == "/api/qce/trim_resources_log") { SendJson(ns, TrimQceResourcesLog(body)); return; }
                 if (path == "/api/qce/update")
                 {
                     var groups = new List<string>();
@@ -501,7 +503,7 @@ namespace TiefseeFilterApp
                     var friends = new List<string>();
                     var farr = JGet(body, "friends") as System.Collections.IList;
                     if (farr != null) foreach (object o in farr) { string f = ToInvariantString(o).Trim(); if (f.Length > 0 && !friends.Contains(f)) friends.Add(f); }
-                    SendJson(ns, StartQceUpdate(GetBodyBool(body, "close_qq", false), GetBodyBool(body, "keep_qq", false), groups, friends, GetBodyStr(body, "mode", "")));
+                    SendJson(ns, StartQceUpdate(GetBodyBool(body, "close_qq", false), GetBodyBool(body, "keep_qq", false), groups, friends, GetBodyStr(body, "mode", ""), GetBodyStr(body, "account_uin", ""), GetBodyStr(body, "quick_login_uin", "")));
                     return;
                 }
                 if (path == "/api/qce/cancel") { SendJson(ns, CancelQceUpdate()); return; }
@@ -749,6 +751,16 @@ namespace TiefseeFilterApp
             {
                 int eq = part.IndexOf('=');
                 if (eq > 0 && part.Substring(0, eq) == key) { int n; if (int.TryParse(Uri.UnescapeDataString(part.Substring(eq + 1)), out n)) return n; }
+            }
+            return def;
+        }
+        private static string ParseQueryStr(string query, string key, string def)
+        {
+            if (string.IsNullOrEmpty(query)) return def;
+            foreach (string part in query.Split('&'))
+            {
+                int eq = part.IndexOf('=');
+                if (eq > 0 && part.Substring(0, eq) == key) return Uri.UnescapeDataString(part.Substring(eq + 1));
             }
             return def;
         }
