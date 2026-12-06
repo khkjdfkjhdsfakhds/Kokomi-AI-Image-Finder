@@ -24,7 +24,7 @@ namespace TiefseeFilterApp
     {
         // === 扫描、无损去重与筛选 ===
 #if MACOS
-        private static void StartScan(string folder, bool recursive, bool enableStealth, bool fastAlphaOnly, bool dedupeOriThumb, bool aiOnly = false, bool allowSnapshot = false, List<string> roots = null, string libraryKind = "")
+        private static void StartScan(string folder, bool recursive, bool enableStealth, bool fastAlphaOnly, bool dedupeOriThumb, bool aiOnly = false, bool allowSnapshot = false, List<string> roots = null, string libraryKind = "", string libraryId = "")
 #else
         private static void StartScan(string folder, bool recursive, bool enableStealth, bool fastAlphaOnly, bool dedupeOriThumb, bool aiOnly = false)
 #endif
@@ -39,33 +39,42 @@ namespace TiefseeFilterApp
             if (effectiveRoots.Count == 0 && !string.IsNullOrEmpty(folder) && Path.IsPathRooted(folder))
                 effectiveRoots.Add(NormDir(folder));
             string effectiveKind = (libraryKind ?? "").Trim();
-            if (effectiveKind.Length == 0 && (string.Equals(folder, AllQqAccountsKey, StringComparison.Ordinal) || effectiveRoots.Count > 1))
+            if (string.Equals(effectiveKind, "qq", StringComparison.OrdinalIgnoreCase)) effectiveKind = "qq_single";
+            if (effectiveKind.Length == 0 && string.Equals(folder, AllQqAccountsKey, StringComparison.Ordinal))
                 effectiveKind = "qq_all";
-            string effectiveFolder = (effectiveRoots.Count == 1 && !string.Equals(effectiveKind, "qq_all", StringComparison.OrdinalIgnoreCase))
+            bool isVirtualKind = string.Equals(effectiveKind, "qq_all", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(effectiveKind, "qq_multi", StringComparison.OrdinalIgnoreCase);
+            string effectiveFolder = (effectiveRoots.Count == 1 && !isVirtualKind && string.IsNullOrWhiteSpace(folder))
                 ? effectiveRoots[0]
-                : (string.IsNullOrWhiteSpace(folder) ? AllQqAccountsKey : folder.Trim());
+                : (string.IsNullOrWhiteSpace(folder) ? (effectiveRoots.Count == 1 && !isVirtualKind ? effectiveRoots[0] : AllQqAccountsKey) : folder.Trim());
             var effectiveAccounts = effectiveRoots.Select(ResolveAccountDescriptorForRoot).ToList();
+            string effectiveLibId = ComputeLibraryIdForTarget(effectiveKind, effectiveFolder, effectiveRoots, effectiveAccounts.Select(a => a.Id), libraryId);
             folder = effectiveFolder;
 #endif
             lock (_stateLock)
             {
                 _scanToken++; token = _scanToken;
+                _libraryStateVersion++;
                 sameFolder = !string.IsNullOrEmpty(_currentFolder) && !string.IsNullOrEmpty(folder) &&
                     string.Equals(TrimDirectoryEnd(_currentFolder.Trim()), TrimDirectoryEnd(folder.Trim()), PathComparison)
 #if MACOS
                     && SameRoots(_currentRoots, effectiveRoots)
+                    && string.Equals(_currentLibraryId, effectiveLibId, StringComparison.OrdinalIgnoreCase)
 #endif
                     ;
                 // v3.4：切换图库时把刚才那个图库整理好的结果留在内存里 10 分钟；切回来直接显示，再在后台和文件夹对账
                 bool sameAsCurrent = SameLibrarySettings(_currentFolder, _currentRecursive, _currentStealth, _currentFastAlpha, _currentDedupe, _currentAiOnly, folder, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly)
 #if MACOS
-                    && SameRoots(_currentRoots, effectiveRoots) && string.Equals(_currentLibraryKind, effectiveKind, StringComparison.OrdinalIgnoreCase)
+                    && SameRoots(_currentRoots, effectiveRoots)
+                    && string.Equals(_currentLibraryKind, effectiveKind, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(_currentLibraryId, effectiveLibId, StringComparison.OrdinalIgnoreCase)
 #endif
                     ;
                 var w = _warm;
 #if MACOS
                 if (!sameFolder && !sameAsCurrent && w != null && SameLibrarySettings(w.Folder, w.Recursive, w.Stealth, w.FastAlpha, w.Dedupe, w.AiOnly, folder, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly)
-                    && SameRoots(w.Roots, effectiveRoots) && string.Equals(w.Kind, effectiveKind, StringComparison.OrdinalIgnoreCase)) restore = w;
+                    && SameRoots(w.Roots, effectiveRoots) && string.Equals(w.Kind, effectiveKind, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(w.LibraryId, effectiveLibId, StringComparison.OrdinalIgnoreCase)) restore = w;
 #else
                 if (!sameAsCurrent && w != null && SameLibrarySettings(w.Folder, w.Recursive, w.Stealth, w.FastAlpha, w.Dedupe, w.AiOnly, folder, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly)) restore = w;
 #endif
@@ -81,7 +90,7 @@ namespace TiefseeFilterApp
                         {
                             Folder = _currentFolder, Recursive = _currentRecursive, Stealth = _currentStealth, FastAlpha = _currentFastAlpha, Dedupe = _currentDedupe, AiOnly = _currentAiOnly,
 #if MACOS
-                            Roots = new List<string>(_currentRoots), Kind = _currentLibraryKind, Accounts = new List<AccountDescriptor>(_currentAccounts),
+                            LibraryId = _currentLibraryId, Roots = new List<string>(_currentRoots), Kind = _currentLibraryKind, Accounts = new List<AccountDescriptor>(_currentAccounts),
 #endif
                             Records = _records, ById = _recordsById, Known = _knownPaths, ByPath = _recByPath, ByMd5 = _recByMd5, Deduped = _dedupedCount, TotalFiles = _total, SavedAt = DateTime.UtcNow
                         };
@@ -91,6 +100,7 @@ namespace TiefseeFilterApp
                 }
                 _currentFolder = folder; _currentRecursive = recursive;
 #if MACOS
+                _currentLibraryId = effectiveLibId;
                 _currentRoots = effectiveRoots;
                 _currentLibraryKind = effectiveKind;
                 _currentAccounts = effectiveAccounts;
@@ -163,7 +173,7 @@ namespace TiefseeFilterApp
         {
             public string Folder; public bool Recursive, Stealth, FastAlpha, Dedupe, AiOnly;
 #if MACOS
-            public List<string> Roots; public string Kind; public List<AccountDescriptor> Accounts;
+            public string LibraryId; public List<string> Roots; public string Kind; public List<AccountDescriptor> Accounts;
 #endif
             public List<ImageRecord> Records; public Dictionary<int, ImageRecord> ById; public HashSet<string> Known;
             public Dictionary<string, ImageRecord> ByPath, ByMd5; public int Deduped, TotalFiles; public DateTime SavedAt;
@@ -202,12 +212,19 @@ namespace TiefseeFilterApp
         }
 
         /// <summary>删除图库时：记住的正好是它（或它的上下级）就一起放掉。</summary>
-        private static void DropWarmLibraryUnder(string folder)
+        private static void DropWarmLibraryUnder(string folder, string libraryId = "")
         {
             lock (_stateLock)
             {
                 var w = _warm;
                 if (w == null) return;
+#if MACOS
+                if (!string.IsNullOrEmpty(libraryId) && !string.IsNullOrEmpty(w.LibraryId))
+                {
+                    if (string.Equals(w.LibraryId, libraryId, StringComparison.OrdinalIgnoreCase)) _warm = null;
+                    return;
+                }
+#endif
                 string b = DirectoryPrefix((folder ?? "").Trim());
                 string a = DirectoryPrefix((w.Folder ?? "").Trim());
                 if (a.StartsWith(b, PathComparison) || b.StartsWith(a, PathComparison)) { _warm = null; return; }
@@ -332,6 +349,7 @@ namespace TiefseeFilterApp
             while (stack.Count > 0)
             {
                 var dir = stack.Pop();
+                if (!IsQqDirectoryWhitelisted(dir.FullName)) continue;
 #if MACOS
                 if (NativeMethods.IsPathPermissionDenied(dir.FullName))
                 {
@@ -349,7 +367,8 @@ namespace TiefseeFilterApp
 #if MACOS
                         if ((sub.Attributes & FileAttributes.ReparsePoint) != 0) continue;
 #endif
-                        if (!sub.Name.Equals(ViewDirName, StringComparison.OrdinalIgnoreCase)) stack.Push(sub);
+                        if (!sub.Name.Equals(ViewDirName, StringComparison.OrdinalIgnoreCase) && IsQqDirectoryWhitelisted(sub.FullName))
+                            stack.Push(sub);
                     }
                 }
                 catch (UnauthorizedAccessException ex) { dirFailed = true; Interlocked.Increment(ref denied); LogWarn("枚举目录无权限 " + dir.FullName + "：" + ex.Message); }
@@ -363,6 +382,11 @@ namespace TiefseeFilterApp
                 var local = new List<FileInfo>();
                 try
                 {
+                    if (!IsQqDirectoryWhitelisted(dirs[i].FullName) || !IsQqFilePathWhitelisted(Path.Combine(dirs[i].FullName, "_")))
+                    {
+                        parts[i] = local;
+                        return;
+                    }
 #if MACOS
                     if (NativeMethods.IsPathPermissionDenied(dirs[i].FullName))
                     {
@@ -438,6 +462,7 @@ namespace TiefseeFilterApp
             while (stack.Count > 0)
             {
                 var dir = stack.Pop();
+                if (!IsQqDirectoryWhitelisted(dir.FullName)) continue;
                 if (NativeMethods.IsPathPermissionDenied(dir.FullName))
                 {
                     Interlocked.Increment(ref denied);
@@ -454,7 +479,7 @@ namespace TiefseeFilterApp
                         foreach (var sub in dir.EnumerateDirectories())
                         {
                             if ((sub.Attributes & FileAttributes.ReparsePoint) != 0) continue;
-                            if (!sub.Name.Equals(ViewDirName, StringComparison.OrdinalIgnoreCase))
+                            if (!sub.Name.Equals(ViewDirName, StringComparison.OrdinalIgnoreCase) && IsQqDirectoryWhitelisted(sub.FullName))
                             {
                                 hasSub = true;
                                 stack.Push(sub);
@@ -488,6 +513,11 @@ namespace TiefseeFilterApp
             completed = false;
             permissionDenied = false;
             var local = new List<DiskFileEntry>();
+            if (!IsQqDirectoryWhitelisted(dirFull) || !IsQqFilePathWhitelisted(Path.Combine(dirFull, "_")))
+            {
+                completed = true;
+                return local;
+            }
             if (NativeMethods.IsPathPermissionDenied(dirFull))
             {
                 permissionDenied = true;
@@ -1428,6 +1458,8 @@ namespace TiefseeFilterApp
                 if (!string.IsNullOrEmpty(r.origin_tag) || !string.IsNullOrEmpty(r.md5)) ntqq++;
             }
             _isQqLibrary = string.Equals(_currentLibraryKind, "qq_all", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(_currentLibraryKind, "qq_multi", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(_currentLibraryKind, "qq_single", StringComparison.OrdinalIgnoreCase)
                 || _currentRoots.Any(IsQqLibraryFolder)
                 || IsQqLibraryFolder(_currentFolder)
                 || (_records.Count > 0 && ntqq * 10 >= _records.Count * 3);
@@ -1448,7 +1480,7 @@ namespace TiefseeFilterApp
         {
             if (string.IsNullOrEmpty(folder)) return false;
 #if MACOS
-            if (ParseMacQqPicPath(folder, out _, out _)) return true;
+            if (ParseMacQqPicPath(folder, out _, out _) || ParseMacQqDataPath(folder, out _, out _, out _, out _, out _)) return true;
 #endif
             string f = folder.Replace('/', '\\');
             return f.IndexOf("\\nt_qq\\", StringComparison.OrdinalIgnoreCase) >= 0 || f.IndexOf("Tencent Files", StringComparison.OrdinalIgnoreCase) >= 0;

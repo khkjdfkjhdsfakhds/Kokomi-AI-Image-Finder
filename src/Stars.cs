@@ -17,18 +17,93 @@ namespace TiefseeFilterApp
         private static DateTime _starsRetryAt = DateTime.MinValue;
         private static string StarsPath { get { return Path.Combine(DataDir, "image_stars.json"); } }
 
+        private static string AlternatePathStarKey(string path)
+        {
+#if MACOS
+            if (string.IsNullOrEmpty(path)) return "";
+            if (path.StartsWith("/private/var/", StringComparison.Ordinal) ||
+                path.StartsWith("/private/tmp/", StringComparison.Ordinal) ||
+                path.StartsWith("/private/etc/", StringComparison.Ordinal))
+                return "path:" + PathKey(path.Substring("/private".Length));
+            if (path.StartsWith("/var/", StringComparison.Ordinal) ||
+                path.StartsWith("/tmp/", StringComparison.Ordinal) ||
+                path.StartsWith("/etc/", StringComparison.Ordinal))
+                return "path:" + PathKey("/private" + path);
+#endif
+            return "";
+        }
+
         private static string StarKeyOf(string path)
         {
             string md5 = ExtractNtqqMd5Key(path);
             return !string.IsNullOrEmpty(md5) ? md5 : "path:" + PathKey(path);
         }
 
-        /// <summary>记录上已有 md5（载入时算好）就直接用，避免每次查询对几十万条记录跑正则（审查 P5）。</summary>
+        /// <summary>记录上已有 qq_media_key 或 content_md5 时优先取之；仅用于默认键生成与兼容查找，所有读取需通过 alias 辅助匹配旧 path 键。</summary>
         private static string StarKeyOf(ImageRecord r)
         {
             if (r == null) return "";
             if (!string.IsNullOrEmpty(r.md5)) return r.md5;
+            if (!string.IsNullOrEmpty(r.content_md5)) return r.content_md5;
             return StarKeyOf(r.path);
+        }
+
+        private static bool IsStarredKeyMatch(HashSet<string> starSnap, string qqMediaKey, string contentMd5, string path)
+        {
+            if (starSnap == null || starSnap.Count == 0) return false;
+            if (!string.IsNullOrEmpty(qqMediaKey) && starSnap.Contains(qqMediaKey)) return true;
+            if (!string.IsNullOrEmpty(contentMd5) && starSnap.Contains(contentMd5)) return true;
+            if (!string.IsNullOrEmpty(path))
+            {
+                if (starSnap.Contains("path:" + PathKey(path))) return true;
+                string alt = AlternatePathStarKey(path);
+                if (alt.Length > 0 && starSnap.Contains(alt)) return true;
+            }
+            return false;
+        }
+
+        private static bool TryGetStarTimeMatch(Dictionary<string, long> starTimes, string qqMediaKey, string contentMd5, string path, out long starTimeMs)
+        {
+            starTimeMs = 0;
+            if (starTimes == null || starTimes.Count == 0) return false;
+            if (!string.IsNullOrEmpty(qqMediaKey) && starTimes.TryGetValue(qqMediaKey, out starTimeMs)) return true;
+            if (!string.IsNullOrEmpty(contentMd5) && starTimes.TryGetValue(contentMd5, out starTimeMs)) return true;
+            if (!string.IsNullOrEmpty(path))
+            {
+                if (starTimes.TryGetValue("path:" + PathKey(path), out starTimeMs)) return true;
+                string alt = AlternatePathStarKey(path);
+                if (alt.Length > 0 && starTimes.TryGetValue(alt, out starTimeMs)) return true;
+            }
+            return false;
+        }
+
+        private static bool IsRecordStarred(ImageRecord r, HashSet<string> starSnap)
+        {
+            if (r == null) return false;
+            return IsStarredKeyMatch(starSnap, r.md5, r.content_md5, r.path);
+        }
+
+        private static bool TryGetRecordStarTime(ImageRecord r, Dictionary<string, long> starTimes, out long starTimeMs)
+        {
+            starTimeMs = 0;
+            if (r == null) return false;
+            return TryGetStarTimeMatch(starTimes, r.md5, r.content_md5, r.path, out starTimeMs);
+        }
+
+        private static List<string> CollectStarAliases(ImageRecord rec)
+        {
+            var list = new List<string>(4);
+            if (rec == null) return list;
+            if (!string.IsNullOrEmpty(rec.md5)) list.Add(rec.md5);
+            if (!string.IsNullOrEmpty(rec.content_md5) && !list.Contains(rec.content_md5)) list.Add(rec.content_md5);
+            if (!string.IsNullOrEmpty(rec.path))
+            {
+                string pk = "path:" + PathKey(rec.path);
+                if (!list.Contains(pk)) list.Add(pk);
+                string alt = AlternatePathStarKey(rec.path);
+                if (alt.Length > 0 && !list.Contains(alt)) list.Add(alt);
+            }
+            return list;
         }
 
         /// <summary>返回已载入的星标表；文件暂时读不了时返回 null（调用方按「未知」处理，不得写入）。</summary>
@@ -96,10 +171,10 @@ namespace TiefseeFilterApp
 
         private static Dictionary<string, object> SetStars(List<int> ids, bool starred)
         {
-            var keys = new List<string>();
+            var recs = new List<ImageRecord>();
             int missing = 0;
-            foreach (int id in ids) { var rec = GetRecordById(id); if (rec != null && rec.origin_tag != "drop") keys.Add(StarKeyOf(rec)); else missing++; } // 拖入查看的临时图不打星
-            if (keys.Count == 0)
+            foreach (int id in ids) { var rec = GetRecordById(id); if (rec != null && rec.origin_tag != "drop") recs.Add(rec); else missing++; } // 拖入查看的临时图不打星
+            if (recs.Count == 0)
                 return new Dictionary<string, object> { { "error", "这些图片已不在当前列表里（可能被移动、删除或刷新过），请重新选择后再试。" }, { "missing", missing } };
             int changed = 0, total;
             lock (_starLock)
@@ -110,20 +185,48 @@ namespace TiefseeFilterApp
                 var undo = new Dictionary<string, long>();
                 var added = new List<string>();
                 var restored = new Dictionary<string, long>();
-                foreach (string k in keys)
+                foreach (var rec in recs)
                 {
-                    long oldT;
+                    string canon = StarKeyOf(rec);
+                    if (string.IsNullOrEmpty(canon)) continue;
+                    var aliases = CollectStarAliases(rec);
                     if (starred)
                     {
-                        if (!dict.ContainsKey(k))
+                        bool already = false;
+                        foreach (string a in aliases) if (dict.ContainsKey(a)) { already = true; break; }
+                        if (!already)
                         {
-                            // 刚取消又点回来：恢复原来的打星时间（排序位置不变）
-                            if (_recentUnstarred.TryGetValue(k, out oldT)) { dict[k] = oldT; restored[k] = oldT; _recentUnstarred.Remove(k); }
-                            else dict[k] = now;
-                            added.Add(k); changed++;
+                            long oldT = 0;
+                            string restoredAlias = "";
+                            foreach (string a in aliases)
+                            {
+                                if (_recentUnstarred.TryGetValue(a, out oldT)) { restoredAlias = a; break; }
+                            }
+                            if (restoredAlias.Length > 0)
+                            {
+                                dict[canon] = oldT;
+                                restored[restoredAlias] = oldT;
+                                _recentUnstarred.Remove(restoredAlias);
+                            }
+                            else dict[canon] = now;
+                            added.Add(canon); changed++;
                         }
                     }
-                    else if (dict.TryGetValue(k, out oldT)) { undo[k] = oldT; dict.Remove(k); changed++; }
+                    else
+                    {
+                        bool removedAny = false;
+                        foreach (string a in aliases)
+                        {
+                            long oldT;
+                            if (dict.TryGetValue(a, out oldT))
+                            {
+                                undo[a] = oldT;
+                                dict.Remove(a);
+                                removedAny = true;
+                            }
+                        }
+                        if (removedAny) changed++;
+                    }
                 }
                 total = dict.Count;
                 if (changed > 0)
@@ -159,9 +262,20 @@ namespace TiefseeFilterApp
                 foreach (var mv in moves)
                 {
                     string oldKey = StarKeyOf(mv.Key), newKey = StarKeyOf(mv.Value);
-                    if (oldKey == newKey) continue;
-                    long t;
-                    if (dict.TryGetValue(oldKey, out t)) { dict.Remove(oldKey); dict[newKey] = t; moved++; }
+                    if (oldKey != newKey)
+                    {
+                        long t;
+                        if (dict.TryGetValue(oldKey, out t)) { dict.Remove(oldKey); dict[newKey] = t; moved++; }
+                    }
+                    string oldPathKey = "path:" + PathKey(mv.Key);
+                    string newPathKey = "path:" + PathKey(mv.Value);
+                    if (oldPathKey != newPathKey)
+                    {
+                        long pt;
+                        if (dict.TryGetValue(oldPathKey, out pt)) { dict.Remove(oldPathKey); if (!dict.ContainsKey(newPathKey)) dict[newPathKey] = pt; moved++; }
+                        string altOld = AlternatePathStarKey(mv.Key);
+                        if (altOld.Length > 0 && dict.TryGetValue(altOld, out pt)) { dict.Remove(altOld); if (!dict.ContainsKey(newPathKey)) dict[newPathKey] = pt; moved++; }
+                    }
                 }
                 if (moved > 0) { try { SaveStarsLocked(dict); } catch (Exception ex) { LogError("移动文件后更新星标失败", ex); } }
             }
