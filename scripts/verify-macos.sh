@@ -67,9 +67,17 @@ scratch = Path(sys.argv[1])
 source = Path("src/HttpServer.cs").read_text(encoding="utf-8-sig")
 expected = set(re.findall(r'"/api/[\w/-]+"', source))
 expected = {route.strip('"') for route in expected}
-observed = set((scratch / "http-routes.txt").read_text().splitlines())
+observed = set()
+for raw_line in (scratch / "http-routes.txt").read_text(encoding="utf-8").splitlines():
+    parts = raw_line.strip().split()
+    assert len(parts) == 3, f"Unexpected route evidence entry: {raw_line!r}"
+    method, route, status_text = parts
+    status = int(status_text)
+    assert method in ("GET", "POST"), f"Unexpected HTTP method in evidence: {raw_line!r}"
+    assert 200 <= status < 400, f"Non-success HTTP status recorded in evidence: {raw_line!r}"
+    observed.add(route)
 missing = sorted(expected - observed)
-assert not missing, f"HTTP contracts without an observed response: {missing}"
+assert not missing, f"HTTP contracts without an observed 2xx/3xx response: {missing}"
 print(f"PASS {len(expected)} HTTP routes exercised against running backend processes")
 commands = subprocess.check_output(["ps", "-ax", "-o", "command="], text=True)
 for command in commands.splitlines():
