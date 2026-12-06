@@ -14,15 +14,23 @@ internal sealed class JavaScriptSerializer
 
     public T Deserialize<T>(string json)
     {
+        json = StripBom(json);
         CheckLength(json);
         return JsonSerializer.Deserialize<T>(json, FieldOptions);
     }
 
     public object DeserializeObject(string json)
     {
+        json = StripBom(json);
         CheckLength(json);
         using var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = RecursionLimit });
         return ReadValue(document.RootElement);
+    }
+
+    private static string StripBom(string json)
+    {
+        if (json == null) throw new ArgumentNullException(nameof(json));
+        return json.Length > 0 && json[0] == '\uFEFF' ? json.TrimStart('\uFEFF') : json;
     }
 
     private static readonly JsonSerializerOptions FieldOptions = new()

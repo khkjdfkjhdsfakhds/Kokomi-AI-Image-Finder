@@ -146,6 +146,8 @@ internal static partial class Program
     }
 
     private static string CacheDbPath => Path.Combine(DataDir, "tiefsee_filter_cache.sqlite");
+    private static string CacheJsonlMigratedMarkerPath => CachePath + ".migrated";
+    private const int JsonlMigrationMarkerVersion = 1;
     private static IntPtr _cacheDb;
     private static bool _cacheDbInitialized;
 
@@ -256,6 +258,74 @@ internal static partial class Program
         finally { SqliteNative.Finalize(stmt); }
     }
 
+    private static void MarkJsonlMigratedInDbLocked(IntPtr db)
+    {
+        IntPtr metaStmt = SqliteNative.PrepareOrThrow(db, "INSERT OR REPLACE INTO cache_meta(key, value) VALUES ('jsonl_migrated', '1');");
+        try { SqliteNative.StepDoneOrThrow(db, metaStmt); }
+        finally { SqliteNative.Finalize(metaStmt); }
+    }
+
+    private static bool TryReadJsonlMigrationMarker(out long size, out long mtimeUtcTicks, out int version)
+    {
+        size = -1;
+        mtimeUtcTicks = 0;
+        version = 0;
+        try
+        {
+            if (!File.Exists(CacheJsonlMigratedMarkerPath)) return false;
+            string text = File.ReadAllText(CacheJsonlMigratedMarkerPath, Encoding.UTF8);
+            var obj = NewJson().DeserializeObject(text) as IDictionary<string, object>;
+            if (obj == null) return false;
+            if (!obj.TryGetValue("version", out object verObj) || verObj == null) return false;
+            if (!obj.TryGetValue("size", out object sizeObj) || sizeObj == null) return false;
+            if (!obj.TryGetValue("mtime_utc_ticks", out object ticksObj) || ticksObj == null) return false;
+            version = Convert.ToInt32(verObj, System.Globalization.CultureInfo.InvariantCulture);
+            size = Convert.ToInt64(sizeObj, System.Globalization.CultureInfo.InvariantCulture);
+            mtimeUtcTicks = Convert.ToInt64(ticksObj, System.Globalization.CultureInfo.InvariantCulture);
+            return version >= JsonlMigrationMarkerVersion && size >= 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsJsonlAlreadyMigrated(string candidatePath)
+    {
+        if (string.IsNullOrEmpty(candidatePath) || !File.Exists(candidatePath)) return false;
+        if (!TryReadJsonlMigrationMarker(out long markerSize, out long markerTicks, out _)) return false;
+        try
+        {
+            var fi = new FileInfo(candidatePath);
+            return fi.Length == markerSize && fi.LastWriteTimeUtc.Ticks == markerTicks;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void WriteJsonlMigrationMarker(string sourcePath, long size, long mtimeUtcTicks, int migratedRows)
+    {
+        try
+        {
+            var payload = new Dictionary<string, object>
+            {
+                { "version", JsonlMigrationMarkerVersion },
+                { "source_path", sourcePath },
+                { "size", size },
+                { "mtime_utc_ticks", mtimeUtcTicks },
+                { "migrated_rows", migratedRows },
+                { "migrated_at_utc", DateTime.UtcNow.ToString("O") }
+            };
+            WriteTextAtomic(CacheJsonlMigratedMarkerPath, NewJson().Serialize(payload), false);
+        }
+        catch (Exception ex)
+        {
+            LogWarn("写入 JSONL 迁移标记失败：" + ex.Message);
+        }
+    }
+
     private static void MaybeMigrateJsonlToSqliteLocked(IntPtr db)
     {
         if (HasMetaFlagLocked(db, "jsonl_migrated")) return;
@@ -267,6 +337,12 @@ internal static partial class Program
         string loadPath = CachePath;
         if (!File.Exists(loadPath) && File.Exists(CachePath + ".tmp"))
         {
+            if (IsJsonlAlreadyMigrated(CachePath + ".tmp"))
+            {
+                MarkJsonlMigratedInDbLocked(db);
+                LogInfo("检测到旧 JSONL 临时缓存已完成过迁移，跳过重复迁移以防旧条目复活");
+                return;
+            }
             try
             {
                 File.Move(CachePath + ".tmp", CachePath);
@@ -279,6 +355,27 @@ internal static partial class Program
             }
         }
         if (!File.Exists(loadPath)) return;
+        if (IsJsonlAlreadyMigrated(loadPath))
+        {
+            MarkJsonlMigratedInDbLocked(db);
+            LogInfo("检测到已退役的 JSONL 缓存已完成过迁移，跳过重复迁移以防旧条目复活");
+            return;
+        }
+
+        long sourceSize = 0;
+        long sourceTicks = 0;
+        bool hasSourceStat = false;
+        try
+        {
+            var fi = new FileInfo(loadPath);
+            if (fi.Exists)
+            {
+                sourceSize = fi.Length;
+                sourceTicks = fi.LastWriteTimeUtc.Ticks;
+                hasSourceStat = true;
+            }
+        }
+        catch { }
 
         var sw = Stopwatch.StartNew();
         int migrated = 0, bad = 0, fallback = 0;
@@ -326,9 +423,7 @@ internal static partial class Program
                     migrated++;
                 }
             }
-            IntPtr metaStmt = SqliteNative.PrepareOrThrow(db, "INSERT OR REPLACE INTO cache_meta(key, value) VALUES ('jsonl_migrated', '1');");
-            try { SqliteNative.StepDoneOrThrow(db, metaStmt); }
-            finally { SqliteNative.Finalize(metaStmt); }
+            MarkJsonlMigratedInDbLocked(db);
 
             SqliteNative.ExecOrThrow(db, "COMMIT;");
             committed = true;
@@ -348,6 +443,7 @@ internal static partial class Program
         }
         if (committed)
         {
+            if (hasSourceStat) WriteJsonlMigrationMarker(loadPath, sourceSize, sourceTicks, migrated);
             LogInfo($"JSONL 缓存已无损迁移至 SQLite：{migrated} 行写入（原 {lines} 行{(fallback > 0 ? "，兜底解析 " + fallback : "")}{(bad > 0 ? "，跳过损坏 " + bad : "")}），耗时 {sw.ElapsedMilliseconds} ms");
             GC.Collect(2, GCCollectionMode.Optimized, false);
         }
