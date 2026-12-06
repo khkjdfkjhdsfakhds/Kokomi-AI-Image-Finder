@@ -114,12 +114,12 @@ namespace TiefseeFilterApp
                 int done = 0;
                 lock (_simLock)
                 {
-                    bool needTsv = false;
                     foreach (var e in byKey.Values)
                     {
                         if (e.Has || e.Failed) done++;
-                        else needTsv = true;
                     }
+#if !MACOS
+                    bool needTsv = done < byKey.Count;
                     if (needTsv)
                     {
                         EnsureSimIndexLoadedLocked();
@@ -130,6 +130,7 @@ namespace TiefseeFilterApp
                             if (_simIndex.TryGetValue(e.Key, out h)) { if (h.Ok) { e.P = h.P; e.D = h.D; e.Has = true; } else e.Failed = true; done++; }
                         }
                     }
+#endif
                     _simGlobal = new List<SimEntry>(byKey.Values);
                     _simGlobalByKey = byKey;
                 }
@@ -324,11 +325,6 @@ namespace TiefseeFilterApp
                 lock (_simLock) { _simGlobalByKey = null; }
                 _simGlobal = null;
                 _simGlobalDirty = true;
-            }
-            if (todo.Count > 0 || totalCount > 1000)
-            {
-                System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-                GC.Collect(2, GCCollectionMode.Aggressive, true, true);
             }
 #endif
         }

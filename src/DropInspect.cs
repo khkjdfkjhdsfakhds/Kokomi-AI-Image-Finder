@@ -202,10 +202,24 @@ namespace TiefseeFilterApp
         private static Dictionary<string, object> DropResult(ImageRecord r)
         {
             Dictionary<string, object> item;
+            string md5 = string.IsNullOrEmpty(r.md5) ? ExtractNtqqMd5Key(r.path) : r.md5;
+            string[] reqMd5s = !string.IsNullOrEmpty(md5) && md5.Length == 32 ? new[] { md5 } : new string[0];
+#if MACOS
+            Dictionary<string, List<Sighting>> fetchedSources = null;
+            int archGen = 0; bool srcFailed = false;
+            if (reqMd5s.Length > 0)
+                fetchedSources = SqliteQuerySourcesForMd5sMac(reqMd5s, out archGen, out srcFailed);
+#endif
             lock (_srcLock)
             {
-                string md5 = string.IsNullOrEmpty(r.md5) ? ExtractNtqqMd5Key(r.path) : r.md5;
-                EnsureSourcesForMd5sLocked(!string.IsNullOrEmpty(md5) && md5.Length == 32 ? new[] { md5 } : Array.Empty<string>(), false);
+#if MACOS
+                if (reqMd5s.Length > 0)
+                    MergeFetchedSourcesIntoMemLocked(fetchedSources, reqMd5s, archGen, false, srcFailed);
+                else
+                    EnsureDirectoriesLoadedLocked();
+#else
+                EnsureSourcesForMd5sLocked(reqMd5s, false);
+#endif
                 item = ItemJsonLocked(r, null);
             }
             item["drop"] = true;

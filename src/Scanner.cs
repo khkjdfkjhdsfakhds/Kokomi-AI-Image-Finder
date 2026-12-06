@@ -896,6 +896,12 @@ namespace TiefseeFilterApp
         private static void ReconcileRootsMac(int token, string folder, List<string> roots, List<AccountDescriptor> accounts, bool recursive, bool enableStealth, bool fastAlphaOnly, bool dedupeOriThumb, bool aiOnly, bool isInitialScan)
         {
             var scanWatch = Stopwatch.StartNew();
+            var watchTouched = new ConcurrentDictionary<string, (long Mtime, long Size, bool Deleted)>(PathComparer);
+            lock (_stateLock)
+            {
+                if (token != _scanToken) return;
+                _activeReconcileWatchTouched = watchTouched;
+            }
             try
             {
                 if (!isInitialScan)
@@ -923,6 +929,13 @@ namespace TiefseeFilterApp
                 int cacheHits = 0;
                 int totalFiles = 0;
                 int deniedRoots = 0;
+                long enumDirsMs = 0;
+                long enumEntriesMs = 0;
+                long sqliteDiffMs = 0;
+                long deleteStaleMs = 0;
+                long parseMs = 0;
+                long publishMs = 0;
+                var phaseSw = new Stopwatch();
 
                 var opts = new EnumerationOptions
                 {
@@ -931,9 +944,7 @@ namespace TiefseeFilterApp
                     AttributesToSkip = 0,
                     ReturnSpecialDirectories = false
                 };
-                const int dirBatchSize = 4;
-                var enumPo = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(4, Math.Max(2, Environment.ProcessorCount)) };
-                var batchResults = new List<(string DirPath, bool IsLeaf, bool Completed, List<DiskFileEntry> Files)>(dirBatchSize);
+                var enumPo = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(8, Math.Max(2, Environment.ProcessorCount)) };
 
                 foreach (string root in roots)
                 {
@@ -942,52 +953,48 @@ namespace TiefseeFilterApp
 
                     var failedDirPrefixes = new List<string>();
                     bool enumPermissionDenied, enumHadErrors;
+                    phaseSw.Restart();
                     var dirs = EnumerateDirsMac(root, recursive, out enumPermissionDenied, out enumHadErrors, failedDirPrefixes);
+                    enumDirsMs += phaseSw.ElapsedMilliseconds;
                     if (token != _scanToken) return;
 
-                    var existingDirs = new HashSet<string>(dirs.Count, PathComparer);
-                    var nonLeafDirs = new HashSet<string>(PathComparer);
-                    foreach (var d in dirs)
+                    var diskDirs = new DirEnumResultMac[dirs.Count];
+                    phaseSw.Restart();
+                    if (dirs.Count > 0)
                     {
-                        string norm = NormalizeTrimmedDirMac(d.FullPath);
-                        existingDirs.Add(norm);
-                        if (!d.IsLeaf) nonLeafDirs.Add(norm);
+                        Parallel.For(0, dirs.Count, enumPo, j =>
+                        {
+                            string dirFull = dirs[j].FullPath;
+                            var files = EnumerateSingleDirMac(dirFull, opts, out bool dirCompleted, out bool dirDenied);
+                            diskDirs[j] = new DirEnumResultMac
+                            {
+                                FullPath = dirFull,
+                                NormDir = NormalizeTrimmedDirMac(dirFull),
+                                Completed = dirCompleted,
+                                Denied = dirDenied,
+                                Files = files
+                            };
+                        });
                     }
-
-                    var nonLeafSeen = new HashSet<string>(PathComparer);
-                    var incompleteDirs = new HashSet<string>(PathComparer);
                     int rootFiles = 0;
                     int fileDenied = 0;
                     int fileIncomplete = 0;
-
-                    for (int start = 0; start < dirs.Count; start += dirBatchSize)
+                    var diskList = new List<DirEnumResultMac>(diskDirs.Length);
+                    for (int j = 0; j < diskDirs.Length; j++)
                     {
-                        if (token != _scanToken) return;
-                        int count = Math.Min(dirBatchSize, dirs.Count - start);
-                        var enumerated = new (List<DiskFileEntry> Files, bool Completed, bool Denied)[count];
-                        Parallel.For(0, count, enumPo, j =>
+                        var dr = diskDirs[j];
+                        if (!dr.Completed)
                         {
-                            var files = EnumerateSingleDirMac(dirs[start + j].FullPath, opts, out bool dirCompleted, out bool dirDenied);
-                            enumerated[j] = (files, dirCompleted, dirDenied);
-                        });
-                        batchResults.Clear();
-                        for (int j = 0; j < count; j++)
-                        {
-                            var res = enumerated[j];
-                            if (!res.Completed)
-                            {
-                                fileIncomplete++;
-                                failedDirPrefixes.Add(DirectoryPrefix(dirs[start + j].FullPath));
-                            }
-                            if (res.Denied) fileDenied++;
-                            rootFiles += res.Files.Count;
-                            totalFiles += res.Files.Count;
-                            batchResults.Add((dirs[start + j].FullPath, dirs[start + j].IsLeaf, res.Completed, res.Files));
+                            fileIncomplete++;
+                            failedDirPrefixes.Add(DirectoryPrefix(dr.FullPath));
                         }
-                        SqliteDiffDirectoryBatch(batchResults, targetCacheVer, CurrentModelVer,
-                            toParse, oldAiHits, deletedPaths, nonLeafSeen, incompleteDirs, ref anyVisibleDelta, ref cacheHits);
+                        if (dr.Denied) fileDenied++;
+                        rootFiles += dr.Files.Count;
+                        totalFiles += dr.Files.Count;
+                        diskList.Add(dr);
                     }
-                    batchResults.Clear();
+                    enumEntriesMs += phaseSw.ElapsedMilliseconds;
+
                     bool rootPermissionDenied = enumPermissionDenied || fileDenied > 0;
                     bool rootAnyIncomplete = rootPermissionDenied || enumHadErrors || fileIncomplete > 0;
                     if (token != _scanToken) return;
@@ -999,13 +1006,15 @@ namespace TiefseeFilterApp
                     }
                     if (!(rootFiles == 0 && rootPermissionDenied))
                     {
-                        if (recursive)
-                            SqliteCollectDeletedRecursivePaths(root, existingDirs, nonLeafDirs, nonLeafSeen, incompleteDirs, failedDirPrefixes, deletedPaths, ref anyVisibleDelta);
+                        phaseSw.Restart();
+                        SqliteDiffRootStreamingMac(root, recursive, diskList, failedDirPrefixes, targetCacheVer,
+                            toParse, oldAiHits, deletedPaths, ref anyVisibleDelta, ref cacheHits);
+                        sqliteDiffMs += phaseSw.ElapsedMilliseconds;
                         if (!rootAnyIncomplete)
                             scannedRoots.Add(root);
                     }
                 }
-                long enumMs = scanWatch.ElapsedMilliseconds;
+                long enumMs = enumDirsMs + enumEntriesMs;
                 if (token != _scanToken) return;
 
                 if (totalFiles == 0 && deniedRoots > 0 && deniedRoots == roots.Count)
@@ -1030,7 +1039,16 @@ namespace TiefseeFilterApp
 
                 if (isInitialScan && cacheHits > 0) Interlocked.Add(ref _done, cacheHits);
                 int deletedCount = 0;
-                if (deletedPaths.Count > 0) deletedCount = SqliteDeletePaths(deletedPaths);
+                if (deletedPaths.Count > 0 && !watchTouched.IsEmpty)
+                {
+                    deletedPaths.RemoveAll(dp => watchTouched.TryGetValue(dp, out var tw) && !tw.Deleted && File.Exists(dp));
+                }
+                if (deletedPaths.Count > 0)
+                {
+                    phaseSw.Restart();
+                    deletedCount = SqliteDeletePaths(deletedPaths);
+                    deleteStaleMs += phaseSw.ElapsedMilliseconds;
+                }
                 deletedPaths = null;
 
                 int pauseBeforeParseMs;
@@ -1056,6 +1074,7 @@ namespace TiefseeFilterApp
                 int vanishedVisible = 0;
                 int parsedVisibleCount = 0;
 
+                phaseSw.Restart();
                 if (toParse.Count > 0)
                 {
                     var po = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(8, Math.Max(2, Environment.ProcessorCount)) };
@@ -1100,6 +1119,12 @@ namespace TiefseeFilterApp
                         }
 
                         string qq = ResolveSenderQq(df.FullPath, meta.Chunks, null);
+                        if (watchTouched.TryGetValue(df.FullPath, out var tw) &&
+                            (tw.Deleted || tw.Mtime > df.Ticks || (tw.Mtime == df.Ticks && tw.Size == df.Size)))
+                        {
+                            if (isInitialScan) Interlocked.Increment(ref _done);
+                            return;
+                        }
                         Interlocked.Increment(ref parsedVisibleCount);
                         var ce = new CacheEntry
                         {
@@ -1116,21 +1141,44 @@ namespace TiefseeFilterApp
                                 pendingCheckpoint.Clear();
                             }
                         }
-                        if (toFlush != null) SqliteUpsertEntries(toFlush, accounts);
+                        if (toFlush != null)
+                        {
+                            if (!watchTouched.IsEmpty)
+                                toFlush.RemoveAll(e => watchTouched.TryGetValue(e.p, out var tw2) && (tw2.Deleted || tw2.Mtime > e.t || (tw2.Mtime == e.t && tw2.Size == e.s)));
+                            if (toFlush.Count > 0) SqliteUpsertEntries(toFlush, accounts);
+                        }
                         if (isInitialScan) Interlocked.Increment(ref _done);
                     });
                 }
 
                 List<CacheEntry> leftover = null;
                 lock (ckLock) { if (pendingCheckpoint.Count > 0) { leftover = new List<CacheEntry>(pendingCheckpoint); pendingCheckpoint.Clear(); } }
-                if (leftover != null) SqliteUpsertEntries(leftover, accounts);
+                if (leftover != null)
+                {
+                    if (!watchTouched.IsEmpty)
+                        leftover.RemoveAll(e => watchTouched.TryGetValue(e.p, out var tw2) && (tw2.Deleted || tw2.Mtime > e.t || (tw2.Mtime == e.t && tw2.Size == e.s)));
+                    if (leftover.Count > 0) SqliteUpsertEntries(leftover, accounts);
+                }
+                SqliteEnsureTsvHydratedOnceMac();
+                parseMs += phaseSw.ElapsedMilliseconds;
                 if (token != _scanToken) return;
                 if (!vanishedPaths.IsEmpty)
                 {
-                    int vanishedDeleted = SqliteDeletePaths(vanishedPaths);
-                    deletedCount += vanishedDeleted;
-                    if (vanishedVisible != 0 || vanishedDeleted > 0) anyVisibleDelta = true;
-                    LogInfo("后台对账期间有 " + vanishedCount + " 个文件已移除（清理缓存 " + vanishedDeleted + " 条）");
+                    var confirmedVanished = new List<string>();
+                    foreach (string vp in vanishedPaths)
+                    {
+                        if (!watchTouched.TryGetValue(vp, out var tw3) || tw3.Deleted || !File.Exists(vp))
+                            confirmedVanished.Add(vp);
+                    }
+                    if (confirmedVanished.Count > 0)
+                    {
+                        phaseSw.Restart();
+                        int vanishedDeleted = SqliteDeletePaths(confirmedVanished);
+                        deleteStaleMs += phaseSw.ElapsedMilliseconds;
+                        deletedCount += vanishedDeleted;
+                        if (vanishedVisible != 0 || vanishedDeleted > 0) anyVisibleDelta = true;
+                        LogInfo("后台对账期间有 " + vanishedCount + " 个文件已移除（清理缓存 " + vanishedDeleted + " 条）");
+                    }
                 }
                 toParse = null; oldAiHits = null;
                 if (scannedRoots.Count > 0) SqliteMarkRootsScanned(scannedRoots);
@@ -1138,6 +1186,7 @@ namespace TiefseeFilterApp
                 bool needRebuild = isInitialScan || anyVisibleDelta || parsedVisibleCount > 0 || !transientReadFailed.IsEmpty || deletedCount > 0;
                 int resultCount;
                 int deduped = 0;
+                phaseSw.Restart();
                 if (needRebuild)
                 {
                     var transList = transientReadFailed.IsEmpty ? new List<ImageRecord>() : transientReadFailed.ToList();
@@ -1176,13 +1225,15 @@ namespace TiefseeFilterApp
                         resultCount = _stats != null && _stats.TryGetValue("all", out int curAll2) ? curAll2 : resultCount;
                     }
                 }
+                publishMs += phaseSw.ElapsedMilliseconds;
 
                 if (readFailed > 0) LogWarn("扫描时有 " + readFailed + " 个文件暂时读不了（可能正被 QQ 写入），未写入缓存，下次再读");
+                long totalMs = scanWatch.ElapsedMilliseconds;
                 double secs = scanWatch.Elapsed.TotalSeconds;
                 long liveMb = GC.GetTotalMemory(false) >> 20;
-                ScheduleCompactingGc(totalFiles);
-                LogInfo(string.Format("{0} {1}：文件 {2}，缓存命中 {3}，新解析 {4}，移除 {5}，去重合并 {6}，结果 {7} 张，耗时 {8:F1} 秒（其中枚举 {9} ms），回收前托管内存 {10} MB",
-                    isInitialScan ? "扫描完成" : "后台对账完成", folder, totalFiles, cacheHits, toParseCount, deletedCount, deduped, resultCount, secs, enumMs, liveMb));
+                LogInfo(string.Format("{0} {1}：文件 {2}，缓存命中 {3}，新解析 {4}，移除 {5}，去重合并 {6}，结果 {7} 张，耗时 {8:F1} 秒（其中枚举 {9} ms；totalMs={10} enumDirsMs={11} enumEntriesMs={12} sqliteDiffMs={13} deleteStaleMs={14} parseMs={15} publishMs={16}），回收前托管内存 {17} MB",
+                    isInitialScan ? "扫描完成" : "后台对账完成", folder, totalFiles, cacheHits, toParseCount, deletedCount, deduped, resultCount, secs, enumMs,
+                    totalMs, enumDirsMs, enumEntriesMs, sqliteDiffMs, deleteStaleMs, parseMs, publishMs, liveMb));
                 ScheduleAnimIndex(isInitialScan ? 500 : 300);
                 ScheduleTomatoScan(isInitialScan ? 1000 : 500);
                 ScheduleSimIndex(15000);
@@ -1197,6 +1248,14 @@ namespace TiefseeFilterApp
                         _scanning = false; _reconciling = false;
                         if (isInitialScan) { _scanError = "扫描失败：" + ex.Message; _dataVersion++; }
                     }
+                }
+            }
+            finally
+            {
+                lock (_stateLock)
+                {
+                    if (ReferenceEquals(_activeReconcileWatchTouched, watchTouched))
+                        _activeReconcileWatchTouched = null;
                 }
             }
         }

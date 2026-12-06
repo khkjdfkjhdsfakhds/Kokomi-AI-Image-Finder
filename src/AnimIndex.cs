@@ -21,6 +21,11 @@ namespace TiefseeFilterApp
         private static int _animToken;
         private static volatile bool _animRunning;
         private static int _animDone, _animTotal, _animCount, _animVersion;
+#if MACOS
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<long, byte> _pendingWatchAnimIds = new System.Collections.Concurrent.ConcurrentDictionary<long, byte>();
+        private static string _animFullDoneLibKey = "";
+        private static int _animIncScheduled;
+#endif
 
         private static string AnimKey(ImageRecord r) { return PathKey(r.path) + "|" + r.mtime + "|" + r.size; }
         private static bool IsAnimRecord(ImageRecord r) { return r.anim == 'g' || r.anim == 'w'; }
@@ -64,7 +69,93 @@ namespace TiefseeFilterApp
 
         private static void FlushAnimIndex() { lock (_animLock) { FlushAnimLinesLocked(); } }
 
-        private static void CancelAnimIndex() { Interlocked.Increment(ref _animToken); }
+        private static void CancelAnimIndex()
+        {
+            Interlocked.Increment(ref _animToken);
+#if MACOS
+            _pendingWatchAnimIds.Clear();
+            _animFullDoneLibKey = "";
+#endif
+        }
+
+#if MACOS
+        private static void ScheduleIncrementalAnimIndexMac(IReadOnlyList<long> fileIds, int delayMs)
+        {
+            if (fileIds != null)
+            {
+                for (int i = 0; i < fileIds.Count; i++)
+                    if (fileIds[i] > 0) _pendingWatchAnimIds[fileIds[i]] = 1;
+            }
+            if (_pendingWatchAnimIds.IsEmpty) return;
+            if (Interlocked.Exchange(ref _animIncScheduled, 1) == 1) return;
+            int myTok;
+            lock (_stateLock) { myTok = _scanToken; }
+            var th = new Thread(delegate ()
+            {
+                try
+                {
+                    Thread.Sleep(delayMs);
+                    RunIncrementalAnimIndexMac(myTok);
+                }
+                catch (Exception ex) { LogError("增量动图识别", ex); }
+                finally { Interlocked.Exchange(ref _animIncScheduled, 0); }
+            }) { IsBackground = true, Priority = ThreadPriority.Lowest, Name = "AnimInc" };
+            th.Start();
+        }
+
+        private static void RunIncrementalAnimIndexMac(int expectedScanToken)
+        {
+            string curLib;
+            lock (_stateLock)
+            {
+                if (!_running || _scanning || expectedScanToken != _scanToken) return;
+                curLib = _currentLibraryKey;
+            }
+            if (string.IsNullOrEmpty(curLib)) return;
+            var ids = new List<long>();
+            foreach (long fid in _pendingWatchAnimIds.Keys)
+            {
+                byte ignored;
+                if (_pendingWatchAnimIds.TryRemove(fid, out ignored)) ids.Add(fid);
+            }
+            if (ids.Count == 0) return;
+            var batch = SqliteFetchFilesByIdsMac(ids);
+            if (batch.Count == 0) return;
+
+            var saveBatch = new List<(long FileId, long Mtime, long Size, char Anim)>(batch.Count);
+            int found = 0;
+            for (int i = 0; i < batch.Count; i++)
+            {
+                if (!_running) break;
+                var r = batch[i];
+                char v;
+                try { v = DetectAnimatedFile(r.path); }
+                catch (Exception) { continue; }
+                saveBatch.Add((r._fileId, r.mtime, r.size, v));
+                lock (_animLock)
+                {
+                    _animPendingLines.Add(AnimKey(r) + "\t" + v);
+                    if (_animPendingLines.Count >= 500) FlushAnimLinesLocked();
+                }
+                Interlocked.Increment(ref _animDone);
+                if (v != '-')
+                {
+                    found++;
+                    Interlocked.Increment(ref _animCount);
+                }
+            }
+            if (saveBatch.Count > 0)
+                SqliteBatchSaveAnimResultsMac(saveBatch);
+            FlushAnimIndex();
+            Interlocked.Increment(ref _animVersion);
+            if (!string.Equals(_animFullDoneLibKey, curLib, StringComparison.Ordinal))
+            {
+                bool reconcilingNow;
+                lock (_stateLock) { reconcilingNow = _reconciling; }
+                if (!reconcilingNow) ScheduleAnimIndex(500);
+            }
+        }
+#endif
 
         /// <summary>扫描完 / 切回图库 / 收录新图后调用：等 delayMs 再在后台识别还没看过的图。</summary>
         private static void ScheduleAnimIndex(int delayMs)
@@ -109,6 +200,7 @@ namespace TiefseeFilterApp
                         _animTotal = tot; _animDone = done; _animCount = cnt;
                         if (batch.Count == 0)
                         {
+                            _animFullDoneLibKey = curLib;
                             Interlocked.Increment(ref _animVersion);
                             break;
                         }
