@@ -59,49 +59,65 @@ namespace TiefseeFilterApp
                             if (colon > 0) headers[lines[i].Substring(0, colon).Trim()] = lines[i].Substring(colon + 1).Trim();
                         }
                         int contentLength = 0;
-                        int.TryParse(GetHeader(headers, "Content-Length"), out contentLength);
+                        string contentLenHeader = GetHeader(headers, "Content-Length");
 
                         string path = rawUrl, query = "";
                         int qIdx = rawUrl.IndexOf('?');
                         if (qIdx >= 0) { path = rawUrl.Substring(0, qIdx); query = rawUrl.Substring(qIdx + 1); }
-                        RecordVerificationRoute(path);
-                        // 先做安全检查再读请求体（审查 H4）
-                        string reject = CheckRequestAllowed(method, path, headers);
-                        if (reject != null) { SendStatus(ns, 403, reject); return; }
-
-                        string bodyStr = "";
-                        bool isDropUpload = method == "POST" && path == "/api/inspect_drop"; // 拖进网页的图片：请求体是图片本身（DropInspect.cs）
-                        if (contentLength >= (isDropUpload ? MaxDropBytes : 10 * 1024 * 1024)) { SendStatus(ns, 413, isDropUpload ? "图片太大（最大 200MB）" : "请求体过大"); return; }
-                        if (contentLength > 0)
+                        _activeHttpMethod = method;
+                        _activeHttpPath = path;
+                        try
                         {
-                            byte[] bodyBytes = new byte[contentLength];
-                            int bodyStart = headerEnd + 4, already = Math.Min(contentLength, rawAll.Length - bodyStart);
-                            if (already > 0) Buffer.BlockCopy(rawAll, bodyStart, bodyBytes, 0, already);
-                            int got = Math.Max(0, already);
-                            while (got < contentLength) { int n = ns.Read(bodyBytes, got, contentLength - got); if (n <= 0) break; got += n; }
-                            if (got < contentLength) { SendStatus(ns, 400, "请求体不完整"); return; }
-                            if (isDropUpload)
+                            // 先做安全检查再读请求体（审查 H4）
+                            string reject = CheckRequestAllowed(method, path, headers);
+                            if (reject != null) { SendStatus(ns, 403, reject); return; }
+
+                            if (contentLenHeader.Length > 0 && (!int.TryParse(contentLenHeader, out contentLength) || contentLength < 0))
                             {
-                                try { SendJson(ns, InspectDroppedImage(query, bodyBytes, got)); }
-                                catch (Exception ex)
-                                {
-                                    if (IsClientDisconnect(ex)) throw;
-                                    LogError("读取拖入的图片出错", ex);
-                                    try { SendJson(ns, new Dictionary<string, object> { { "error", "读取这张图出错：" + ex.Message } }); } catch { }
-                                }
+                                SendStatus(ns, 400, "无效的 Content-Length");
                                 return;
                             }
-                            bodyStr = Encoding.UTF8.GetString(bodyBytes, 0, got);
-                        }
-                        if (isDropUpload) { SendJson(ns, new Dictionary<string, object> { { "error", "没有收到图片内容" } }); return; }
 
-                        try { RouteRequest(ns, method, path, query, bodyStr); }
-                        catch (Exception ex)
+                            string bodyStr = "";
+                            bool isDropUpload = method == "POST" && path == "/api/inspect_drop"; // 拖进网页的图片：请求体是图片本身（DropInspect.cs）
+                            if (contentLength >= (isDropUpload ? MaxDropBytes : 10 * 1024 * 1024)) { SendStatus(ns, 413, isDropUpload ? "图片太大（最大 200MB）" : "请求体过大"); return; }
+                            if (contentLength > 0)
+                            {
+                                byte[] bodyBytes = new byte[contentLength];
+                                int bodyStart = headerEnd + 4, already = Math.Min(contentLength, rawAll.Length - bodyStart);
+                                if (already > 0) Buffer.BlockCopy(rawAll, bodyStart, bodyBytes, 0, already);
+                                int got = Math.Max(0, already);
+                                while (got < contentLength) { int n = ns.Read(bodyBytes, got, contentLength - got); if (n <= 0) break; got += n; }
+                                if (got < contentLength) { SendStatus(ns, 400, "请求体不完整"); return; }
+                                if (isDropUpload)
+                                {
+                                    try { SendJson(ns, InspectDroppedImage(query, bodyBytes, got)); }
+                                    catch (Exception ex)
+                                    {
+                                        if (IsClientDisconnect(ex)) throw;
+                                        LogError("读取拖入的图片出错", ex);
+                                        _activeHttpPath = null;
+                                        try { SendJson(ns, new Dictionary<string, object> { { "error", "读取这张图出错：" + ex.Message } }); } catch { }
+                                    }
+                                    return;
+                                }
+                                bodyStr = Encoding.UTF8.GetString(bodyBytes, 0, got);
+                            }
+                            if (isDropUpload) { SendJson(ns, new Dictionary<string, object> { { "error", "没有收到图片内容" } }); return; }
+
+                            try { RouteRequest(ns, method, path, query, bodyStr); }
+                            catch (Exception ex)
+                            {
+                                if (IsClientDisconnect(ex)) throw;
+                                // 业务代码出错：记日志并回一个错误，而不是让浏览器一直等（审查 H1）
+                                LogError("处理请求出错 " + method + " " + path, ex);
+                                try { SendBytes(ns, 500, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(NewJson().Serialize(new Dictionary<string, object> { { "error", "程序内部出错：" + ex.Message } })), "Cache-Control: no-store\r\n"); } catch { }
+                            }
+                        }
+                        finally
                         {
-                            if (IsClientDisconnect(ex)) throw;
-                            // 业务代码出错：记日志并回一个错误，而不是让浏览器一直等（审查 H1）
-                            LogError("处理请求出错 " + method + " " + path, ex);
-                            try { SendBytes(ns, 500, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(NewJson().Serialize(new Dictionary<string, object> { { "error", "程序内部出错：" + ex.Message } })), "Cache-Control: no-store\r\n"); } catch { }
+                            _activeHttpMethod = null;
+                            _activeHttpPath = null;
                         }
                     }
                 }
@@ -113,15 +129,21 @@ namespace TiefseeFilterApp
         }
 
         private static readonly object VerificationRouteLock = new object();
+        [ThreadStatic]
+        private static string _activeHttpMethod;
+        [ThreadStatic]
+        private static string _activeHttpPath;
 
-        private static void RecordVerificationRoute(string path)
+        private static void RecordVerificationRoute(string method, string path, int statusCode)
         {
             string evidence = Environment.GetEnvironmentVariable("KOKOMI_API_EVIDENCE");
-            if (string.IsNullOrEmpty(evidence) || !path.StartsWith("/api/", StringComparison.Ordinal)) return;
+            if (string.IsNullOrEmpty(evidence) || string.IsNullOrEmpty(path) || !path.StartsWith("/api/", StringComparison.Ordinal)) return;
+            if (statusCode < 200 || statusCode >= 400) return;
             try
             {
+                string line = (string.IsNullOrEmpty(method) ? "GET" : method) + " " + path + " " + statusCode;
                 lock (VerificationRouteLock)
-                    File.AppendAllText(evidence, path + Environment.NewLine, Encoding.UTF8);
+                    File.AppendAllText(evidence, line + Environment.NewLine, new UTF8Encoding(false));
             }
             catch { }
         }
@@ -324,7 +346,12 @@ namespace TiefseeFilterApp
 
             if (method == "POST")
             {
-                var body = ParseJsonBody(bodyStr);
+                Dictionary<string, object> body;
+                if (!TryParseJsonBody(bodyStr, out body))
+                {
+                    SendStatus(ns, 400, "请求体不是有效的 JSON 对象");
+                    return;
+                }
                 if (path == "/api/pick_folder")
                 {
                     // no_save：首次引导里选的文件夹先只填进路径框，点了「扫描 / 刷新」才记为上次的图库
@@ -663,11 +690,23 @@ namespace TiefseeFilterApp
             SendStatus(ns, 404, "Not Found");
         }
 
-        private static Dictionary<string, object> ParseJsonBody(string s)
+        private static bool TryParseJsonBody(string s, out Dictionary<string, object> body)
         {
-            if (string.IsNullOrWhiteSpace(s)) return new Dictionary<string, object>();
-            try { var d = NewJson().DeserializeObject(s) as Dictionary<string, object>; return d ?? new Dictionary<string, object>(); }
-            catch { return new Dictionary<string, object>(); }
+            if (string.IsNullOrWhiteSpace(s))
+            {
+                body = new Dictionary<string, object>();
+                return true;
+            }
+            try
+            {
+                body = NewJson().DeserializeObject(s) as Dictionary<string, object>;
+                return body != null;
+            }
+            catch
+            {
+                body = null;
+                return false;
+            }
         }
         private static string GetBodyStr(Dictionary<string, object> d, string k, string def) { object v; return (d.TryGetValue(k, out v) && v != null) ? v.ToString() : def; }
         private static List<string> GetBodyStrList(Dictionary<string, object> d, string k)
@@ -698,11 +737,13 @@ namespace TiefseeFilterApp
         private static void SendStatus(NetworkStream ns, int code, string msg) { SendBytes(ns, code, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes(msg), null); }
         private static void SendBytes(NetworkStream ns, int code, string contentType, byte[] data, string extraHeaders)
         {
-            string reason = code == 200 ? "OK" : (code == 403 ? "Forbidden" : (code == 404 ? "Not Found" : "Error"));
+            string reason = code == 200 ? "OK" : (code == 400 ? "Bad Request" : (code == 403 ? "Forbidden" : (code == 404 ? "Not Found" : "Error")));
             string header = "HTTP/1.1 " + code + " " + reason + "\r\n" + "Content-Type: " + contentType + "\r\nContent-Length: " + data.Length + "\r\nConnection: close\r\n" + (extraHeaders ?? "") + "\r\n";
             byte[] hBytes = Encoding.ASCII.GetBytes(header);
             ns.Write(hBytes, 0, hBytes.Length);
             if (data.Length > 0) ns.Write(data, 0, data.Length);
+            if (code >= 200 && code < 400 && !string.IsNullOrEmpty(_activeHttpPath))
+                RecordVerificationRoute(_activeHttpMethod, _activeHttpPath, code);
         }
 
         // === Web 前端（web/index.html） ===

@@ -806,6 +806,23 @@ namespace TiefseeFilterApp
             return r;
         }
 
+        private static ImageRecord NewRecordFromDiskEntry(DiskFileEntry df, MetaResult meta, string qq)
+        {
+            var r = new ImageRecord
+            {
+                path = df.FullPath,
+                name = Path.GetFileName(df.FullPath) ?? "",
+                sender_qq = string.IsNullOrEmpty(qq) ? "" : string.Intern(qq),
+                origin_tag = string.Intern(GetOriginTag(df.FullPath)),
+                mtime = df.Ticks,
+                size = df.Size
+            };
+            r.md5 = ExtractNtqqMd5Key(r.path);
+            SetRecordText(r, meta.Source, meta.Model, meta.Prompt);
+            r.display_time = ResolveDisplayTime(r);
+            return r;
+        }
+
         private static List<ImageRecord> BuildFinalRecordsMac(
             List<CacheEntry> entries, List<ImageRecord> extraTransient,
             List<string> roots, List<AccountDescriptor> accounts,
@@ -813,6 +830,25 @@ namespace TiefseeFilterApp
         {
             int entryCount = entries != null ? entries.Count : 0;
             int extraCount = extraTransient != null ? extraTransient.Count : 0;
+            HashSet<string> entryPaths = null;
+            List<ImageRecord> filteredExtra = null;
+            if (extraCount > 0)
+            {
+                if (entryCount > 0)
+                {
+                    entryPaths = new HashSet<string>(entryCount, PathComparer);
+                    for (int i = 0; i < entryCount; i++) entryPaths.Add(entries[i].p);
+                }
+                filteredExtra = new List<ImageRecord>(extraCount);
+                for (int i = 0; i < extraCount; i++)
+                {
+                    var rec = extraTransient[i];
+                    if (rec == null) continue;
+                    if (entryPaths != null && entryPaths.Contains(rec.path)) continue;
+                    filteredExtra.Add(rec);
+                }
+                extraCount = filteredExtra.Count;
+            }
             var raw = new ImageRecord[entryCount + extraCount];
             if (entryCount >= 512)
             {
@@ -837,7 +873,7 @@ namespace TiefseeFilterApp
             }
             for (int i = 0; i < extraCount; i++)
             {
-                var rec = extraTransient[i];
+                var rec = filteredExtra[i];
                 InitRecordAccount(rec, accounts);
                 raw[entryCount + i] = rec;
             }
@@ -1085,10 +1121,27 @@ namespace TiefseeFilterApp
                 if (deletedPaths.Count > 0) deletedCount = SqliteDeletePaths(deletedPaths);
                 deletedPaths = null;
 
+                int pauseBeforeParseMs;
+                if (int.TryParse(Environment.GetEnvironmentVariable("KOKOMI_TEST_RECONCILE_PAUSE_BEFORE_PARSE_MS"), out pauseBeforeParseMs) && pauseBeforeParseMs > 0)
+                {
+                    LogInfo("测试钩子：对账枚举完成，解析前暂停 " + pauseBeforeParseMs + " ms（待解析 " + toParse.Count + " 个）");
+                    int waited = 0;
+                    while (waited < pauseBeforeParseMs && token == _scanToken && _running)
+                    {
+                        int step = Math.Min(50, pauseBeforeParseMs - waited);
+                        Thread.Sleep(step);
+                        waited += step;
+                    }
+                    if (token != _scanToken || !_running) return;
+                }
+
                 var pendingCheckpoint = new List<CacheEntry>();
                 var transientReadFailed = new ConcurrentBag<ImageRecord>();
+                var vanishedPaths = new ConcurrentBag<string>();
                 object ckLock = new object();
                 int readFailed = 0;
+                int vanishedCount = 0;
+                int vanishedVisible = 0;
                 int parsedVisibleCount = 0;
 
                 if (toParse.Count > 0)
@@ -1103,16 +1156,31 @@ namespace TiefseeFilterApp
 
                         if (meta.ReadFailed)
                         {
-                            Interlocked.Increment(ref readFailed);
-                            var fi = new FileInfo(df.FullPath);
-                            if (oldCe != null)
+                            string parentDir = Path.GetDirectoryName(df.FullPath);
+                            bool confirmedVanished = !meta.AccessDenied
+                                && !string.IsNullOrEmpty(parentDir)
+                                && Directory.Exists(parentDir)
+                                && !NativeMethods.IsPathPermissionDenied(parentDir)
+                                && !File.Exists(df.FullPath);
+                            if (confirmedVanished)
                             {
-                                if (!aiOnly || oldCe.src != "none")
-                                    transientReadFailed.Add(NewRecordFromCache(fi, oldCe, oldCe.qq));
+                                vanishedPaths.Add(df.FullPath);
+                                Interlocked.Increment(ref vanishedCount);
+                                if (oldCe != null && (!aiOnly || oldCe.src != "none"))
+                                    Interlocked.Exchange(ref vanishedVisible, 1);
                             }
-                            else if (!aiOnly)
+                            else
                             {
-                                transientReadFailed.Add(NewRecordFromMeta(fi, meta, ResolveSenderQq(df.FullPath, meta.Chunks, null)));
+                                Interlocked.Increment(ref readFailed);
+                                if (oldCe != null)
+                                {
+                                    if (!aiOnly || oldCe.src != "none")
+                                        transientReadFailed.Add(NewRecordFromCacheEntry(oldCe));
+                                }
+                                else if (!aiOnly)
+                                {
+                                    transientReadFailed.Add(NewRecordFromDiskEntry(df, meta, ResolveSenderQq(df.FullPath, meta.Chunks, null)));
+                                }
                             }
                             if (isInitialScan) Interlocked.Increment(ref _done);
                             return;
@@ -1151,6 +1219,13 @@ namespace TiefseeFilterApp
                 lock (ckLock) { if (pendingCheckpoint.Count > 0) { leftover = new List<CacheEntry>(pendingCheckpoint); pendingCheckpoint.Clear(); } }
                 if (leftover != null) SqliteUpsertEntries(leftover);
                 if (token != _scanToken) return;
+                if (!vanishedPaths.IsEmpty)
+                {
+                    int vanishedDeleted = SqliteDeletePaths(vanishedPaths);
+                    deletedCount += vanishedDeleted;
+                    if (vanishedVisible != 0 || vanishedDeleted > 0) anyVisibleDelta = true;
+                    LogInfo("后台对账期间有 " + vanishedCount + " 个文件已移除（清理缓存 " + vanishedDeleted + " 条）");
+                }
                 toParse = null; oldAiHits = null;
                 if (scannedRoots.Count > 0) SqliteMarkRootsScanned(scannedRoots);
 

@@ -13,11 +13,8 @@ from urllib.request import Request, urlopen
 
 
 def record_api_access(route):
-    evidence = os.environ.get("KOKOMI_API_EVIDENCE")
-    path = route.partition("?")[0]
-    if evidence and path.startswith("/api/"):
-        with open(evidence, "a") as out:
-            out.write(path + "\n")
+    # Server-side RecordVerificationRoute is the single source of truth for KOKOMI_API_EVIDENCE.
+    return None
 
 
 def request(url, route, body=None, timeout=3):
