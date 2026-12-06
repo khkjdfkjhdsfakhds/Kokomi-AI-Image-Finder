@@ -104,7 +104,7 @@ namespace TiefseeFilterApp
                 try { File.SetLastWriteTimeUtc(file, new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(lm)); } catch { }
             }
             // 单张图：隐写按完整 RGB 检查（不只看透明通道），慢一点也只是一张
-            MetaResult meta = ClassifyMetadata(file, true, false);
+            MetaResult meta = ClassifyMetadata(file, true, false, true);
             if (meta.ReadFailed) return new Dictionary<string, object> { { "error", "读取这张图失败，请再拖一次" } };
             // 没读出元数据：看看是不是被小番茄混淆过（打乱像素躲审核），是的话换成还原后的图，再从它身上读元数据（NAI 隐写会跟着还原回来）
             bool untomato = false;
@@ -114,7 +114,7 @@ namespace TiefseeFilterApp
                 string restored = TryUndoTomato(file, Path.Combine(DropDir, "drop_" + md5 + "_restored.png"), out tomatoDetail);
                 if (restored != null)
                 {
-                    MetaResult meta2 = ClassifyMetadata(restored, true, false);
+                    MetaResult meta2 = ClassifyMetadata(restored, true, false, true);
                     if (!meta2.ReadFailed)
                     {
                         try { File.Delete(file); } catch { }
@@ -131,7 +131,11 @@ namespace TiefseeFilterApp
             rec.origin_tag = "drop";
             // 图库里有同一张图（NTQQ 原图的文件名就是内容 MD5）：带上它的发送者信息
             ImageRecord lib = null;
+#if MACOS
+            if (!string.IsNullOrEmpty(md5)) lib = SqliteFindLibraryRecordByMd5Mac(md5);
+#else
             lock (_stateLock) { if (_recByMd5 != null) _recByMd5.TryGetValue(md5, out lib); }
+#endif
             if (lib != null)
             {
                 rec.sender_qq = lib.sender_qq; rec.sender_name = lib.sender_name; rec.group_id = lib.group_id; rec.source_kind = lib.source_kind;
@@ -160,7 +164,7 @@ namespace TiefseeFilterApp
             string outFile = Path.Combine(DropDir, "drop_" + md5 + "_manual" + dir + ".png");
             try { SaveArgbPng(outPx, w, h, alpha, outFile); }
             catch (Exception ex) { return new Dictionary<string, object> { { "error", "保存还原图失败：" + ex.Message } }; }
-            MetaResult meta = ClassifyMetadata(outFile, true, false);
+            MetaResult meta = ClassifyMetadata(outFile, true, false, true);
             var nrec = NewRecordFromMeta(new FileInfo(outFile), meta, "");
             string stem = Path.GetFileNameWithoutExtension(rec.name ?? "");
             nrec.name = (string.IsNullOrEmpty(stem) ? "拖入的图片" : stem) + "_已还原.png";

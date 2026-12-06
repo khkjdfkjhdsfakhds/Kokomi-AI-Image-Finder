@@ -601,6 +601,10 @@ namespace TiefseeFilterApp
                     string q = item.OldCache.qq ?? "";
                     if (qqMap.Count > 0) { string mapped = ResolveSenderQq(fi.FullName, new Dictionary<string, string>(), qqMap); if (!string.IsNullOrEmpty(mapped)) q = mapped; }
                     nr = NewRecordFromCache(fi, item.OldCache, q);
+#if MACOS
+                    if (!string.Equals(q, item.OldCache.qq ?? "", StringComparison.Ordinal))
+                        newCache.Add(new CacheEntry { p = fi.FullName, t = fi.LastWriteTimeUtc.Ticks, s = fi.Length, v = cacheVer, mv = CurrentModelVer, src = item.OldCache.src, mdl = item.OldCache.mdl, pr = item.OldCache.pr, qq = q });
+#endif
                 }
                 else
                 {
@@ -613,43 +617,59 @@ namespace TiefseeFilterApp
                 InitRecordAccount(nr, accounts);
                 newRecs.Add(nr);
             }
-            if (newCache.Count > 0) AppendCacheEntries(newCache);
-            var archiveTargets = aiOnly ? newRecs.Where(r => !string.Equals(r.source, "none", StringComparison.Ordinal)).ToList() : newRecs;
-            if (archiveTargets.Count > 0) ApplySourceArchive(archiveTargets);
-#if MACOS
-            if (aiOnly && dedupe && accounts.Count > 1 && archiveTargets.Count > 0)
-                SqlitePopulateCrossAccountTagsMac(archiveTargets, accounts, recursive);
-#endif
-            // Keep all paths here so the watcher can promote a hidden duplicate after deletion.
-
 #if MACOS
             var confirmedDeletes = new List<string>();
             foreach (string p in deletes)
             {
                 if (!File.Exists(p)) confirmedDeletes.Add(p);
             }
-            if (confirmedDeletes.Count > 0) SqliteDeletePaths(confirmedDeletes);
-            var remainingSiblingsByMd5 = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-            if (dedupe && accounts.Count > 1 && confirmedDeletes.Count > 0)
+            var transientFails = new List<ImageRecord>();
+            foreach (var item in resolved)
             {
-                var deletedMd5s = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (string p in confirmedDeletes)
+                if (!item.CacheHit && item.Meta.ReadFailed && !knownInCache.Contains(item.Fi.FullName))
                 {
-                    string m = ExtractNtqqMd5Key(p);
-                    if (!string.IsNullOrEmpty(m)) deletedMd5s.Add(m);
+                    string q = ResolveSenderQq(item.Fi.FullName, item.Meta.Chunks, qqMap);
+                    var tr = NewRecordFromMeta(item.Fi, item.Meta, q);
+                    InitRecordAccount(tr, accounts);
+                    transientFails.Add(tr);
                 }
-                if (deletedMd5s.Count > 0)
+            }
+            lock (_stateLock)
+            {
+                if (_scanning || activeToken != _scanToken) return;
+                foreach (var tr in transientFails)
                 {
-                    foreach (string sp in SqliteFindPathsByMd5UnderRoots(roots, recursive, deletedMd5s))
+                    if (!_macTransientRecords.Any(x => string.Equals(x.path, tr.path, PathComparison)))
                     {
-                        string sm = ExtractNtqqMd5Key(sp);
-                        if (string.IsNullOrEmpty(sm)) continue;
-                        if (!remainingSiblingsByMd5.TryGetValue(sm, out var sList)) remainingSiblingsByMd5[sm] = sList = new List<string>();
-                        sList.Add(sp);
+                        tr.id = Interlocked.Increment(ref _nextRecordId);
+                        _macTransientRecords.Add(tr);
                     }
                 }
             }
-#endif
+            SqliteApplyWatcherChangesMac(newCache, confirmedDeletes, readableRoots, accounts, recursive, dedupe,
+                out int addedCount, out int upgradedCount, out int removedCount);
+            lock (_stateLock)
+            {
+                if (_scanning || activeToken != _scanToken) return;
+                if (addedCount == 0 && upgradedCount == 0 && removedCount == 0) return;
+
+                _watchAddedTotal += addedCount;
+                _watchVersion++;
+                var parts = new List<string>();
+                if (addedCount > 0) parts.Add("自动收录了 " + addedCount + " 张新图");
+                if (upgradedCount > 0) parts.Add(upgradedCount + " 张换成了更优版本");
+                if (removedCount > 0) parts.Add(removedCount + " 张已从磁盘删除");
+                _lastSyncNotice = string.Join("，", parts.ToArray());
+                _dataVersion++;
+                if (addedCount > 0 || upgradedCount > 0) { ScheduleSimIndex(8000); ScheduleTomatoScan(1000); }
+                if (addedCount > 0 || upgradedCount > 0 || removedCount > 0) ScheduleAnimIndex(500);
+            }
+            return;
+#else
+            if (newCache.Count > 0) AppendCacheEntries(newCache);
+            var archiveTargets = aiOnly ? newRecs.Where(r => !string.Equals(r.source, "none", StringComparison.Ordinal)).ToList() : newRecs;
+            if (archiveTargets.Count > 0) ApplySourceArchive(archiveTargets);
+            // Keep all paths here so the watcher can promote a hidden duplicate after deletion.
             var reevaluate = new List<string>();
             lock (_stateLock)
             {
@@ -662,28 +682,7 @@ namespace TiefseeFilterApp
                     if (File.Exists(p)) continue; // 删除后又被写回来了，交给新增流程
                     _knownPaths.Remove(p);
                     ImageRecord rec;
-                    if (!_recByPath.TryGetValue(p, out rec))
-                    {
-#if MACOS
-                        string dm = ExtractNtqqMd5Key(p);
-                        if (dedupe && accounts.Count > 1 && !string.IsNullOrEmpty(dm) && _recByMd5.TryGetValue(dm, out var repRec))
-                        {
-                            remainingSiblingsByMd5.TryGetValue(dm, out var remPaths);
-                            var remAccts = new List<string>();
-                            if (remPaths != null)
-                            {
-                                foreach (string rp in remPaths)
-                                {
-                                    string ra = ResolveAccountIdForPath(rp, accounts);
-                                    if (!string.IsNullOrEmpty(ra)) remAccts.Add(ra);
-                                }
-                            }
-                            string priAcct = ResolveAccountIdForPath(repRec.path, accounts);
-                            if (ResetRecordAccounts(repRec, priAcct, remAccts)) upgradedCount++;
-                        }
-#endif
-                        continue;
-                    }
+                    if (!_recByPath.TryGetValue(p, out rec)) continue;
                     RemoveRecordLocked(rec);
                     removedCount++;
                     if (dedupe && !string.IsNullOrEmpty(rec.md5)) { reevaluate.Add(rec.md5); _reuseIdByMd5[rec.md5] = rec.id; } // 同一张图的其它副本顶上来时沿用这个 id
@@ -692,11 +691,7 @@ namespace TiefseeFilterApp
                 // 2) 新增 / 更新
                 foreach (var nr in newRecs)
                 {
-#if MACOS
-                    bool wasKnown = knownInCache.Contains(nr.path) || _recByPath.ContainsKey(nr.path);
-#else
                     bool wasKnown = !_knownPaths.Add(nr.path);
-#endif
                     ImageRecord old;
                     if (aiOnly && string.Equals(nr.source, "none", StringComparison.Ordinal))
                     {
@@ -779,16 +774,12 @@ namespace TiefseeFilterApp
             // 被删除的代表图：同一张图的其它副本（Ori / Thumb）重新参与收录
             if (reevaluate.Count > 0)
             {
-#if MACOS
-                foreach (string p in SqliteFindPathsByMd5UnderRoots(readableRoots, recursive, reevaluate))
-                    _pendingImages[p] = DateTime.UtcNow.AddSeconds(-10);
-#else
                 var want = new HashSet<string>(reevaluate, PathComparer);
                 List<string> known;
                 lock (_stateLock) { known = _knownPaths.ToList(); }
                 foreach (string p in known) { string m = ExtractNtqqMd5Key(p); if (m.Length > 0 && want.Contains(m)) _pendingImages[p] = DateTime.UtcNow.AddSeconds(-10); }
-#endif
             }
+#endif
         }
 
         // ---------- 增量维护列表（调用方持有 _stateLock） ----------

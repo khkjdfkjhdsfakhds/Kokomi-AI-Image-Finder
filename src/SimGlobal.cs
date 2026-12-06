@@ -17,6 +17,7 @@ namespace TiefseeFilterApp
         {
             public string Key, Path, HashPath;
 #if MACOS
+            public long FileId, HashFileId;
             public long Mtime, Size;
             public bool HasMeta;
 #else
@@ -64,7 +65,7 @@ namespace TiefseeFilterApp
 
                 var byKey = new Dictionary<string, SimEntry>(StringComparer.Ordinal);
 #if MACOS
-                SqliteForEachGlobalCandidate((p, t, s, src, md5) =>
+                SqliteForEachGlobalCandidate((fid, p, t, s, src, md5, simSt, simP, simD) =>
                 {
                     int li = -1;
                     for (int i = 0; i < roots.Count; i++) if (p.StartsWith(roots[i], PathComparison)) { li = i; break; }
@@ -74,13 +75,20 @@ namespace TiefseeFilterApp
                     SimEntry e;
                     if (!byKey.TryGetValue(key, out e))
                     {
-                        byKey[key] = new SimEntry { Key = key, Path = p, Mtime = t, Size = s, HasMeta = newMeta, HashPath = p, HashSize = s, Lib = li };
+                        byKey[key] = new SimEntry
+                        {
+                            Key = key, FileId = fid, HashFileId = fid, Path = p, Mtime = t, Size = s,
+                            HasMeta = newMeta, HashPath = p, HashSize = s, Lib = li,
+                            Has = simSt == 1, Failed = simSt == 0, P = simP, D = simD
+                        };
                         return;
                     }
-                    if (s < e.HashSize) { e.HashPath = p; e.HashSize = s; }
+                    if (s < e.HashSize) { e.HashPath = p; e.HashSize = s; e.HashFileId = fid; }
+                    if (simSt == 1 && !e.Has) { e.Has = true; e.Failed = false; e.P = simP; e.D = simD; }
+                    else if (simSt == 0 && !e.Has) { e.Failed = true; }
                     if ((newMeta && !e.HasMeta) || (newMeta == e.HasMeta && s > e.Size))
                     {
-                        e.Path = p; e.Mtime = t; e.Size = s; e.HasMeta = newMeta; e.Lib = li;
+                        e.FileId = fid; e.Path = p; e.Mtime = t; e.Size = s; e.HasMeta = newMeta; e.Lib = li;
                     }
                 });
 #else
@@ -106,11 +114,21 @@ namespace TiefseeFilterApp
                 int done = 0;
                 lock (_simLock)
                 {
-                    EnsureSimIndexLoadedLocked();
+                    bool needTsv = false;
                     foreach (var e in byKey.Values)
                     {
-                        SimHashVal h;
-                        if (_simIndex.TryGetValue(e.Key, out h)) { if (h.Ok) { e.P = h.P; e.D = h.D; e.Has = true; } else e.Failed = true; done++; }
+                        if (e.Has || e.Failed) done++;
+                        else needTsv = true;
+                    }
+                    if (needTsv)
+                    {
+                        EnsureSimIndexLoadedLocked();
+                        foreach (var e in byKey.Values)
+                        {
+                            if (e.Has || e.Failed) continue;
+                            SimHashVal h;
+                            if (_simIndex.TryGetValue(e.Key, out h)) { if (h.Ok) { e.P = h.P; e.D = h.D; e.Has = true; } else e.Failed = true; done++; }
+                        }
                     }
                     _simGlobal = new List<SimEntry>(byKey.Values);
                     _simGlobalByKey = byKey;
@@ -182,7 +200,7 @@ namespace TiefseeFilterApp
             if (!allLibs)
             {
                 foreach (var kv in FindSimilarRecords(target, q, out hashed, out total))
-                    hits.Add(new SimHit { Rec = kv.Key, Dp = kv.Value, IsTarget = ReferenceEquals(kv.Key, target) });
+                    hits.Add(new SimHit { Rec = kv.Key, Dp = kv.Value, IsTarget = (kv.Key.id == target.id) });
                 return hits;
             }
             var g = GetSimGlobal(false);
@@ -214,6 +232,36 @@ namespace TiefseeFilterApp
 #endif
             });
             // 当前图库里有的用当前图库的记录（同一 MD5 用去重后留下的那份），其余做成临时记录；文件已经不在的去掉索引
+#if MACOS
+            var candKeys = new List<(long FileId, string Md5)>(Math.Min(raw.Count, 2500));
+            for (int ci = 0; ci < raw.Count && ci < 2500; ci++)
+                candKeys.Add((raw[ci].Key.FileId, ExtractNtqqMd5Key(raw[ci].Key.Path)));
+            var curLibMap = SqliteResolveCurrentLibIdsForFilesMac(candKeys);
+            bool targetSeen = false;
+            for (int ri = 0; ri < raw.Count; ri++)
+            {
+                if (hits.Count >= 2000) break;
+                var kv = raw[ri];
+                var e = kv.Key;
+                bool isT = targetKey != null && e.Key == targetKey;
+                if (!isT && !File.Exists(e.Path))
+                {
+                    if (e.HashPath != e.Path && File.Exists(e.HashPath)) e.Path = e.HashPath;
+                    else { SimRemoveInvalid(e.Key); removed++; continue; }
+                }
+                ImageRecord rec = null;
+                if (curLibMap.TryGetValue(ri, out int curLibId) && curLibId > 0)
+                {
+                    rec = GetLibraryRecordByIdMac(curLibId);
+                    if (rec != null && e.Has) { rec.simP = e.P; rec.simD = e.D; rec.simHashed = true; }
+                }
+                if (rec == null) rec = GetOrCreateForeignRecord(e);
+                if (rec == null) continue;
+                isT = isT || rec.id == target.id;
+                if (isT) targetSeen = true;
+                hits.Add(new SimHit { Rec = rec, Dp = kv.Value, Dd = dds[e], IsTarget = isT });
+            }
+#else
             Dictionary<string, ImageRecord> byPath, byMd5;
             lock (_stateLock) { byPath = _recByPath; byMd5 = _recByMd5; }
             bool targetSeen = false;
@@ -239,6 +287,7 @@ namespace TiefseeFilterApp
                 if (isT) targetSeen = true;
                 hits.Add(new SimHit { Rec = rec, Dp = kv.Value, Dd = dds[e], IsTarget = isT });
             }
+#endif
             // 目标图是当前图库的图、但还不在全部图库列表里（刚收录还没重建）：放到第一位
             if (!targetSeen && target.origin_tag != "drop" && GetRecordById(target.id) != null)
                 hits.Insert(0, new SimHit { Rec = target, Dp = 0, IsTarget = true });
@@ -257,11 +306,17 @@ namespace TiefseeFilterApp
             {
 #if MACOS
                 todo.Sort((a, b) => b.Mtime.CompareTo(a.Mtime));
+                LogInfo("相似图索引：当前图库算完了，接着在后台算其它图库里的 " + todo.Count + " 张");
+                RunHashWorkers(my, todo.Count, i => todo[i].HashPath, i => todo[i].Key, (i, ok, p, d) =>
+                {
+                    var te = todo[i];
+                    SqliteRecordSimHashMac(te.HashFileId, te.HashPath, te.Mtime, te.Size, ExtractNtqqMd5Key(te.Path), ok, p, d);
+                });
 #else
                 todo.Sort((a, b) => b.Ce.t.CompareTo(a.Ce.t));
-#endif
                 LogInfo("相似图索引：当前图库算完了，接着在后台算其它图库里的 " + todo.Count + " 张");
                 RunHashWorkers(my, todo.Count, i => todo[i].HashPath, i => todo[i].Key, null);
+#endif
             }
 #if MACOS
             lock (_simGlobalLock)

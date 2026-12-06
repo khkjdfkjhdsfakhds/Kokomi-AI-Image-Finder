@@ -83,6 +83,90 @@ namespace TiefseeFilterApp
             lock (_animRunLock)
             {
                 if (my != _animToken) return;
+#if MACOS
+                string curLib;
+                lock (_stateLock)
+                {
+                    if (_scanning || _reconciling || (_currentRoots.Count == 0 && string.IsNullOrEmpty(_currentFolder))) return;
+                    curLib = _currentLibraryKey;
+                }
+                if (string.IsNullOrEmpty(curLib)) return;
+                var transientSkips = new HashSet<long>();
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                int found = 0, checkedNow = 0;
+                long lastBump = 0;
+                bool started = false;
+                try
+                {
+                    while (my == _animToken && _running)
+                    {
+                        bool busy;
+                        lock (_stateLock) { busy = _scanning || _reconciling || !string.Equals(curLib, _currentLibraryKey, StringComparison.Ordinal); }
+                        if (busy) break;
+
+                        int tot, done, cnt;
+                        var batch = SqliteFetchUncheckedAnimBatchMac(250, transientSkips, out tot, out done, out cnt);
+                        _animTotal = tot; _animDone = done; _animCount = cnt;
+                        if (batch.Count == 0)
+                        {
+                            Interlocked.Increment(ref _animVersion);
+                            break;
+                        }
+                        if (!started)
+                        {
+                            started = true;
+                            _animRunning = true;
+                            Interlocked.Increment(ref _animVersion);
+                            if (tot - done >= 20) LogInfo("动图识别：开始在后台检查 " + (tot - done) + " 张图（已识别 " + done + " 张）");
+                        }
+                        var saveBatch = new List<(long FileId, long Mtime, long Size, char Anim)>(batch.Count);
+                        for (int i = 0; i < batch.Count; i++)
+                        {
+                            if (my != _animToken || !_running) break;
+                            bool busyNow;
+                            lock (_stateLock) { busyNow = _scanning || _reconciling || !string.Equals(curLib, _currentLibraryKey, StringComparison.Ordinal); }
+                            if (busyNow) break;
+                            var r = batch[i];
+                            char v;
+                            try { v = DetectAnimatedFile(r.path); }
+                            catch (Exception)
+                            {
+                                if (r._fileId > 0) transientSkips.Add(r._fileId);
+                                continue;
+                            }
+                            saveBatch.Add((r._fileId, r.mtime, r.size, v));
+                            lock (_animLock)
+                            {
+                                _animPendingLines.Add(AnimKey(r) + "\t" + v);
+                                if (_animPendingLines.Count >= 500) FlushAnimLinesLocked();
+                            }
+                            Interlocked.Increment(ref _animDone);
+                            checkedNow++;
+                            if (v != '-')
+                            {
+                                found++;
+                                Interlocked.Increment(ref _animCount);
+                                if (sw.ElapsedMilliseconds - lastBump > 2000) { lastBump = sw.ElapsedMilliseconds; Interlocked.Increment(ref _animVersion); }
+                            }
+                            if (saveBatch.Count >= 100)
+                            {
+                                SqliteBatchSaveAnimResultsMac(saveBatch);
+                                saveBatch.Clear();
+                            }
+                            if ((i & 63) == 63) Thread.Sleep(1);
+                        }
+                        if (saveBatch.Count > 0) SqliteBatchSaveAnimResultsMac(saveBatch);
+                        if (my != _animToken || !_running) break;
+                    }
+                    if (started && checkedNow >= 20) LogInfo("动图识别：这次检查了 " + checkedNow + " 张，找到 " + found + " 张动图，用时 " + sw.Elapsed.TotalSeconds.ToString("F0") + " 秒");
+                }
+                finally
+                {
+                    FlushAnimIndex();
+                    _animRunning = false;
+                    Interlocked.Increment(ref _animVersion);
+                }
+#else
                 List<ImageRecord> recs;
                 lock (_stateLock)
                 {
@@ -140,15 +224,10 @@ namespace TiefseeFilterApp
                 finally
                 {
                     FlushAnimIndex();
-#if MACOS
-                    lock (_animLock)
-                    {
-                        if (_animIndex != null && _animIndex.Count > 10000) _animIndex = null;
-                    }
-#endif
                     _animRunning = false;
                     Interlocked.Increment(ref _animVersion);
                 }
+#endif
             }
         }
 

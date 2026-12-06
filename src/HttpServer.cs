@@ -247,6 +247,9 @@ namespace TiefseeFilterApp
                 if (path == "/api/export_meta_png")
                 {
                     var rec = GetRecordById(ParseQueryInt(query, "id", -1));
+#if MACOS
+                    EnsureRecordPayloadLoadedMac(rec);
+#endif
                     string fileName, error;
                     byte[] png = BuildMetadataPng(rec, out fileName, out error);
                     if (png == null) { SendStatus(ns, 404, error ?? "导出失败"); return; }
@@ -273,6 +276,9 @@ namespace TiefseeFilterApp
                 {
                     var rec = GetRecordById(ParseQueryInt(query, "id", -1));
                     if (rec == null) { SendJson(ns, new Dictionary<string, object> { { "error", "记录不存在，请刷新后重试" } }); return; }
+#if MACOS
+                    EnsureRecordPayloadLoadedMac(rec);
+#endif
                     var detail = BuildPromptDetail(rec);
                     detail["raw"] = rec.prompt ?? "";
                     try { detail["tok"] = BuildTokenCounts(rec, detail); } catch (Exception ex) { LogWarn("计算提示词 token 数失败：" + ex.Message); } // 列表接口不再带完整提示词（审查 P6），复制全文 / 原始文本从这里取
@@ -309,6 +315,9 @@ namespace TiefseeFilterApp
                             // 监控造成的变化：前端据此显示「有 N 张新图」提示条，而不是直接重排页面
                             { "watch_version", _watchVersion }, { "watch_added", _watchAddedTotal },
                             { "tomato_version", _tomatoVersion },   // 后台新认出了小番茄混淆图：网页刷新这一页的缩略图和标注
+#if MACOS
+                            { "tomato_count", _tomatoCount }, { "tomato_done", _tomatoDone }, { "tomato_total", _tomatoTotal }, { "tomato_running", _tomatoRunning },
+#endif
                             { "sim_done", _simDone }, { "sim_total", _simTotal }, { "sim_running", _simRunning }, { "sim_enabled", _config.sim_index },
                             { "sim_all_done", _simAllDone }, { "sim_all_total", _simAllTotal },
                             // 动图识别进度：来源下拉「动图」的张数；网页正在看动图时 anim_version 变了就刷新

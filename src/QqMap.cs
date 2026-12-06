@@ -81,6 +81,9 @@ namespace TiefseeFilterApp
 
         private static int ApplyQqMapToLoadedRecords()
         {
+#if MACOS
+            return SqliteRefreshQqMapMac();
+#else
             List<string> roots;
             HashSet<string> wantKeys;
             lock (_stateLock)
@@ -119,6 +122,7 @@ namespace TiefseeFilterApp
             }
             if (changedEntries.Count > 0) AppendCacheEntries(changedEntries);
             return updated;
+#endif
         }
 
         private static HashSet<string> BuildWantKeysForPaths(IEnumerable<string> paths)
