@@ -331,20 +331,22 @@ def test_sqlite_cache_and_instant_startup(binary):
         # 1) Cold start triggers non-destructive JSONL -> SQLite migration.
         with backend(binary, home, data) as (_, url, _):
             wait_for(lambda: (st := request(url, "/api/scan_status")) and st.get("folder") and not st["scanning"] and not st.get("reconciling"))
-            items = query(url)
+            items = query(url, source="ai")
             assert set(items) == {"edited_ai.png", "kept_ai.png", "deleted_comfy.png"}, items
             assert items["edited_ai.png"]["family"] == "NAI V5 Full", items["edited_ai.png"]
             assert items["edited_ai.png"]["sender_qq"] == "912345001", items["edited_ai.png"]
             assert items["edited_ai.png"]["prompt"] == "new migrated prompt", items["edited_ai.png"]
             assert request(url, f"/api/prompt_detail?id={items['edited_ai.png']['id']}")["raw"] == "new migrated prompt"
-            assert "plain_keep.png" not in items, "migrated 'none' file must not be re-parsed when mtime/size match"
+            all_items = query(url, source="all")
+            assert "plain_keep.png" not in items and all_items.get("plain_keep.png", {}).get("source") == "none", "migrated 'none' file must not be re-parsed when mtime/size match"
 
         sqlite_path = data / "tiefsee_filter_cache.sqlite"
         assert sqlite_path.is_file(), "tiefsee_filter_cache.sqlite must be created"
         assert jsonl.read_bytes() == jsonl_bytes, "tiefsee_filter_cache.jsonl must remain intact"
         with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
             db_rows = {row[0]: row[1:] for row in conn.execute(
-                "SELECT path, mtime, size, cache_ver, model_ver, source, model, prompt, sender_qq FROM cache_entries"
+                "SELECT f.path, f.mtime, f.size, f.cache_ver, f.model_ver, f.source, f.model, COALESCE(fp.prompt, ''), f.sender_qq "
+                "FROM file f LEFT JOIN file_payload fp ON fp.file_id = f.file_id"
             )}
         assert len(db_rows) == 4, db_rows
         assert db_rows[str(plain_path)][4] == "none"
@@ -365,7 +367,7 @@ def test_sqlite_cache_and_instant_startup(binary):
             st0 = wait_for(lambda: (st if (st := request(url, "/api/scan_status")).get("folder") and not st["scanning"] else None))
             assert st0.get("reconciling") is True, st0
             ver0 = st0["version"]
-            snap = query(url)
+            snap = query(url, source="ai")
             assert set(snap) == {"edited_ai.png", "kept_ai.png", "deleted_comfy.png"}, snap
             assert snap["edited_ai.png"]["prompt"] == "new migrated prompt", snap["edited_ai.png"]
             assert request(url, f"/api/prompt_detail?id={snap['edited_ai.png']['id']}")["raw"] == "new migrated prompt"
@@ -373,7 +375,7 @@ def test_sqlite_cache_and_instant_startup(binary):
 
             st1 = wait_for(lambda: (st if not (st := request(url, "/api/scan_status")).get("reconciling") else None))
             assert st1["version"] > ver0, (ver0, st1)
-            reconciled = query(url)
+            reconciled = query(url, source="ai")
             assert set(reconciled) == {"kept_ai.png", "edited_ai.png", "added_offline.png"}, reconciled
             assert reconciled["edited_ai.png"]["prompt"] == "freshly edited prompt", reconciled["edited_ai.png"]
             assert request(url, f"/api/prompt_detail?id={reconciled['edited_ai.png']['id']}")["positive"] == "freshly edited prompt"
@@ -384,13 +386,13 @@ def test_sqlite_cache_and_instant_startup(binary):
             assert request(url, "/api/scan", {"folder": str(lib)})["ok"]
             sw0 = wait_for(lambda: (st if not (st := request(url, "/api/scan_status"))["scanning"] else None))
             assert sw0.get("reconciling") is True, sw0
-            assert "added_offline.png" in query(url)
+            assert "added_offline.png" in query(url, source="ai")
             wait_for(lambda: not request(url, "/api/scan_status").get("reconciling"))
-            assert "added_offline.png" not in query(url)
+            assert "added_offline.png" not in query(url, source="ai")
             print("PASS background reconciliation updated added/modified/deleted files on startup and library switch")
 
         with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
-            after_rows = {row[0]: row[1] for row in conn.execute("SELECT path, source FROM cache_entries")}
+            after_rows = {row[0]: row[1] for row in conn.execute("SELECT path, source FROM file")}
         assert str(comfy_path) not in after_rows
         assert str(added_ai) not in after_rows
         assert after_rows.get(str(added_none)) == "none"
@@ -406,15 +408,15 @@ def test_sqlite_cache_and_instant_startup(binary):
         png(fresh_after_reset, {"Software": "NovelAI", "Description": "brand new after reset"})
         with backend(binary, home, data, env={"KOKOMI_TEST_RECONCILE_DELAY_MS": "1200"}) as (_, url, _):
             st_reset = wait_for(lambda: (st if (st := request(url, "/api/scan_status")).get("folder") and not st["scanning"] else None))
-            assert "deleted_comfy.png" not in query(url), "deleted legacy JSONL row must not resurrect into snapshot"
+            assert "deleted_comfy.png" not in query(url, source="ai"), "deleted legacy JSONL row must not resurrect into snapshot"
             wait_for(lambda: not request(url, "/api/scan_status").get("reconciling"))
-            after_reset = query(url)
+            after_reset = query(url, source="ai")
             assert set(after_reset) == {"kept_ai.png", "edited_ai.png", "plain_keep.png", "fresh_after_reset.png"}, after_reset
             assert after_reset["edited_ai.png"]["prompt"] == "freshly edited prompt", after_reset["edited_ai.png"]
             assert after_reset["plain_keep.png"]["prompt"] == "must_not_reparse", after_reset["plain_keep.png"]
         assert jsonl.read_bytes() == jsonl_bytes, "retired legacy JSONL must remain intact on disk"
         with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
-            reset_rows = {row[0]: row[1] for row in conn.execute("SELECT path, source FROM cache_entries")}
+            reset_rows = {row[0]: row[1] for row in conn.execute("SELECT path, source FROM file")}
         assert str(comfy_path) not in reset_rows, reset_rows
         assert reset_rows.get(str(plain_path)) == "novelai", reset_rows
         print("PASS retired legacy JSONL does not resurrect when SQLite cache is deleted and rebuilt")
@@ -436,7 +438,7 @@ def test_library_delete_rollback(binary):
 
             with sqlite3.connect(str(sqlite_path), timeout=5) as conn:
                 conn.execute(
-                    "CREATE TRIGGER fail_delete_cache BEFORE DELETE ON cache_entries "
+                    "CREATE TRIGGER fail_delete_cache BEFORE DELETE ON file "
                     "BEGIN SELECT RAISE(ABORT, 'simulated delete failure'); END;"
                 )
                 conn.commit()
@@ -448,7 +450,7 @@ def test_library_delete_rollback(binary):
                 assert all(p.is_file() for p in thumbs_before)
                 with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
                     rows_a = conn.execute(
-                        "SELECT count(*) FROM cache_entries WHERE path LIKE ?",
+                        "SELECT count(*) FROM file WHERE path LIKE ?",
                         (str(a.resolve()) + "/%",),
                     ).fetchone()[0]
                     root_marker = conn.execute(
@@ -467,7 +469,7 @@ def test_library_delete_rollback(binary):
             assert str(a.resolve()) not in favs_after, favs_after
             with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
                 rows_after = conn.execute(
-                    "SELECT count(*) FROM cache_entries WHERE path LIKE ?",
+                    "SELECT count(*) FROM file WHERE path LIKE ?",
                     (str(a.resolve()) + "/%",),
                 ).fetchone()[0]
                 root_marker_after = conn.execute(
@@ -509,7 +511,7 @@ def test_reconcile_vanished_and_denied_files(binary):
         sqlite_path = data / "tiefsee_filter_cache.sqlite"
         with sqlite3.connect(str(sqlite_path), timeout=5) as conn:
             conn.execute(
-                "UPDATE cache_entries SET cache_ver = 1, model_ver = 1 WHERE path IN (?, ?)",
+                "UPDATE file SET cache_ver = 1, model_ver = 1 WHERE path IN (?, ?)",
                 (str(vanished_cached), str(denied_cached)),
             )
             conn.commit()
@@ -558,7 +560,9 @@ def test_reconcile_vanished_and_denied_files(binary):
         new_log = log_path.read_text(encoding="utf-8-sig")[log_offset:]
         assert "[ERROR]" not in new_log, new_log
         with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
-            db_rows = {row[0]: row[1:] for row in conn.execute("SELECT path, source, prompt FROM cache_entries")}
+            db_rows = {row[0]: row[1:] for row in conn.execute(
+                "SELECT f.path, f.source, COALESCE(fp.prompt, '') FROM file f LEFT JOIN file_payload fp ON fp.file_id = f.file_id"
+            )}
         assert str(vanished_cached) not in db_rows, db_rows
         assert str(vanished_uncached) not in db_rows, db_rows
         assert db_rows.get(str(denied_cached)) == ("novelai", "cached then denied"), db_rows
@@ -606,10 +610,250 @@ def test_bom_png_chunks(binary):
         print("PASS UTF-8 BOM-prefixed PNG metadata chunks for NovelAI and ComfyUI")
 
 
+def test_sqlite_v2_migration_and_stable_logical_ids(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-sqlite-v2-") as tmp:
+        home = Path(tmp).resolve()
+        lib = home / "迁移与稳态库"
+        ori_dir = lib / "2026-11" / "Ori"
+        thumb_dir = lib / "2026-11" / "Thumb"
+        ori_dir.mkdir(parents=True)
+        thumb_dir.mkdir(parents=True)
+        data = home / "state"
+        data.mkdir()
+
+        md5_promo = "11112222333344445555666677778888"
+        md5_up = "9999aaaabbbbccccddddeeeeffff0000"
+        ori_promo = ori_dir / f"{md5_promo}.png"
+        thumb_promo = thumb_dir / f"{md5_promo}_720.png"
+        thumb_up = thumb_dir / f"{md5_up}.png"
+        ori_up = ori_dir / f"{md5_up}.png"
+        anim_path = lib / "anim_disguised.jpg"
+        plain_other = lib / "plain_other.png"
+
+        long_prompt = " ".join(["starlight"] * 400)
+        png(ori_promo, {"Software": "NovelAI", "Source": "nai-diffusion-4-5-full", "Description": long_prompt, "Comment": {"prompt": long_prompt}})
+        png(thumb_promo, {})
+        png(thumb_up, {})
+        png(plain_other, {})
+        g1 = Image.new("RGB", (48, 48), (10, 120, 200))
+        g2 = Image.new("RGB", (48, 48), (200, 120, 10))
+        g1.save(anim_path, format="GIF", save_all=True, append_images=[g2], duration=100, loop=0)
+
+        fixed_ns = 1770000000_000_000_000
+        for p in (ori_promo, thumb_promo, thumb_up, anim_path, plain_other):
+            os.utime(p, ns=(fixed_ns, fixed_ns))
+        fixed_ticks = _ticks_from_ns(fixed_ns)
+
+        # Pre-seed v1 SQLite cache_entries + TSVs.
+        sqlite_path = data / "tiefsee_filter_cache.sqlite"
+        with sqlite3.connect(str(sqlite_path)) as conn:
+            conn.executescript("""
+                CREATE TABLE cache_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+                CREATE TABLE cache_entries (
+                    path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, size INTEGER NOT NULL,
+                    cache_ver INTEGER NOT NULL, model_ver INTEGER NOT NULL,
+                    source TEXT NOT NULL, model TEXT NOT NULL, prompt TEXT NOT NULL,
+                    sender_qq TEXT NOT NULL, md5 TEXT NOT NULL
+                ) WITHOUT ROWID;
+            """)
+            conn.execute("INSERT INTO cache_meta(key, value) VALUES ('jsonl_migrated', '1')")
+            conn.execute("INSERT INTO cache_meta(key, value) VALUES (?, '1')", ("root_scanned:" + str(lib),))
+            for p, src, mdl, pr, qq, m in [
+                (ori_promo, "novelai", "nai-diffusion-4-5-full", long_prompt, "", md5_promo),
+                (thumb_promo, "none", "", "", "912345001", md5_promo),
+                (thumb_up, "none", "", "", "912345002", md5_up),
+                (anim_path, "none", "", "", "", ""),
+                (plain_other, "none", "", "", "", ""),
+            ]:
+                conn.execute(
+                    "INSERT INTO cache_entries(path, mtime, size, cache_ver, model_ver, source, model, prompt, sender_qq, md5) VALUES (?, ?, ?, 12, 3, ?, ?, ?, ?, ?)",
+                    (str(p), fixed_ticks, p.stat().st_size, src, mdl, pr, qq, m),
+                )
+            conn.commit()
+
+        (data / "image_anim.tsv").write_text(f"{anim_path}|{fixed_ticks}|{anim_path.stat().st_size}\tg\n", encoding="utf-8")
+        (data / "tomato_checked.tsv").write_text(f"{plain_other}|{fixed_ticks}|{plain_other.stat().st_size}\t0\t2\n", encoding="utf-8")
+        (data / "image_hashes.tsv").write_text(f"p:{plain_other}|{fixed_ticks}|{plain_other.stat().st_size}\t0000000000000001\t0000000000000002\n", encoding="utf-8")
+
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "ai_only": True,
+            "last_folder": str(lib), "last_recursive": True, "last_stealth": True,
+            "fast_alpha_only": True, "dedupe_ori_thumb": True,
+        }))
+
+        with backend(binary, home, data) as (_, url, _):
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and st.get("folder") and not st["scanning"] and not st.get("reconciling"))
+            with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+                schema_ver = conn.execute("SELECT value FROM cache_meta WHERE key = 'schema_version'").fetchone()
+                assert schema_ver and schema_ver[0] == "2", schema_ver
+                legacy_tbl = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='cache_entries'").fetchone()
+                assert legacy_tbl is None, "v1 cache_entries must be dropped after migration"
+                file_rows = {row[0]: row[1:] for row in conn.execute("SELECT path, source, qq_media_key FROM file")}
+                assert len(file_rows) == 5, file_rows
+                payload_row = conn.execute(
+                    "SELECT fp.prompt FROM file_payload fp JOIN file f ON f.file_id = fp.file_id WHERE f.path = ?",
+                    (str(ori_promo),),
+                ).fetchone()
+                assert payload_row and payload_row[0] == long_prompt
+                anim_row = conn.execute(
+                    "SELECT fa.anim_kind FROM file_analysis fa JOIN file f ON f.file_id = fa.file_id WHERE f.path = ?",
+                    (str(anim_path),),
+                ).fetchone()
+                assert anim_row and anim_row[0] == "g", anim_row
+                tomato_row = conn.execute(
+                    "SELECT fa.tomato_state, fa.sim_state FROM file_analysis fa JOIN file f ON f.file_id = fa.file_id WHERE f.path = ?",
+                    (str(plain_other),),
+                ).fetchone()
+                assert tomato_row == (0, 1), tomato_row
+
+            all_items = query(url, source="all")
+            assert set(all_items) == {ori_promo.name, thumb_up.name, anim_path.name, plain_other.name}, all_items
+            promo_item = all_items[ori_promo.name]
+            up_item = all_items[thumb_up.name]
+            promo_id = promo_item["id"]
+            up_id = up_item["id"]
+            assert promo_id > 0 and up_id > 0 and promo_id != up_id
+            assert promo_item["sender_qq"] == "912345001", f"Ori must merge sender_qq from Thumb sibling: {promo_item}"
+            assert promo_item["prompt_len"] == len(long_prompt) and len(promo_item["prompt"]) <= 245
+            assert request(url, f"/api/prompt_detail?id={promo_id}")["raw"] == long_prompt
+            assert request(url, "/api/star", {"ids": [promo_id, up_id], "starred": True})["ok"]
+
+            # 1) Ori deleted -> Thumb promoted with SAME stable positive id!
+            ori_promo.unlink()
+            wait_for(lambda: (it := query(url, source="all").get(thumb_promo.name)) and it["origin_tag"] == "thumb")
+            promoted = query(url, source="all")[thumb_promo.name]
+            assert promoted["id"] == promo_id, (promoted, promo_id)
+            assert promoted["starred"] is True
+            assert promoted["sender_qq"] == "912345001"
+            assert request(url, "/api/query", {"source": "all", "jump_id": promo_id})["jump_id"] == promo_id
+            assert [x["id"] for x in request(url, "/api/query", {"source": "all", "only_ids": [promo_id]})["items"]] == [promo_id]
+            assert request(url, f"/api/img?id={promo_id}") == thumb_promo.read_bytes()
+            assert request(url, f"/api/drag_info?id={promo_id}")["id"] == promo_id
+
+            # 2) Thumb upgraded by arriving Ori -> SAME stable positive id!
+            png(ori_up, {"Software": "NovelAI", "Source": "nai-diffusion-4-5-full", "Description": "upgraded ori prompt"})
+            wait_for(lambda: (it := query(url, source="all").get(ori_up.name)) and it["origin_tag"] == "ori")
+            upgraded = query(url, source="all")[ori_up.name]
+            assert upgraded["id"] == up_id, (upgraded, up_id)
+            assert upgraded["starred"] is True
+            assert upgraded["sender_qq"] == "912345002"
+            assert request(url, f"/api/prompt_detail?id={up_id}")["positive"] == "upgraded ori prompt"
+            assert request(url, "/api/query", {"source": "all", "jump_id": up_id})["jump_id"] == up_id
+            assert [x["id"] for x in request(url, "/api/query", {"source": "all", "only_ids": [up_id]})["items"]] == [up_id]
+            assert request(url, f"/api/img?id={up_id}") == ori_up.read_bytes()
+
+        # 3) Cold restart preserves the exact same stable ids from SQLite!
+        with backend(binary, home, data) as (_, url, _):
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and st.get("folder") and not st["scanning"] and not st.get("reconciling"))
+            restarted = query(url, source="all")
+            assert restarted[thumb_promo.name]["id"] == promo_id, restarted[thumb_promo.name]
+            assert restarted[ori_up.name]["id"] == up_id, restarted[ori_up.name]
+        print("PASS v1->v2 lossless SQLite migration, lazy file_payload, and stable IDs across Ori<->Thumb transitions and restart")
+
+
+def test_sqlite_v2_query_and_facets_slice2(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-v2-slice2-") as tmp:
+        home = Path(tmp).resolve()
+        lib = home / "v2_query_lib"
+        lib.mkdir()
+        data = home / "state"
+
+        # Create 24 images with identical mtime + 1 older image so page_size=20 crosses a real page boundary.
+        same_ns = 1771000000_000_000_000
+        a_path = lib / "t_a.png"
+        b_path = lib / "t_b.png"
+        c_path = lib / "t_c.png"
+        d_path = lib / "t_d.png"
+        png(a_path, {"Software": "NovelAI", "Source": "NovelAI Diffusion V5 0ADF9AB7", "Description": "1girl, short_hair, sky", "Comment": {"prompt": "1girl, short_hair, sky", "uc": "red_eyes"}})
+        png(b_path, {"Software": "NovelAI", "Source": "NovelAI Diffusion V5 0ADF9AB7", "Description": "girl, long hair, ocean", "Comment": {"prompt": "girl, long hair, ocean", "uc": "blur"}})
+        png(c_path, {"Software": "NovelAI", "Source": "NovelAI Diffusion V4 Full", "Description": "solo, sky", "Comment": {"prompt": "solo, sky", "uc": "red_eyes"}})
+        png(d_path, {})
+        same_paths = [a_path, b_path, c_path, d_path]
+        plain_bytes = d_path.read_bytes()
+        for idx in range(20):
+            sp = lib / f"t_extra_{idx:02d}.png"
+            sp.write_bytes(plain_bytes)
+            same_paths.append(sp)
+        for p in same_paths:
+            os.utime(p, ns=(same_ns, same_ns))
+
+        # Older item on a distinct UTC/local day for jump_date verification.
+        e_path = lib / "t_e_older.png"
+        png(e_path, {"Software": "NovelAI", "Source": "NovelAI Diffusion V5 0ADF9AB7", "Description": "portrait, flower", "Comment": {"prompt": "portrait, flower", "uc": "noise"}})
+        older_ns = 1768000000_000_000_000
+        os.utime(e_path, ns=(older_ns, older_ns))
+
+        with backend(binary, home, data) as (_, url, _):
+            recs = scan(url, lib)
+            assert len(recs) == 25, len(recs)
+
+            # 1) Exact tag matching vs SQL instr pre-screen + scope total accuracy.
+            q_girl = request(url, "/api/query", {"source": "all", "prompt": '"girl"'})
+            assert q_girl["total"] == 1 and [x["name"] for x in q_girl["items"]] == ["t_b.png"], q_girl
+
+            q_long = request(url, "/api/query", {"source": "all", "prompt": '"long_hair"'})
+            assert q_long["total"] == 1 and [x["name"] for x in q_long["items"]] == ["t_b.png"], q_long
+
+            q_exc_girl = request(url, "/api/query", {"source": "all", "prompt": 'sky -"girl"'})
+            assert q_exc_girl["total"] == 2 and {x["name"] for x in q_exc_girl["items"]} == {"t_a.png", "t_c.png"}, q_exc_girl
+
+            q_neg_pos = request(url, "/api/query", {"source": "all", "prompt": "red_eyes", "prompt_scope": "pos"})
+            assert q_neg_pos["total"] == 0 and q_neg_pos["items"] == [], q_neg_pos
+
+            q_neg_only = request(url, "/api/query", {"source": "all", "prompt": "red_eyes", "prompt_scope": "neg"})
+            assert q_neg_only["total"] == 2 and {x["name"] for x in q_neg_only["items"]} == {"t_a.png", "t_c.png"}, q_neg_only
+
+            q_all_scope = request(url, "/api/query", {"source": "all", "prompt": "red_eyes", "prompt_scope": "all"})
+            assert q_all_scope["total"] == 2 and {x["name"] for x in q_all_scope["items"]} == {"t_a.png", "t_c.png"}, q_all_scope
+
+            # 2) Deterministic id DESC tie-break across real 2-page pagination for identical display_time.
+            for sort_mode in ("new", "old"):
+                p1 = request(url, "/api/query", {"source": "all", "sort": sort_mode, "page": 1, "page_size": 20})
+                p2 = request(url, "/api/query", {"source": "all", "sort": sort_mode, "page": 2, "page_size": 20})
+                assert p1["pages"] == 2 and len(p1["items"]) == 20 and len(p2["items"]) == 5, (sort_mode, p1["pages"], len(p1["items"]), len(p2["items"]))
+                all_paged = p1["items"] + p2["items"]
+                assert len({x["id"] for x in all_paged}) == 25, all_paged
+                same_day = [x for x in all_paged if x["name"] != "t_e_older.png"]
+                assert [x["id"] for x in same_day] == sorted([x["id"] for x in same_day], reverse=True), (sort_mode, same_day)
+
+            # 3) only_ids, starred_only + keep_ids, jump_id, jump_date.
+            star_id = recs["t_a.png"]["id"]
+            keep_id = recs["t_c.png"]["id"]
+            assert request(url, "/api/star", {"ids": [star_id], "starred": True})["ok"]
+            st_q = request(url, "/api/query", {"source": "all", "starred_only": True, "keep_ids": [keep_id]})
+            assert {x["name"] for x in st_q["items"]} == {"t_a.png", "t_c.png"}, st_q
+
+            only_q = request(url, "/api/query", {"source": "all", "only_ids": [recs["t_e_older.png"]["id"], keep_id]})
+            assert only_q["total"] == 2 and {x["id"] for x in only_q["items"]} == {recs["t_e_older.png"]["id"], keep_id}, only_q
+
+            older_date = recs["t_e_older.png"]["date"][:10]
+            jd = request(url, "/api/query", {"source": "all", "sort": "new", "page_size": 20, "jump_date": older_date})
+            assert jd["page"] == 2 and jd.get("jump_id") == recs["t_e_older.png"]["id"], jd
+
+            ji = request(url, "/api/query", {"source": "all", "sort": "new", "page_size": 20, "jump_id": recs["t_e_older.png"]["id"]})
+            assert ji["page"] == 2 and ji.get("jump_id") == recs["t_e_older.png"]["id"], ji
+
+            # 4) Facets consistency with non-AI present.
+            facets = request(url, "/api/facets")
+            assert facets["starred"] == 1, facets
+            assert facets["origins"]["other"] == 25, facets
+            fam_counts = {f["family"]: f["count"] for f in facets["families"]}
+            assert fam_counts.get("NAI V5 Full") == 3 and fam_counts.get("NAI V4（其它）") == 1, facets
+        print("PASS Slice 2 SQLite authoritative paging, exact text verification, tie-breaks, jump/keep/only_ids, and facets")
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
-    test(binary)
-    test_bom_png_chunks(binary)
-    test_sqlite_cache_and_instant_startup(binary)
-    test_library_delete_rollback(binary)
-    test_reconcile_vanished_and_denied_files(binary)
+    only = sys.argv[2:]
+    if only == ["--v2-slice1"]:
+        test_sqlite_v2_migration_and_stable_logical_ids(binary)
+    elif only == ["--v2-slice2"]:
+        test_sqlite_v2_query_and_facets_slice2(binary)
+    else:
+        test(binary)
+        test_bom_png_chunks(binary)
+        test_sqlite_cache_and_instant_startup(binary)
+        test_sqlite_v2_migration_and_stable_logical_ids(binary)
+        test_sqlite_v2_query_and_facets_slice2(binary)
+        test_library_delete_rollback(binary)
+        test_reconcile_vanished_and_denied_files(binary)

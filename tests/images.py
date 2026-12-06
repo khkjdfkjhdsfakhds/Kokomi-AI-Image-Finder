@@ -260,6 +260,79 @@ def test(binary):
             wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
             print("PASS background similarity indexing paused while a new library was being scanned")
 
+            # Slice 4A/B/C: background Tomato screener (without paging to item!), <30KB skip vs manual drop, and SimGlobal merge.
+            tomato_bg_lib = home / "后台番茄与全局相似"
+            tomato_bg_lib.mkdir()
+            for idx in range(25):
+                older_p = tomato_bg_lib / f"plain_{idx:02d}.png"
+                sprite.save(older_p, compress_level=0)
+                os.utime(older_p, (1770000000 + idx, 1770000000 + idx))
+            bg_scrambled = tomato_bg_lib / "z_hidden_tomato.png"
+            scramble_square(alpha).save(bg_scrambled, compress_level=0)
+            os.utime(bg_scrambled, (1760000000, 1760000000))  # On page 2 (never queried via page=1)
+            small_scrambled = tomato_bg_lib / "tiny_tomato.png"
+            scramble_square(alpha).save(small_scrambled, compress_level=9)  # Compressed < 30KB
+            os.utime(small_scrambled, (1760000000, 1760000000))
+            assert small_scrambled.stat().st_size < 30 * 1024
+            same_lib_plain = tomato_bg_lib / "00_same_lib_match.png"
+            sprite.save(same_lib_plain)
+
+            assert request(url, "/api/scan", {"folder": str(tomato_bg_lib), "ai_only": True, "wait": True})["ok"]
+            wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
+            t_st = wait_for(lambda: (lambda s: s if s.get("tomato_total", 0) >= 26 and s.get("tomato_done") == s.get("tomato_total") and not s.get("tomato_running") else None)(request(url, "/api/scan_status")), seconds=25)
+            assert t_st["tomato_count"] >= 1, t_st
+            tom_items = {it["name"]: it for it in request(url, "/api/query", {"source": "tomato"})["items"]}
+            assert "z_hidden_tomato.png" in tom_items and "tiny_tomato.png" not in tom_items, tom_items
+            ai_view = {it["name"]: it for it in request(url, "/api/query", {"source": "ai", "page_size": 50})["items"]}
+            assert "z_hidden_tomato.png" in ai_view and ai_view["z_hidden_tomato.png"].get("tomato") is True, ai_view
+            tiny_drop = drop(url, small_scrambled)
+            forced_tiny = request(url, "/api/drop_untomato", {"id": tiny_drop["id"]})
+            assert forced_tiny.get("ok") and forced_tiny["item"].get("untomato"), forced_tiny
+
+            sim_target_id = request(url, "/api/query", {"source": "all", "page": 1})["items"][0]["id"]
+            same_match_id = {it["name"]: it for it in request(url, "/api/query", {"source": "all", "page_size": 50})["items"]}["00_same_lib_match.png"]["id"]
+            def sim_global_resolved():
+                res = request(url, "/api/query", {"similar_to": same_match_id, "similar_scope": "all", "similar_threshold": 90})
+                by_name = {it["name"]: it for it in res["items"]}
+                return by_name if "00_same_lib_match.png" in by_name and "rotated.png" in by_name else None
+            sg = wait_for(sim_global_resolved, seconds=25)
+            assert sg["00_same_lib_match.png"]["id"] == same_match_id and "lib" not in sg["00_same_lib_match.png"], sg["00_same_lib_match.png"]
+            assert sg["rotated.png"].get("lib") == b.name, sg["rotated.png"]
+
+            # Slice 4D: Stealth >=100KB/512px threshold & fast_alpha_only toggle invalidates ONLY .png (0 JPEG re-parse).
+            import sqlite3
+            stealth_dir = home / "隐写阈值与仅PNG失效"
+            stealth_dir.mkdir()
+            small_stealth = stealth_dir / "small_compressed_stealth.png"
+            alpha.save(small_stealth, compress_level=9)
+            assert small_stealth.stat().st_size < 100 * 1024
+            rgb_full = stealth_dir / "rgb_full_stealth.png"
+            stealth(sprite, False).save(rgb_full, compress_level=0)
+            plain_jpg = stealth_dir / "plain_keep.jpg"
+            sprite.save(plain_jpg, format="JPEG", quality=90)
+
+            assert request(url, "/api/scan", {"folder": str(stealth_dir), "fast_alpha": True, "wait": True})["ok"]
+            wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
+            first_q = {it["name"]: it for it in request(url, "/api/query", {"source": "all"})["items"]}
+            assert first_q["small_compressed_stealth.png"]["source"] == "none", first_q
+            assert first_q["rgb_full_stealth.png"]["source"] == "none", first_q
+            sqlite_path = data / "tiefsee_filter_cache.sqlite"
+            with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+                ver_jpg_before = conn.execute("SELECT cache_ver FROM file WHERE path = ?", (str(plain_jpg.resolve()),)).fetchone()[0]
+                ver_png_before = conn.execute("SELECT cache_ver FROM file WHERE path = ?", (str(rgb_full.resolve()),)).fetchone()[0]
+            assert ver_jpg_before == 11 and ver_png_before == 11, (ver_jpg_before, ver_png_before)
+
+            assert request(url, "/api/scan", {"folder": str(stealth_dir), "fast_alpha": False, "wait": True})["ok"]
+            wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
+            second_q = {it["name"]: it for it in request(url, "/api/query", {"source": "all"})["items"]}
+            assert second_q["rgb_full_stealth.png"]["source"] == "novelai", second_q
+            assert second_q["small_compressed_stealth.png"]["source"] == "none", second_q
+            with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+                ver_jpg_after = conn.execute("SELECT cache_ver FROM file WHERE path = ?", (str(plain_jpg.resolve()),)).fetchone()[0]
+                ver_png_after = conn.execute("SELECT cache_ver FROM file WHERE path = ?", (str(rgb_full.resolve()),)).fetchone()[0]
+            assert ver_jpg_after == 11 and ver_png_after == 12, (ver_jpg_after, ver_png_after)
+            print("PASS Slice 4 Tomato background screener, SimGlobal current-lib merge, and Stealth/PNG-only cache invalidation")
+
 
 if __name__ == "__main__":
     test(Path(sys.argv[1]).resolve())
