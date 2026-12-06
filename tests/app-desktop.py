@@ -222,12 +222,143 @@ def webkit_drop_in(host, library, records, nodes):
     print("PASS AppKit drop callbacks into real WKWebView, restored metadata and unchanged library")
 
 
+def side_gesture(host):
+    point = wait_for(lambda: host.javascript("""
+        const img = document.querySelector('#sideImg');
+        if (!img || getComputedStyle(img).display === 'none' || !img.complete || !img.naturalWidth) return null;
+        const box = img.getBoundingClientRect();
+        if (box.width < 10 || box.height < 10) return null;
+        return [box.left + box.width / 2, box.top + box.height / 2];
+    """))
+    host.control("dragGesture", point=point)
+
+
+def side_dragged_file(host):
+    side_gesture(host)
+    host.javascript("""
+        const img = document.querySelector('#sideImg');
+        const dataTransfer = new DataTransfer();
+        img.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer }));
+        return true;
+    """)
+    paths = wait_for(lambda: host.control("draggedFiles"), seconds=5)
+    assert len(paths) == 1, paths
+    return Path(paths[0]).resolve()
+
+
+def side_drag(host, library, records, nodes):
+    source = library / "隐写.jpg"
+    select(host, records[source.name]["id"])
+    payload = side_dragged_file(host)
+    assert payload.is_relative_to(host.home) and payload.name == "隐写.png", payload
+    assert payload.read_bytes() == source.read_bytes()
+    item = drop(host.url, payload)
+    assert request(host.url, f"/api/prompt_detail?id={item['id']}")["positive"] == "青空, test character"
+
+    tomato_source = library / "混淆.png"
+    tomato_id = records[tomato_source.name]["id"]
+    wait_for(lambda: any(item["id"] == tomato_id and item.get("tomato") for item in
+                         request(host.url, "/api/query", {})["items"]))
+    # Wait for UI version poll or re-select so #sideImg reflects restored tomato state
+    host.javascript("if (typeof bgSyncCheck === 'function') bgSyncCheck(); return true;")
+    wait_for(lambda: host.javascript(f"""
+        const card = document.querySelector('#grid .card[data-id="{tomato_id}"]');
+        if (!card) return false;
+        card.click();
+        return !!selectedItem && selectedItem.id === {tomato_id} && !!selectedItem.tomato;
+    """))
+    tomato_payload = side_dragged_file(host)
+    assert tomato_payload.is_relative_to(host.home) and tomato_payload.name == "混淆_已还原.png", tomato_payload
+    assert tomato_payload.read_bytes() != tomato_source.read_bytes()
+    with Image.open(tomato_payload) as image:
+        assert image.format == "PNG" and image.convert("RGBA").tobytes() == stealth(picture(), True).tobytes()
+    tomato_item = drop(host.url, tomato_payload)
+    assert request(host.url, f"/api/prompt_detail?id={tomato_item['id']}")["positive"] == "青空, test character"
+    print("PASS right-panel #sideImg native drag for Stealth PNG and restored Tomato PNG")
+
+
+def side_drag_cancel_and_cleanup(host, library, records, nodes):
+    other_lib = host.home / "切换拖拽库"
+    other_lib.mkdir(exist_ok=True)
+    picture().save(other_lib / "other.png")
+
+    stealth_id = records["隐写.jpg"]["id"]
+    tomato_id = records["混淆.png"]["id"]
+    wait_for(lambda: any(item["id"] == tomato_id and item.get("tomato") for item in
+                         request(host.url, "/api/query", {})["items"]))
+    host.javascript("if (typeof bgSyncCheck === 'function') bgSyncCheck(); return true;")
+    wait_for(lambda: host.javascript(f"""
+        const card = document.querySelector('#grid .card[data-id="{stealth_id}"]');
+        if (!card) return false;
+        card.click();
+        return !!selectedItem && selectedItem.id === {stealth_id};
+    """))
+
+    # 1. Mid-prep cancellation on selection change
+    host.control("dragDelay", ms=450)
+    try:
+        side_gesture(host)
+        host.javascript("""
+            const img = document.querySelector('#sideImg');
+            const dataTransfer = new DataTransfer();
+            img.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer }));
+            return true;
+        """)
+        wait_for(lambda: host.control("dragStatus")["preparing"])
+        select(host, tomato_id)
+        wait_for(lambda: not host.control("dragStatus")["preparing"])
+        host.javascript("await new Promise(r => setTimeout(r, 550)); return true;")
+        assert not host.control("draggedFiles")
+        assert not list((host.data / "drag-cache").glob("*"))
+
+        # 2. Mid-prep cancellation on library switch
+        wait_for(lambda: host.javascript("return !!document.querySelector('#sideImg') && document.querySelector('#sideImg').complete && document.querySelector('#sideImg').naturalWidth > 0;"))
+        side_gesture(host)
+        host.javascript("""
+            const img = document.querySelector('#sideImg');
+            const dataTransfer = new DataTransfer();
+            img.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer }));
+            return true;
+        """)
+        wait_for(lambda: host.control("dragStatus")["preparing"])
+        host.javascript(f"""
+            document.querySelector('#folderInput').value = {json.dumps(str(other_lib))};
+            startScan();
+            return true;
+        """)
+        wait_for(lambda: not host.control("dragStatus")["preparing"])
+        wait_for(lambda: host.javascript("return !isScanning && currentItems.length === 1 && currentItems[0].name === 'other.png';"))
+        host.javascript("await new Promise(r => setTimeout(r, 550)); return true;")
+        assert not host.control("draggedFiles")
+        assert not list((host.data / "drag-cache").glob("*"))
+    finally:
+        host.control("dragDelay", ms=0)
+
+    # 3. After library switch + bounded grace cleanup, a fresh drag succeeds and cleans up after grace
+    host.control("dragGrace", seconds=0.8)
+    try:
+        other_id = host.javascript("return currentItems[0].id;")
+        select(host, other_id)
+        payload = side_dragged_file(host)
+        assert payload.name == "other.png" and payload.read_bytes() == (other_lib / "other.png").read_bytes()
+        wait_for(lambda: not list((host.data / "drag-cache").glob("*")), seconds=5)
+    finally:
+        host.control("dragGrace", seconds=120.0)
+    print("PASS mid-prep drag cancel on selection/library switch and bounded drag-cache grace cleanup")
+
+
 def bridge_boundary(host, library, records, nodes):
     id = records["隐写.jpg"]["id"]
     card_gesture(host, id)
     assert host.javascript(f"""
         const bridge = window.webkit.messageHandlers.kokomiGridDrag;
-        for (const payload of [{{id: {id}}}, '/fixture/forbidden.png', '{id}', -1, 1.5, true])
+        for (const payload of [
+            {{id: {id}}},
+            {{id: {id}, dragSeq: 0, source: 'side', pageVersion: 0}},
+            {{id: {id}, dragSeq: 1, source: 'other', pageVersion: 0}},
+            {{id: {id}, dragSeq: 1, source: 'side', pageVersion: -1}},
+            '/fixture/forbidden.png', '{id}', -1, 1.5, true
+        ])
             bridge.postMessage(payload);
         const frame = document.createElement('iframe');
         frame.srcdoc = '<script>window.webkit.messageHandlers.kokomiGridDrag.postMessage({id});<\/script>';
@@ -242,7 +373,28 @@ def bridge_boundary(host, library, records, nodes):
     """)
     assert not host.control("draggedFiles")
     assert not list((host.data / "drag-cache").glob("*"))
-    print("PASS native drag rejects paths, non-integer IDs and a child-frame request")
+
+    # Stale pageVersion guard: first establish a higher pageVersion, then send an older pageVersion.
+    pv = host.javascript("return lastDataVersion || 1;")
+    if pv > 0:
+        shutil.copyfile(library / "隐写.jpg", library / "版本新图.jpg")
+        wait_for(lambda: host.javascript("""
+            if (typeof bgSyncCheck === 'function') bgSyncCheck();
+            return currentItems.some(x => x.name === '版本新图.jpg');
+        """))
+        select(host, id)
+        side_gesture(host)
+        host.javascript(f"""
+            const bridge = window.webkit.messageHandlers.kokomiGridDrag;
+            const cancel = window.webkit.messageHandlers.kokomiGridDragCancel;
+            cancel.postMessage({{ dragSeq: ++nativeDragSeq, pageVersion: lastDataVersion, reason: 'version-bump' }});
+            bridge.postMessage({{ id: {id}, dragSeq: ++nativeDragSeq, source: 'side', pageVersion: {pv - 1} }});
+            await new Promise(resolve => setTimeout(resolve, 350));
+            return true;
+        """)
+        assert not host.control("draggedFiles")
+        assert not list((host.data / "drag-cache").glob("*"))
+    print("PASS native drag rejects paths, non-integer IDs, stale pageVersion and a child-frame request")
 
 
 def browser_drag(host, library, records, nodes):
@@ -285,7 +437,7 @@ def test(app, case):
 if __name__ == "__main__":
     cases = {case.__name__: case for case in (
         workflow, metadata_png, restored_download, browser_links, original_drag, restored_drag,
-        webkit_drop_in, bridge_boundary, browser_drag)}
+        side_drag, side_drag_cancel_and_cleanup, webkit_drop_in, bridge_boundary, browser_drag)}
     default_cases = [name for name in cases if name != "browser_drag"]
     for name in sys.argv[2:] or default_cases:
         test(Path(sys.argv[1]).resolve(), cases[name])

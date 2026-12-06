@@ -56,6 +56,7 @@ final class HostTestDriver {
     deinit { timer?.invalidate() }
 
     var observeMouse: ((NSEvent) -> Void)?
+    weak var gridDrag: GridFileDrag?
     private var draggedFiles: [String] = []
     private var activeDrop: FixtureFileDrop?
 
@@ -99,6 +100,18 @@ final class HostTestDriver {
             ])
         case "draggedFiles":
             reply(id, draggedFiles)
+        case "dragDelay":
+            gridDrag?.testFetchDelayMs = max(0, (request["ms"] as? Int) ?? 0)
+            reply(id, true)
+        case "dragGrace":
+            gridDrag?.testGraceInterval = max(0.05, (request["seconds"] as? Double) ?? 120)
+            reply(id, true)
+        case "dragStatus":
+            reply(id, [
+                "preparing": gridDrag?.isPreparingDrag ?? false,
+                "seq": gridDrag?.currentClientSeq as Any? ?? NSNull(),
+                "cacheCount": gridDrag?.dragCacheEntryCount ?? 0
+            ])
         case "dragGesture":
             guard let window, let view = webView, let point = request["point"] as? [Double], point.count == 2,
                   window.contentView === view else {
