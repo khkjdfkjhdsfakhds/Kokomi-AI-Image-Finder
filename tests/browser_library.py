@@ -236,6 +236,40 @@ def test_return_position(binary):
                            timeout=110, check=True)
 
 
+def test_option_a_ui(binary):
+    if os.environ.get("KOKOMI_SKIP_BROWSER") == "1":
+        print("SKIP Option A Chrome check (no local Chromium executable)")
+        return
+    from PIL import Image
+    from images import scramble_square, stealth
+    with tempfile.TemporaryDirectory(prefix="kokomi-option-a-ui-") as temp:
+        home = Path(temp).resolve()
+        lib = home / "option_a_lib"
+        lib.mkdir()
+        sprite = picture()
+        alpha = stealth(sprite, True)
+        alpha.save(lib / "ai_card.png", compress_level=0)
+        sprite.save(lib / "plain_card.png", compress_level=0)
+        scramble_square(alpha).save(lib / "tomato_card.png", compress_level=0)
+        g1 = Image.new("RGB", (64, 64), (240, 50, 50))
+        g2 = Image.new("RGB", (64, 64), (50, 50, 240))
+        g1.save(lib / "anim_card.gif", format="GIF", save_all=True, append_images=[g2], duration=100, loop=0)
+
+        data = home / "state"
+        data.mkdir()
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "ai_only": True,
+            "last_folder": str(lib), "last_recursive": True, "last_stealth": True,
+            "fast_alpha_only": True, "dedupe_ori_thumb": True,
+        }))
+        with backend(binary, home, data) as (_, url, _):
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and st.get("folder") and not st["scanning"] and not st.get("reconciling"))
+            wait_for(lambda: (st := request(url, "/api/scan_status")).get("anim_total", 0) >= 4 and st.get("anim_done") == st.get("anim_total") and not st.get("anim_running"), seconds=15)
+            wait_for(lambda: (st := request(url, "/api/scan_status")).get("tomato_count", 0) >= 1 and not st.get("tomato_running"), seconds=15)
+            subprocess.run(["node", str(Path(__file__).with_name("library-browser.mjs")),
+                            url, str(home), "--option-a-ui"], timeout=60, check=True)
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     if sys.argv[2:] == ["--qq-privacy"]:
@@ -244,10 +278,13 @@ if __name__ == "__main__":
         test_per_library_filters(binary)
     elif sys.argv[2:] == ["--return-position"]:
         test_return_position(binary)
+    elif sys.argv[2:] == ["--option-a-ui"]:
+        test_option_a_ui(binary)
     else:
         if os.environ.get("KOKOMI_SKIP_BROWSER") != "1":
             test_qq_privacy(binary)
             test_multi_account_browser(binary)
             test_per_library_filters(binary)
             test_return_position(binary)
+            test_option_a_ui(binary)
         test(binary)

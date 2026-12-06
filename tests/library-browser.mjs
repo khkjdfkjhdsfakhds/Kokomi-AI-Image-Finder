@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { withChrome } from './chrome.mjs';
 
 const [url, home, scrollLibOrSlice, newImageSrc, extraArg, arg5, arg6] = process.argv.slice(2);
-const slice = (scrollLibOrSlice === '--qq-privacy' || scrollLibOrSlice === '--multi-account' || scrollLibOrSlice === '--per-library-filters' || scrollLibOrSlice === '--return-position') ? scrollLibOrSlice : '';
+const slice = (scrollLibOrSlice === '--qq-privacy' || scrollLibOrSlice === '--multi-account' || scrollLibOrSlice === '--per-library-filters' || scrollLibOrSlice === '--return-position' || scrollLibOrSlice === '--option-a-ui') ? scrollLibOrSlice : '';
 const scrollLib = slice ? '' : scrollLibOrSlice;
 const singleFolderArg = slice === '--multi-account' ? newImageSrc : '';
 const libBArg = slice === '--per-library-filters' ? extraArg : '';
@@ -378,6 +378,37 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
     await click('.ff-item[title="全部 QQ 账号"]');
     await wait('currentItems.length === 3 && !isScanning', 'switched back to unified library via folder_favs');
     console.log('PASS Chrome multi-account onboarding, account filter, and clean library switching');
+    return;
+  }
+  if (slice === '--option-a-ui') {
+    await wait('currentItems.length === 3 && !isScanning && document.querySelectorAll("#grid .card").length === 3', 'Option A default ai sourceFilter grid loaded');
+    assert.equal(await evaluate('document.querySelector("#chkAiOnly").checked'), true, 'chkAiOnly checked');
+    assert.equal(await evaluate('document.querySelector("#sourceFilter").value'), 'ai', 'sourceFilter defaults to ai when ai_only=true');
+    const animOpt = await evaluate('document.querySelector("#sourceFilter option[value=anim]")?.textContent || ""');
+    assert.match(animOpt, /\(1\)/, `resumeOrScan must sync anim_count immediately, got: ${animOpt}`);
+
+    // Toggle #chkAiOnly off -> zero-rescan switch to 'all' showing plain_card.png!
+    const verBefore = await evaluate('lastDataVersion');
+    await click('#optTrigger');
+    await click('#chkAiOnly');
+    await wait('document.querySelector("#sourceFilter").value === "all" && currentItems.some(x => x.name === "plain_card.png") && !isScanning', 'chkAiOnly off reveals non-AI with zero rescan');
+    assert.equal(await evaluate('lastDataVersion'), verBefore, 'toggling chkAiOnly on macOS must not trigger rescan');
+
+    // Switch #sourceFilter directly to tomato -> shows only tomato_card.png and disables modelFilter.
+    await evaluate(`(() => { const s = document.querySelector('#sourceFilter'); s.value = 'tomato'; s.dispatchEvent(new Event('change')); })()`);
+    await wait('currentItems.length === 1 && currentItems[0].name === "tomato_card.png" && document.querySelector("#modelFilter").disabled === true', 'source=tomato filter works directly');
+
+    // Click tomato card -> toggle markNotTomato & toggleManualTomato -> _dims refreshes cleanly.
+    await click('#grid .card[data-id]');
+    await wait('document.querySelector("#sideMeta").textContent.includes("512 × 512")', 'tomato dims loaded');
+    await click('#sideTomato a[onclick="markNotTomato()"]');
+    await wait('selectedItem && !selectedItem.tomato && document.querySelector("#sideMeta").textContent.includes("512 × 512")', 'markNotTomato keeps/refreshes _dims');
+    await click('#sideImg');
+    await wait('lbOpen && document.querySelector("#lbTomatoFix")', 'lightbox opened for toggleManualTomato');
+    await click('#lbTomatoFix');
+    await wait('selectedItem && selectedItem.tomato && document.querySelector("#sideMeta").textContent.includes("512 × 512")', 'toggleManualTomato keeps/refreshes _dims');
+
+    console.log('PASS Chrome Option A sourceFilter ai/tomato/all, zero-rescan ai_only toggle, anim_count sync, and Tomato _dims refresh');
     return;
   }
   if (slice === '--qq-privacy') {
