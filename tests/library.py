@@ -209,10 +209,11 @@ def test(binary):
             print("PASS case-distinct cache records, stars and watch delete on mounted case-sensitive APFS")
 
             timeline_lib = home / "时间线测试库"
-            (timeline_lib / "2024-08" / "Ori").mkdir(parents=True)
+            (timeline_lib / "nt_data" / "Pic" / "2024-08" / "Ori").mkdir(parents=True)
+            (timeline_lib / "2024-08").mkdir(parents=True)
             (timeline_lib / "2024-08" / "normal.png").unlink(missing_ok=True)
             normal_img = timeline_lib / "2024-08" / "normal.png"
-            qq_like_img = timeline_lib / "2024-08" / "Ori" / "qq_like.png"
+            qq_like_img = timeline_lib / "nt_data" / "Pic" / "2024-08" / "Ori" / "qq_like.png"
             png(normal_img, {"Software": "NovelAI", "Description": "normal"})
             png(qq_like_img, {"Software": "NovelAI", "Description": "qq-like"})
             sep_ts = datetime(2026, 9, 12, 12, 0, 0).timestamp()
@@ -614,8 +615,8 @@ def test_sqlite_v2_migration_and_stable_logical_ids(binary):
     with tempfile.TemporaryDirectory(prefix="kokomi-sqlite-v2-") as tmp:
         home = Path(tmp).resolve()
         lib = home / "迁移与稳态库"
-        ori_dir = lib / "2026-11" / "Ori"
-        thumb_dir = lib / "2026-11" / "Thumb"
+        ori_dir = lib / "nt_data" / "Pic" / "2026-11" / "Ori"
+        thumb_dir = lib / "nt_data" / "Pic" / "2026-11" / "Thumb"
         ori_dir.mkdir(parents=True)
         thumb_dir.mkdir(parents=True)
         data = home / "state"
@@ -842,6 +843,104 @@ def test_sqlite_v2_query_and_facets_slice2(binary):
         print("PASS Slice 2 SQLite authoritative paging, exact text verification, tie-breaks, jump/keep/only_ids, and facets")
 
 
+def test_virtual_multi_delete_and_lock_safety(binary):
+    from PIL import Image
+    with tempfile.TemporaryDirectory(prefix="kokomi-t4-delete-") as tmp:
+        home = Path(tmp).resolve()
+        qq_base = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ"
+        acct_a = "nt_qq_del_alpha"
+        acct_b = "nt_qq_del_bravo"
+        pic_a = qq_base / acct_a / "nt_data/Pic"
+        pic_b = qq_base / acct_b / "nt_data/Pic"
+        (pic_a / "2026-06/Ori").mkdir(parents=True)
+        (pic_b / "2026-06/Ori").mkdir(parents=True)
+
+        img_a = pic_a / "2026-06/Ori/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png"
+        img_b = pic_b / "2026-06/Ori/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png"
+        png(img_a, {"Software": "NovelAI", "Description": "delete alpha"})
+        png(img_b, {"Software": "NovelAI", "Description": "delete bravo"})
+
+        data = home / "state"
+        data.mkdir()
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "ai_only": False,
+        }))
+
+        with backend(binary, home, data) as (_, url, _):
+            # Build single A, custom multi AB, and qq_all
+            r_a = request(url, "/api/scan", {"folder": str(pic_a), "kind": "qq_single", "recursive": True, "ai_only": False, "wait": True})
+            assert r_a.get("ok"), r_a
+            add_multi = request(url, "/api/folder_favs/add", {"kind": "qq_multi", "name": "AB 虚拟合集", "account_ids": [acct_a, acct_b]})
+            assert add_multi.get("ok"), add_multi
+            multi_fav = add_multi["added"]
+            assert request(url, "/api/scan", {
+                "folder": multi_fav["path"], "kind": "qq_multi", "library_id": multi_fav["library_id"],
+                "account_ids": [acct_a, acct_b], "recursive": True, "ai_only": False, "wait": True,
+            }).get("ok")
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and not st["scanning"])
+            # Warm thumbnail of img_a
+            first_id = request(url, "/api/query", {"source": "all"})["items"][0]["id"]
+            assert len(request(url, f"/api/thumb?id={first_id}")) > 0
+
+            r_all = request(url, "/api/scan", {"folder": "全部 QQ 账号", "kind": "qq_all", "recursive": True, "ai_only": False, "wait": True})
+            assert r_all.get("ok"), r_all
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and not st["scanning"])
+
+            # Active qq_all cannot be deleted
+            assert "error" in request(url, "/api/library_delete", {"path": "全部 QQ 账号", "library_id": r_all["library_id"]})
+
+            # Switch to qq_single A, then delete qq_multi and qq_all
+            assert request(url, "/api/scan", {"folder": str(pic_a), "kind": "qq_single", "library_id": r_a["library_id"], "recursive": True, "ai_only": False, "wait": True}).get("ok")
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and not st["scanning"])
+
+            prev_multi = request(url, "/api/library_delete_preview", {"path": multi_fav["path"], "library_id": multi_fav["library_id"]})
+            assert prev_multi.get("ok") and prev_multi["thumbs"] == 0 and prev_multi["stars"] == 0, prev_multi
+            del_multi = request(url, "/api/library_delete", {"path": multi_fav["path"], "library_id": multi_fav["library_id"]})
+            assert del_multi.get("ok") and del_multi["thumbs"] == 0, del_multi
+
+            del_all = request(url, "/api/library_delete", {"path": "全部 QQ 账号", "library_id": r_all["library_id"]})
+            assert del_all.get("ok") and del_all["thumbs"] == 0, del_all
+
+            # Active qq_single A still intact!
+            assert len(request(url, "/api/query", {"source": "all"})["items"]) == 1
+
+            # Concurrent lock/version safety: race switching to a second qq_multi vs deleting it
+            from concurrent.futures import ThreadPoolExecutor
+            add_multi2 = request(url, "/api/folder_favs/add", {"kind": "qq_multi", "name": "并发删除测试", "account_ids": [acct_a, acct_b]})
+            assert add_multi2.get("ok"), add_multi2
+            multi2_fav = add_multi2["added"]
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_scan = pool.submit(request, url, "/api/scan", {
+                    "folder": multi2_fav["path"], "kind": "qq_multi", "library_id": multi2_fav["library_id"],
+                    "account_ids": [acct_a, acct_b], "recursive": True, "ai_only": False,
+                })
+                f_del = pool.submit(request, url, "/api/library_delete", {
+                    "path": multi2_fav["path"], "library_id": multi2_fav["library_id"],
+                })
+                res_scan, res_del = f_scan.result(timeout=15), f_del.result(timeout=15)
+            # Either delete succeeds (blocking or racing scan cleanly) OR scan activates first (blocking delete)
+            if res_del.get("ok"):
+                assert res_scan.get("ok") or "error" in res_scan, res_scan
+            else:
+                assert "error" in res_del and res_scan.get("ok"), (res_scan, res_del)
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and not st["scanning"] and not st.get("reconciling"), seconds=15)
+            assert request(url, "/api/scan", {"folder": str(pic_a), "kind": "qq_single", "library_id": r_a["library_id"], "recursive": True, "ai_only": False, "wait": True}).get("ok")
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and not st["scanning"])
+            fav_ids = {f.get("library_id") for f in request(url, "/api/config").get("folder_favs", [])}
+            if multi2_fav["library_id"] in fav_ids:
+                assert request(url, "/api/library_delete", {"path": multi2_fav["path"], "library_id": multi2_fav["library_id"]}).get("ok")
+
+        sqlite_path = data / "tiefsee_filter_cache.sqlite"
+        with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+            file_paths = {row[0] for row in conn.execute("SELECT path FROM file")}
+            assert file_paths == {str(img_a), str(img_b)}, f"Virtual delete must NOT wipe underlying file rows: {file_paths}"
+            lib_keys = {row[0] for row in conn.execute("SELECT DISTINCT library_key FROM library_image")}
+            assert not any(multi_fav["library_id"] in k for k in lib_keys), lib_keys
+            assert not any(r_all["library_id"] in k for k in lib_keys), lib_keys
+            assert any(r_a["library_id"] in k for k in lib_keys), lib_keys
+        print("PASS Slice 3 virtual qq_all/qq_multi projection-only delete preserves shared underlying rows and single library")
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     only = sys.argv[2:]
@@ -849,6 +948,8 @@ if __name__ == "__main__":
         test_sqlite_v2_migration_and_stable_logical_ids(binary)
     elif only == ["--v2-slice2"]:
         test_sqlite_v2_query_and_facets_slice2(binary)
+    elif only == ["--t4-delete"]:
+        test_virtual_multi_delete_and_lock_safety(binary)
     else:
         test(binary)
         test_bom_png_chunks(binary)
@@ -856,4 +957,5 @@ if __name__ == "__main__":
         test_sqlite_v2_migration_and_stable_logical_ids(binary)
         test_sqlite_v2_query_and_facets_slice2(binary)
         test_library_delete_rollback(binary)
+        test_virtual_multi_delete_and_lock_safety(binary)
         test_reconcile_vanished_and_denied_files(binary)

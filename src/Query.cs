@@ -101,7 +101,7 @@ namespace TiefseeFilterApp
             len = end - s;
         }
 
-        /// <summary>识别 QQ 月份目录（.../nt_data/Pic/YYYY-MM/... 或 .../YYYY-MM/(Ori|Thumb|Tmp)/...），从内层目录向外找。</summary>
+        /// <summary>识别 QQ 月份目录（严格要求 .../nt_data/Pic/YYYY-MM/(Ori|Thumb|Tmp)?/...），普通文件夹不再套用 QQ 月份兜底。</summary>
         private static bool TryParseQqMonthFolder(string filePath, out int year, out int month)
         {
             year = 0; month = 0;
@@ -118,19 +118,21 @@ namespace TiefseeFilterApp
                 int y, m;
                 if (TryParseYearMonthSpan(filePath, segStart, segLen, out y, out m))
                 {
-                    bool hasQqChild = nextStart >= 0 && (
+                    bool validChild = nextStart < 0 ||
                         SegmentEqualsIgnoreCase(filePath, nextStart, nextLen, "Ori") ||
                         SegmentEqualsIgnoreCase(filePath, nextStart, nextLen, "Thumb") ||
-                        SegmentEqualsIgnoreCase(filePath, nextStart, nextLen, "Tmp"));
-                    if (hasQqChild) { year = y; month = m; return true; }
-                    int p1Start, p1Len, p2Start, p2Len;
-                    PrevSegment(filePath, segStart, out p1Start, out p1Len);
-                    if (p1Start >= 0 && SegmentEqualsIgnoreCase(filePath, p1Start, p1Len, "Pic"))
+                        SegmentEqualsIgnoreCase(filePath, nextStart, nextLen, "Tmp");
+                    if (validChild)
                     {
-                        PrevSegment(filePath, p1Start, out p2Start, out p2Len);
-                        if (p2Start >= 0 && SegmentEqualsIgnoreCase(filePath, p2Start, p2Len, "nt_data"))
+                        int p1Start, p1Len, p2Start, p2Len;
+                        PrevSegment(filePath, segStart, out p1Start, out p1Len);
+                        if (p1Start >= 0 && SegmentEqualsIgnoreCase(filePath, p1Start, p1Len, "Pic"))
                         {
-                            year = y; month = m; return true;
+                            PrevSegment(filePath, p1Start, out p2Start, out p2Len);
+                            if (p2Start >= 0 && SegmentEqualsIgnoreCase(filePath, p2Start, p2Len, "nt_data"))
+                            {
+                                year = y; month = m; return true;
+                            }
                         }
                     }
                 }
@@ -259,7 +261,7 @@ namespace TiefseeFilterApp
             {
                 // 先按群过滤（在该群出现过），再走其余条件
                 var inGroup = new List<ImageRecord>();
-                lock (_srcLock) { EnsureDirectoriesLoadedLocked(); foreach (var r in snapshot) if (ImageSeenInGroupLocked(r.md5, groupFilter)) inGroup.Add(r); }
+                lock (_srcLock) { EnsureDirectoriesLoadedLocked(); foreach (var r in snapshot) if (ImageSeenInGroupForRecordLocked(r.md5, r.content_md5, r.size, r.path, groupFilter)) inGroup.Add(r); }
                 snapshot = inGroup;
             }
             var matched = new List<ImageRecord>();
@@ -290,7 +292,7 @@ namespace TiefseeFilterApp
                 long displayTicks = DisplayTimeOf(r);
                 if (fromTicks >= 0 && displayTicks < fromTicks) continue;
                 if (toTicks >= 0 && displayTicks >= toTicks) continue;
-                if (stars != null && !stars.Contains(StarKeyOf(r)) && (keepIds == null || !keepIds.Contains(r.id))) continue;
+                if (stars != null && !IsRecordStarred(r, stars) && (keepIds == null || !keepIds.Contains(r.id))) continue;
                 if (spec.fav_only && (string.IsNullOrEmpty(r.sender_qq) || !favSet.Contains(r.sender_qq))) continue;
                 if (qqTargets.Count > 0 && (string.IsNullOrEmpty(r.sender_qq) || !qqTargets.Contains(r.sender_qq))) continue;
                 if (hasTextFilter)
@@ -383,7 +385,7 @@ namespace TiefseeFilterApp
             {
                 // 按加星标的时间（v2.7，「只看星标」时默认最近加星标在前）；没打星的排在最后，同一时间按图片新旧
                 var times = GetStarTimesSnapshot(true); // 含这次运行里刚取消的星标：只看星标时取消了也留在原来的位置
-                Func<ImageRecord, long> st = r => { long v; return times.TryGetValue(StarKeyOf(r), out v) ? v : long.MinValue; };
+                Func<ImageRecord, long> st = delegate(ImageRecord r) { long v; return TryGetRecordStarTime(r, times, out v) ? v : long.MinValue; };
                 return sort == "star_new"
                     ? list.OrderByDescending(st).ThenByDescending(DisplayTimeOf).ThenByDescending(r => r.id).ToList()
                     : list.OrderBy(r => st(r) == long.MinValue ? 1 : 0).ThenBy(st).ThenByDescending(DisplayTimeOf).ThenByDescending(r => r.id).ToList();
@@ -486,7 +488,7 @@ namespace TiefseeFilterApp
                         if (lib != null) item["lib"] = lib; // 不在当前图库：在哪个图库里
                     }
                     long t;
-                    if (starTimes != null && starTimes.TryGetValue(StarKeyOf(r), out t) && t > 0)
+                    if (starTimes != null && TryGetRecordStarTime(r, starTimes, out t) && t > 0)
                         item["starred_at"] = epoch.AddMilliseconds(t).ToLocalTime().ToString("yyyy-MM-dd HH:mm");
                     items.Add(item);
                 }
@@ -542,7 +544,7 @@ namespace TiefseeFilterApp
                 { "origin_tag", r.origin_tag }, { "prompt", PromptPreview(r.prompt) }, { "prompt_len", (r.prompt ?? "").Length },
                 { "mtime", r.mtime.ToString() }, { "file_mtime", r.mtime.ToString() }, { "display_time", displayTicks.ToString() }, { "size", r.size },
                 { "date", new DateTime(safeDisplayTicks, DateTimeKind.Utc).ToLocalTime().ToString("yyyy-MM-dd HH:mm") },
-                { "starred", starSnap != null && starSnap.Contains(StarKeyOf(r)) }
+                { "starred", IsRecordStarred(r, starSnap) }
             };
         }
 
@@ -648,7 +650,7 @@ namespace TiefseeFilterApp
             var famCounts = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (var r in snapshot)
             {
-                if (starSnap.Count > 0 && starSnap.Contains(StarKeyOf(r))) starred++;
+                if (starSnap.Count > 0 && IsRecordStarred(r, starSnap)) starred++;
                 if (r.origin_tag == "ori") ori++; else if (r.origin_tag == "thumb") thumb++; else other++;
                 if (r.source == "none") continue;
                 string famKey = r.source + "\n" + (string.IsNullOrEmpty(r.model) ? UnknownModelKey : ModelFamilyOf(r));

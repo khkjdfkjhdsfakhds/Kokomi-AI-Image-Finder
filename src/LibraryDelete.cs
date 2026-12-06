@@ -18,7 +18,11 @@ namespace TiefseeFilterApp
         private sealed class LibraryPurgePlan
         {
             public string Target = "";
+            public string LibraryId = "";
             public bool IsCurrent;
+            public bool IsVirtual;
+            public int Version;
+            public int ProjectionCount;
             public int TotalUnder;                 // 缓存里在这个文件夹下的条目
             public int Shared;                     // 其中和别的图库重叠、会保留的
             public List<string> SharedWith = new List<string>();
@@ -56,24 +60,47 @@ namespace TiefseeFilterApp
         /// 扫描时自动加入「已有图库」：已在列表里就不加（检查和加入在同一把锁里，两处同时调用也不会重复）；
         /// 已有的 QQ 图库名字还是「QQ 号码 · …」而现在能查到昵称时，顺便补上昵称（用户改过的名字不动）。
         /// </summary>
-        private static void AutoAddLibrary(string folder)
+        private static void AutoAddLibrary(string folder, ResolvedLibraryTarget resolved = null)
         {
             try
             {
                 string p = NormDir(folder);
                 if (p.Length == 0 || !Directory.Exists(p)) return;
                 var fav = BuildFolderFav(p);   // 可能要查昵称，放在锁外
+                if (resolved != null)
+                {
+                    if (!string.IsNullOrEmpty(resolved.LibraryId)) fav.library_id = resolved.LibraryId;
+                    if (!string.IsNullOrEmpty(resolved.Kind)) fav.kind = resolved.Kind;
+                    if (resolved.AccountIds != null && resolved.AccountIds.Count > 0) fav.account_ids = new List<string>(resolved.AccountIds);
+                    if (resolved.Roots != null && resolved.Roots.Count > 0) fav.roots = NormalizeDistinctRoots(resolved.Roots);
+                }
                 bool changed = false;
                 lock (_stateLock)
                 {
                     if (_config.folder_favs == null) _config.folder_favs = new List<FolderFav>();
-                    var same = _config.folder_favs.FirstOrDefault(f => f != null && string.Equals(NormDir(f.path), p, PathComparison));
+                    var same = _config.folder_favs.FirstOrDefault(f => f != null &&
+                        ((!string.IsNullOrEmpty(fav.library_id) && string.Equals(f.library_id, fav.library_id, StringComparison.OrdinalIgnoreCase))
+                         || string.Equals(NormDir(f.path), p, PathComparison)));
                     if (same != null)
                     {
-                        if (same.kind == "qq" && fav.kind == "qq" && same.name != fav.name && same.name.StartsWith("QQ " + same.qq + " · ", StringComparison.Ordinal) && !fav.name.StartsWith("QQ ", StringComparison.Ordinal))
+                        if (string.Equals(same.kind, "qq", StringComparison.OrdinalIgnoreCase)) { same.kind = "qq_single"; changed = true; }
+                        if (string.IsNullOrEmpty(same.library_id) && !string.IsNullOrEmpty(fav.library_id)) { same.library_id = fav.library_id; changed = true; }
+                        if (same.kind == "qq_single" && fav.kind == "qq_single" && same.name != fav.name && same.name.StartsWith("QQ " + same.qq + " · ", StringComparison.Ordinal) && !fav.name.StartsWith("QQ ", StringComparison.Ordinal))
                         { same.name = fav.name; changed = true; }
+                        if ((same.account_ids == null || same.account_ids.Count == 0) && fav.account_ids != null && fav.account_ids.Count > 0)
+                        { same.account_ids = new List<string>(fav.account_ids); changed = true; }
+                        var oldRoots = NormalizeDistinctRoots(same.roots);
+                        var newRoots = NormalizeDistinctRoots(fav.roots);
+                        if (newRoots.Count > 0 && !oldRoots.SequenceEqual(newRoots, PathComparer))
+                        { same.roots = newRoots; changed = true; }
+                        if (changed) _libraryStateVersion++;
                     }
-                    else if (_config.folder_favs.Count < 100) { _config.folder_favs.Add(fav); changed = true; }
+                    else if (_config.folder_favs.Count < 100)
+                    {
+                        _config.folder_favs.Add(fav);
+                        _libraryStateVersion++;
+                        changed = true;
+                    }
                 }
                 if (!changed) return;
                 SaveConfig();
@@ -82,22 +109,34 @@ namespace TiefseeFilterApp
             catch (Exception ex) { LogError("自动加入已有图库失败", ex); }
         }
 
-        private static void AutoAddMultiRootLibrary(string folder, List<string> roots, string kind)
+        private static void AutoAddMultiRootLibrary(string folder, List<string> roots, string kind, List<string> accountIds = null, string libraryId = "")
         {
             try
             {
                 var normRoots = NormalizeDistinctRoots(roots);
                 if (normRoots.Count == 0) return;
+                string favKind = string.IsNullOrWhiteSpace(kind) ? "qq_all" : kind.Trim().ToLowerInvariant();
+                if (favKind == "qq") favKind = "qq_single";
                 string favPath = string.IsNullOrWhiteSpace(folder) ? AllQqAccountsKey : folder.Trim();
-                string favKind = string.IsNullOrWhiteSpace(kind) ? "qq_all" : kind.Trim();
+                var normAccts = NormalizeDistinctIds(accountIds);
+                if (normAccts.Count == 0)
+                    foreach (string nr in normRoots)
+                    {
+                        string aid = ExtractQqAccountIdForPath(nr);
+                        if (!string.IsNullOrEmpty(aid) && !normAccts.Contains(aid, StringComparer.OrdinalIgnoreCase)) normAccts.Add(aid);
+                    }
+                string libId = ComputeLibraryIdForTarget(favKind, favPath, normRoots, normAccts, libraryId);
                 bool changed = false;
                 lock (_stateLock)
                 {
                     if (_config.folder_favs == null) _config.folder_favs = new List<FolderFav>();
                     var same = _config.folder_favs.FirstOrDefault(f => f != null &&
-                        (string.Equals(f.path, favPath, PathComparison) || (string.Equals(favKind, "qq_all", StringComparison.OrdinalIgnoreCase) && string.Equals(f.kind, "qq_all", StringComparison.OrdinalIgnoreCase))));
+                        (string.Equals(f.library_id, libId, StringComparison.OrdinalIgnoreCase)
+                         || (string.Equals(favKind, "qq_all", StringComparison.OrdinalIgnoreCase) && string.Equals(f.kind, "qq_all", StringComparison.OrdinalIgnoreCase))
+                         || string.Equals(f.path, favPath, PathComparison)));
                     if (same != null)
                     {
+                        if (string.IsNullOrEmpty(same.library_id)) { same.library_id = libId; changed = true; }
                         var oldRoots = NormalizeDistinctRoots(same.roots);
                         if (!oldRoots.SequenceEqual(normRoots, PathComparer) || !string.Equals(same.kind, favKind, StringComparison.OrdinalIgnoreCase))
                         {
@@ -105,10 +144,27 @@ namespace TiefseeFilterApp
                             same.kind = favKind;
                             changed = true;
                         }
+                        var oldAccts = NormalizeDistinctIds(same.account_ids);
+                        if (!oldAccts.SequenceEqual(normAccts, StringComparer.OrdinalIgnoreCase))
+                        {
+                            same.account_ids = normAccts;
+                            changed = true;
+                        }
+                        if (changed) _libraryStateVersion++;
                     }
                     else if (_config.folder_favs.Count < 100)
                     {
-                        _config.folder_favs.Add(new FolderFav { path = favPath, name = favPath, kind = favKind, qq = "", roots = normRoots });
+                        _config.folder_favs.Add(new FolderFav
+                        {
+                            library_id = libId,
+                            path = favPath,
+                            name = favKind == "qq_multi" ? ("QQ 多账号 · " + normAccts.Count + " 个") : favPath,
+                            kind = favKind,
+                            qq = "",
+                            account_ids = normAccts,
+                            roots = normRoots
+                        });
+                        _libraryStateVersion++;
                         changed = true;
                     }
                 }
@@ -119,7 +175,7 @@ namespace TiefseeFilterApp
             catch (Exception ex) { LogError("自动加入合并图库失败", ex); }
         }
 
-        /// <summary>载入配置时合并重复的图库（v2.4 刚上线时启动瞬间可能加重两条）：同一路径只留一条，优先留名字更完整的。</summary>
+        /// <summary>载入配置时迁移并合并重复的图库：legacy "qq" -> "qq_single"，并补齐确定性 library_id。</summary>
         private static void DedupeFolderFavs()
         {
             if (_config.folder_favs == null) { _config.folder_favs = new List<FolderFav>(); return; }
@@ -128,51 +184,123 @@ namespace TiefseeFilterApp
             {
                 if (f == null) continue;
                 if (f.roots == null) f.roots = new List<string>();
+                if (f.account_ids == null) f.account_ids = new List<string>();
+                if (string.Equals(f.kind, "qq", StringComparison.OrdinalIgnoreCase)) f.kind = "qq_single";
+                else if (string.IsNullOrEmpty(f.kind)) f.kind = NormalizeLibraryKindValue("", f.path, f.account_ids);
                 if (IsMultiRootFav(f))
                 {
-                    if (string.IsNullOrEmpty(f.path)) f.path = AllQqAccountsKey;
+                    if (string.IsNullOrEmpty(f.path)) f.path = string.Equals(f.kind, "qq_multi", StringComparison.OrdinalIgnoreCase) ? f.library_id : AllQqAccountsKey;
                     if (string.IsNullOrEmpty(f.name)) f.name = f.path;
                     f.roots = NormalizeDistinctRoots(f.roots);
-                    int mi = res.FindIndex(x => IsMultiRootFav(x) && string.Equals(x.path, f.path, PathComparison));
+                    f.account_ids = NormalizeDistinctIds(f.account_ids);
+                    if (f.account_ids.Count == 0)
+                        foreach (string nr in f.roots)
+                        {
+                            string aid = ExtractQqAccountIdForPath(nr);
+                            if (!string.IsNullOrEmpty(aid) && !f.account_ids.Contains(aid, StringComparer.OrdinalIgnoreCase)) f.account_ids.Add(aid);
+                        }
+                    if (string.IsNullOrEmpty(f.library_id))
+                        f.library_id = ComputeLibraryIdForTarget(f.kind, f.path, f.roots, f.account_ids, "");
+                    if (string.IsNullOrEmpty(f.path)) f.path = f.library_id;
+                    int mi = res.FindIndex(x => string.Equals(x.library_id, f.library_id, StringComparison.OrdinalIgnoreCase)
+                        || (IsMultiRootFav(x) && string.Equals(x.path, f.path, PathComparison)));
                     if (mi < 0) res.Add(f);
                     else if (f.roots.Count > res[mi].roots.Count) res[mi] = f;
                     continue;
                 }
                 if (string.IsNullOrEmpty(f.path)) continue;
-                int i = res.FindIndex(x => !IsMultiRootFav(x) && string.Equals(NormDir(x.path), NormDir(f.path), PathComparison));
+                if (string.Equals(f.kind, "qq_single", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (string.IsNullOrEmpty(f.qq)) f.qq = ExtractQqAccountIdForPath(f.path);
+                    if (f.account_ids.Count == 0 && !string.IsNullOrEmpty(f.qq)) f.account_ids.Add(f.qq);
+                }
+                f.account_ids = NormalizeDistinctIds(f.account_ids);
+                if (f.roots.Count == 0 && Path.IsPathRooted(f.path)) f.roots.Add(NormDir(f.path));
+                else f.roots = NormalizeDistinctRoots(f.roots);
+                if (string.IsNullOrEmpty(f.library_id))
+                    f.library_id = ComputeLibraryIdForTarget(f.kind, f.path, f.roots, f.account_ids, "");
+                int i = res.FindIndex(x => !IsMultiRootFav(x) && (string.Equals(x.library_id, f.library_id, StringComparison.OrdinalIgnoreCase) || string.Equals(NormDir(x.path), NormDir(f.path), PathComparison)));
                 if (i < 0) res.Add(f);
                 else if ((f.name ?? "").Length > (res[i].name ?? "").Length && (res[i].name ?? "").StartsWith("QQ ", StringComparison.Ordinal)) res[i] = f;
             }
             _config.folder_favs = res;
         }
 
-        private static bool MatchesTargetFav(FolderFav fav, string rawTarget, string normTarget)
+        private static bool MatchesTargetFav(FolderFav fav, string rawTarget, string normTarget, string libraryId = "")
         {
             if (fav == null) return false;
+            if (!string.IsNullOrEmpty(libraryId) && !string.IsNullOrEmpty(fav.library_id))
+                return string.Equals(fav.library_id, libraryId, StringComparison.OrdinalIgnoreCase);
             if (IsMultiRootFav(fav))
-                return string.Equals((fav.path ?? "").Trim(), (rawTarget ?? "").Trim(), PathComparison);
+                return string.Equals((fav.path ?? "").Trim(), (rawTarget ?? "").Trim(), PathComparison)
+                    || (!string.IsNullOrEmpty(fav.library_id) && string.Equals(fav.library_id, rawTarget, StringComparison.OrdinalIgnoreCase));
             return string.Equals(NormDir(fav.path), normTarget, PathComparison);
         }
 
-        private static LibraryPurgePlan PlanLibraryPurge(string target, int thumbBudgetMs)
+        private static bool IsTargetCurrentLibraryLocked(FolderFav targetFav, string normTarget, string rawTarget, string libraryId)
+        {
+            if (!string.IsNullOrEmpty(_currentLibraryId) && !string.IsNullOrEmpty(libraryId))
+                return string.Equals(_currentLibraryId, libraryId, StringComparison.OrdinalIgnoreCase);
+            string cur = _currentFolder ?? "";
+            if (cur.Length == 0) return false;
+            if (targetFav != null && !string.IsNullOrEmpty(targetFav.library_id) && !string.IsNullOrEmpty(_currentLibraryId))
+                return string.Equals(_currentLibraryId, targetFav.library_id, StringComparison.OrdinalIgnoreCase);
+            if (targetFav != null && IsMultiRootFav(targetFav))
+                return string.Equals(cur, targetFav.path, PathComparison);
+            return string.Equals(NormDir(cur), normTarget, PathComparison);
+        }
+
+        private static LibraryPurgePlan PlanLibraryPurge(string target, int thumbBudgetMs, string libraryId = "")
         {
             string rawTarget = (target ?? "").Trim();
             string normTarget = Path.IsPathRooted(rawTarget) ? NormDir(rawTarget) : rawTarget;
+            string reqLibId = (libraryId ?? "").Trim();
             string cur;
+            string curLibId;
             List<string> curRoots;
             List<FolderFav> favs;
-            lock (_stateLock) { cur = _currentFolder ?? ""; curRoots = new List<string>(_currentRoots); favs = FolderFavsSnapshotLocked(); }
-            var targetFav = favs.FirstOrDefault(f => MatchesTargetFav(f, rawTarget, normTarget));
+            int snapVer;
+            lock (_stateLock)
+            {
+                snapVer = _libraryStateVersion;
+                cur = _currentFolder ?? "";
+                curLibId = _currentLibraryId ?? "";
+                curRoots = new List<string>(_currentRoots);
+                favs = FolderFavsSnapshotLocked();
+            }
+            var targetFav = favs.FirstOrDefault(f => MatchesTargetFav(f, rawTarget, normTarget, reqLibId));
+            string resolvedLibId = targetFav != null ? targetFav.library_id : reqLibId;
             var targetRoots = targetFav != null ? FolderFavRoots(targetFav) : (Path.IsPathRooted(normTarget) ? new List<string> { normTarget } : new List<string>());
-            var plan = new LibraryPurgePlan { Target = targetFav != null ? targetFav.path : normTarget };
-            plan.IsCurrent = cur.Length > 0 && ((targetFav != null && IsMultiRootFav(targetFav) && string.Equals(cur, targetFav.path, PathComparison))
-                || string.Equals(NormDir(cur), normTarget, PathComparison));
+            bool isVirtual = targetFav != null && (string.Equals(targetFav.kind, "qq_all", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(targetFav.kind, "qq_multi", StringComparison.OrdinalIgnoreCase));
+            var plan = new LibraryPurgePlan
+            {
+                Target = targetFav != null ? targetFav.path : normTarget,
+                LibraryId = resolvedLibId,
+                IsVirtual = isVirtual,
+                Version = snapVer
+            };
+            plan.IsCurrent = (curLibId.Length > 0 && resolvedLibId.Length > 0 && string.Equals(curLibId, resolvedLibId, StringComparison.OrdinalIgnoreCase))
+                || (cur.Length > 0 && ((targetFav != null && IsMultiRootFav(targetFav) && string.Equals(cur, targetFav.path, PathComparison))
+                    || string.Equals(NormDir(cur), normTarget, PathComparison)));
 
-            // 其它还在的图库（含正在打开的）：和它们重叠的数据保留
+            if (isVirtual)
+            {
+#if MACOS
+                int projCnt, underlyingCnt;
+                SqlitePlanVirtualPurge(resolvedLibId, targetRoots, out projCnt, out underlyingCnt);
+                plan.ProjectionCount = projCnt;
+                plan.Shared = underlyingCnt;
+                plan.TotalUnder = underlyingCnt;
+#endif
+                return plan;
+            }
+
+            // 其它还在的实体/单库图库（含正在打开的）：和它们重叠的物理缓存条目保留（虚拟 qq_all/qq_multi 删除时只清自己的投影，不阻塞实体删除）
             var others = new List<KeyValuePair<string, string>>();   // (前缀, 名字)
             foreach (var f in favs)
             {
-                if (MatchesTargetFav(f, rawTarget, normTarget)) continue;
+                if (MatchesTargetFav(f, rawTarget, normTarget, resolvedLibId)) continue;
                 foreach (string r in FolderFavRoots(f))
                     others.Add(new KeyValuePair<string, string>(DirectoryPrefix(r), f.name));
             }
@@ -261,120 +389,184 @@ namespace TiefseeFilterApp
             if (plan.ThumbEstimated && checkedN > 0) plan.ThumbBytes = plan.ThumbBytes * plan.Entries.Count / checkedN;
         }
 
-        private static Dictionary<string, object> PreviewLibraryDelete(string path)
+        private static Dictionary<string, object> PreviewLibraryDelete(string path, string libraryId = "")
         {
-            var plan = PlanLibraryPurge(path, 4000);
+            var plan = PlanLibraryPurge(path, 4000, libraryId);
             return new Dictionary<string, object>
             {
-                { "ok", true }, { "path", plan.Target }, { "is_current", plan.IsCurrent },
-                { "index", plan.Entries.Count }, { "shared", plan.Shared }, { "shared_with", plan.SharedWith },
+                { "ok", true }, { "path", plan.Target }, { "library_id", plan.LibraryId }, { "virtual", plan.IsVirtual }, { "is_current", plan.IsCurrent },
+                { "index", plan.IsVirtual ? plan.ProjectionCount : plan.Entries.Count }, { "shared", plan.Shared }, { "shared_with", plan.SharedWith },
                 { "stars", plan.StarKeys.Count }, { "thumbs", plan.ThumbEstimate }, { "thumb_bytes", plan.ThumbBytes }, { "thumbs_estimated", plan.ThumbEstimated }
             };
         }
 
-        private static string _deletingLibrary;   // 正在删除的图库（这期间不允许扫描它，审查 A5）
+        private static string _deletingLibrary;   // 正在删除的图库标识（ID 或规范路径，在 _stateLock 下访问）
+        private static List<string> _deletingLibraryRoots = new List<string>();
 
-        /// <summary>正在删除这个文件夹（或它的上级 / 下级）时返回 true：/api/scan 据此拒绝扫描。</summary>
-        private static bool IsLibraryBeingDeleted(string folder)
+        /// <summary>正在删除这个文件夹 / library_id（或物理删库涵盖其上下级）时返回 true：/api/scan 据此拒绝扫描。</summary>
+        private static bool IsLibraryBeingDeleted(string folderOrLibId)
         {
-            string d = _deletingLibrary;
+            string d;
+            List<string> delRoots;
+            lock (_stateLock)
+            {
+                d = _deletingLibrary;
+                delRoots = _deletingLibraryRoots != null ? new List<string>(_deletingLibraryRoots) : new List<string>();
+            }
             if (string.IsNullOrEmpty(d)) return false;
-            string f = NormDir(folder);
+            if (string.Equals(folderOrLibId, d, StringComparison.OrdinalIgnoreCase)) return true;
+            if (!Path.IsPathRooted(folderOrLibId ?? "")) return false;
+            string f = NormDir(folderOrLibId);
+            if (delRoots.Count > 0)
+            {
+                foreach (string r in delRoots)
+                {
+                    if (string.IsNullOrEmpty(r) || !Path.IsPathRooted(r)) continue;
+                    string nr = NormDir(r);
+                    if (string.Equals(f, nr, PathComparison) || PathUnder(DirectoryPrefix(f), DirectoryPrefix(nr)) || PathUnder(DirectoryPrefix(nr), DirectoryPrefix(f)))
+                        return true;
+                }
+                return false;
+            }
+            if (!Path.IsPathRooted(d)) return false;
             return string.Equals(f, d, PathComparison) || PathUnder(DirectoryPrefix(f), DirectoryPrefix(d)) || PathUnder(DirectoryPrefix(d), DirectoryPrefix(f));
         }
 
         /// <summary>
-        /// 删除图库（v2.4，v2.9 按审查 A5 / B3 改）：
-        /// · 只接受「已有图库」列表里的路径；正在打开的、正在扫描时都不能删，开始修改前在锁里再查一次；
-        /// · **星标一律保留**（星标按图片 MD5 / 路径记，以后重新扫描这个文件夹星标还在）；
-        /// · 先删索引（重写缓存文件），成功后才从列表去掉、再删缩略图；索引没删成就什么都不动，图库留在列表里可以再删。
+        /// 删除图库（v2.4/v3.0）：
+        /// · 持锁校验 _libraryStateVersion 与当前打开图库，避免计划与删除之间并发切换造成误删；
+        /// · 虚拟多账号图库（qq_all / qq_multi）仅清理自身的 library_image 投影与收藏条目，不碰底层共享的 file/file_analysis/root_scanned/缩略图。
         /// </summary>
-        private static Dictionary<string, object> DeleteLibrary(string path)
+        private static Dictionary<string, object> DeleteLibrary(string path, string libraryId = "")
         {
             string rawTarget = (path ?? "").Trim();
             string target = Path.IsPathRooted(rawTarget) ? NormDir(rawTarget) : rawTarget;
-            FolderFav targetFav;
-            lock (_stateLock) { targetFav = FolderFavsSnapshotLocked().FirstOrDefault(f => MatchesTargetFav(f, rawTarget, target)); }
-            if (targetFav == null) return new Dictionary<string, object> { { "error", "「已有图库」里没有这个图库（可能已经删过了），请刷新页面。" } };
-            bool isMulti = IsMultiRootFav(targetFav);
-            if (!isMulti && (target.Length == 0 || !Path.IsPathRooted(target) || target == Path.GetPathRoot(target)
-#if !MACOS
-                || target.Length < 3 || target[1] != ':' && !target.StartsWith(@"\\")
-#endif
-               ))
-                return new Dictionary<string, object> { { "error", "路径不对：" + path } };
+            string reqLibId = (libraryId ?? "").Trim();
 
-            DropWarmLibraryUnder(target);              // 10 分钟内记住的正好是这个图库：一起放掉（v3.4）
-            var plan = PlanLibraryPurge(rawTarget, -1);   // 先不算缩略图，删完索引再算（以前要先花几十秒统计缩略图，期间切到这个图库会出事）
-            var sw = Stopwatch.StartNew();
-            lock (_stateLock)
+            FolderFav targetFav = null;
+            LibraryPurgePlan plan = null;
+            bool lockAcquired = false;
+            for (int attempt = 0; attempt < 3; attempt++)
             {
-                if (_deletingLibrary != null) return new Dictionary<string, object> { { "error", "另一个图库正在删除，请稍后再试。" } };
-                if (_scanning) return new Dictionary<string, object> { { "error", "正在扫描，等扫描结束再删除。" } };
-                string cur = _currentFolder ?? "";
-                if (cur.Length > 0 && ((isMulti && string.Equals(cur, targetFav.path, PathComparison)) || string.Equals(NormDir(cur), target, PathComparison)))
-                    return new Dictionary<string, object> { { "error", "这是正在打开的图库，先切换到别的图库再删除。" } };
-                _deletingLibrary = target;
+                plan = PlanLibraryPurge(rawTarget, -1, reqLibId);
+                lock (_stateLock)
+                {
+                    if (_deletingLibrary != null) return new Dictionary<string, object> { { "error", "另一个图库正在删除，请稍后再试。" } };
+                    if (_scanning) return new Dictionary<string, object> { { "error", "正在扫描，等扫描结束再删除。" } };
+                    targetFav = FolderFavsSnapshotLocked().FirstOrDefault(f => MatchesTargetFav(f, rawTarget, target, reqLibId));
+                    if (targetFav == null)
+                        return new Dictionary<string, object> { { "error", "「已有图库」里没有这个图库（可能已经删过了），请刷新页面。" } };
+                    bool isMulti = IsMultiRootFav(targetFav);
+                    if (!isMulti && (target.Length == 0 || !Path.IsPathRooted(target) || target == Path.GetPathRoot(target)
+#if !MACOS
+                        || target.Length < 3 || target[1] != ':' && !target.StartsWith(@"\\")
+#endif
+                       ))
+                        return new Dictionary<string, object> { { "error", "路径不对：" + path } };
+
+                    if (IsTargetCurrentLibraryLocked(targetFav, target, rawTarget, targetFav.library_id))
+                        return new Dictionary<string, object> { { "error", "这是正在打开的图库，先切换到别的图库再删除。" } };
+                    if (_libraryStateVersion != plan.Version) continue; // 并发变动：释放锁后重新评估共享与激活状态
+
+                    _deletingLibrary = !string.IsNullOrEmpty(targetFav.library_id) ? targetFav.library_id : target;
+                    _deletingLibraryRoots = plan.IsVirtual ? new List<string>() : FolderFavRoots(targetFav);
+                    _libraryStateVersion++;
+                    lockAcquired = true;
+                    break;
+                }
             }
+            if (!lockAcquired)
+                return new Dictionary<string, object> { { "error", "图库状态正在变化，请稍后再试。" } };
+
+            var sw = Stopwatch.StartNew();
             try
             {
-                // ① 索引：从内存去掉后重写缓存文件；失败就放回内存、什么都不改（图库留在列表里，可以稍后再删）
+                DropWarmLibraryUnder(targetFav.path, targetFav.library_id);
                 int indexRemoved = 0;
-#if MACOS
-                if (!SqliteTryDeletePaths(plan.Entries.Select(ce => ce.p), out indexRemoved, plan.ClearScannedRoots))
-                    return new Dictionary<string, object> { { "error", "缓存数据库正被占用或写入失败，这次没有删除（图库还在列表里，稍后再删一次即可）。" } };
-#else
-                if (plan.Entries.Count > 0)
+                if (plan.IsVirtual)
                 {
-                    lock (_cacheFileLock)
+#if MACOS
+                    if (!SqliteDeleteVirtualProjection(targetFav.library_id, out indexRemoved))
+                        return new Dictionary<string, object> { { "error", "缓存数据库正被占用或写入失败，这次没有删除（图库还在列表里，稍后再删一次即可）。" } };
+#endif
+                }
+                else
+                {
+#if MACOS
+                    if (!SqliteTryDeletePaths(plan.Entries.Select(ce => ce.p), out indexRemoved, plan.ClearScannedRoots))
+                        return new Dictionary<string, object> { { "error", "缓存数据库正被占用或写入失败，这次没有删除（图库还在列表里，稍后再删一次即可）。" } };
+#else
+                    if (plan.Entries.Count > 0)
                     {
-                        var mem = EnsureCacheLoadedLocked();
-                        if (_cacheLoadIncomplete)
-                            return new Dictionary<string, object> { { "error", "缓存文件这次没能完整读取，为了安全这次不删。重启检索器后再试。" } };
-                        foreach (var ce in plan.Entries) if (mem.Remove(ce.p)) indexRemoved++;
-                        int oldLoaded = _cacheLoadedCount;
-                        _cacheLoadedCount = Math.Min(_cacheLoadedCount, mem.Count);   // 这次是有意变少：放行压缩前的条数检查
-                        if (!CompactCacheFile())
+                        lock (_cacheFileLock)
                         {
-                            foreach (var ce in plan.Entries) mem[ce.p] = ce;
-                            _cacheLoadedCount = oldLoaded;
-                            return new Dictionary<string, object> { { "error", "缓存文件正被占用，这次没有删除（图库还在列表里，稍后再删一次即可）。" } };
+                            var mem = EnsureCacheLoadedLocked();
+                            if (_cacheLoadIncomplete)
+                                return new Dictionary<string, object> { { "error", "缓存文件这次没能完整读取，为了安全这次不删。重启检索器后再试。" } };
+                            foreach (var ce in plan.Entries) if (mem.Remove(ce.p)) indexRemoved++;
+                            int oldLoaded = _cacheLoadedCount;
+                            _cacheLoadedCount = Math.Min(_cacheLoadedCount, mem.Count);
+                            if (!CompactCacheFile())
+                            {
+                                foreach (var ce in plan.Entries) mem[ce.p] = ce;
+                                _cacheLoadedCount = oldLoaded;
+                                return new Dictionary<string, object> { { "error", "缓存文件正被占用，这次没有删除（图库还在列表里，稍后再删一次即可）。" } };
+                            }
                         }
                     }
-                }
 #endif
+                }
                 // ② 从列表去掉
+                bool favIsMulti = IsMultiRootFav(targetFav);
                 lock (_stateLock)
                 {
                     if (_config.folder_favs != null)
-                        _config.folder_favs = _config.folder_favs.Where(f => !MatchesTargetFav(f, rawTarget, target)).ToList();
-                    if ((isMulti && string.Equals(_config.last_folder, targetFav.path, PathComparison)) || string.Equals(NormDir(_config.last_folder), target, PathComparison))
+                        _config.folder_favs = _config.folder_favs.Where(f => !MatchesTargetFav(f, rawTarget, target, targetFav.library_id)).ToList();
+                    bool clearLast = (!string.IsNullOrEmpty(_config.last_library_id) && !string.IsNullOrEmpty(targetFav.library_id) && string.Equals(_config.last_library_id, targetFav.library_id, StringComparison.OrdinalIgnoreCase))
+                        || (favIsMulti && string.Equals(_config.last_folder, targetFav.path, PathComparison))
+                        || string.Equals(NormDir(_config.last_folder), target, PathComparison);
+                    if (clearLast)
                     {
                         _config.last_folder = "";
+                        _config.last_library_id = "";
+                        _config.last_library_kind = "";
+                        _config.last_account_ids = new List<string>();
                         _config.last_roots = new List<string>();
                     }
+                    _libraryStateVersion++;
                 }
                 SaveConfig();
-                // ③ 缩略图（可能比较慢，但这时已经不影响别的数据）
-                CountPlanThumbs(plan, 0);
                 int thumbsRemoved = 0; long thumbBytes = 0;
-                foreach (string tp in plan.ThumbFiles)
+                if (!plan.IsVirtual)
                 {
-                    try { var fi = new FileInfo(tp); if (fi.Exists) { long len = fi.Length; fi.Delete(); thumbsRemoved++; thumbBytes += len; } } catch { }
+                    CountPlanThumbs(plan, 0);
+                    foreach (string tp in plan.ThumbFiles)
+                    {
+                        try { var fi = new FileInfo(tp); if (fi.Exists) { long len = fi.Length; fi.Delete(); thumbsRemoved++; thumbBytes += len; } } catch { }
+                    }
+                    if (thumbsRemoved > 0 && _thumbCacheBytes >= 0)
+                    {
+                        _thumbCacheBytes = Math.Max(0, _thumbCacheBytes - thumbBytes);
+                        _thumbCacheFiles = Math.Max(0, _thumbCacheFiles - thumbsRemoved);
+                    }
                 }
-                if (thumbsRemoved > 0 && _thumbCacheBytes >= 0)
-                {
-                    _thumbCacheBytes = Math.Max(0, _thumbCacheBytes - thumbBytes);
-                    _thumbCacheFiles = Math.Max(0, _thumbCacheFiles - thumbsRemoved);
-                }
-                LogInfo("删除图库：索引 " + indexRemoved + " 条、缩略图 " + thumbsRemoved + " 个（" + (thumbBytes >> 20) + " MB），星标保留，与其它图库共用而保留 " + plan.Shared + " 条，耗时 " + sw.ElapsedMilliseconds + " ms");
+                LogInfo("删除图库（" + (plan.IsVirtual ? "虚拟投影" : "实体缓存") + "）：索引 " + indexRemoved + " 条、缩略图 " + thumbsRemoved + " 个（" + (thumbBytes >> 20) + " MB），保留共享 " + plan.Shared + " 条，耗时 " + sw.ElapsedMilliseconds + " ms");
                 return new Dictionary<string, object>
                 {
-                    { "ok", true }, { "index", indexRemoved }, { "stars_kept", plan.StarKeys.Count }, { "thumbs", thumbsRemoved }, { "thumb_bytes", thumbBytes },
+                    { "ok", true }, { "virtual", plan.IsVirtual }, { "library_id", targetFav.library_id }, { "index", indexRemoved },
+                    { "stars_kept", plan.StarKeys.Count }, { "thumbs", thumbsRemoved }, { "thumb_bytes", thumbBytes },
                     { "shared", plan.Shared }, { "folder_favs", FolderFavsSnapshot() }
                 };
             }
-            finally { _deletingLibrary = null; }
+            finally
+            {
+                lock (_stateLock)
+                {
+                    _deletingLibrary = null;
+                    _deletingLibraryRoots = new List<string>();
+                    _libraryStateVersion++;
+                }
+            }
         }
     }
 }

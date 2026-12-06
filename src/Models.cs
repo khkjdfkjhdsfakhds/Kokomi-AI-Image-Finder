@@ -23,13 +23,15 @@ namespace TiefseeFilterApp
         public string note = "";
     }
 
-    /// <summary>图库收藏（v2.1，2026-12-03）：顶栏路径框右边的收藏下拉。kind = qq（QQ 聊天图片，qq = QQ 号）/ qq_all（全部 QQ 账号合并）/ folder（普通图片文件夹）。</summary>
+    /// <summary>图库收藏（v2.1/v3.0）：顶栏路径框右边的收藏下拉。kind = qq_single（单个 QQ 账号）/ qq_multi（自定义多账号）/ qq_all（全部 QQ 账号）/ folder（普通图片文件夹）。</summary>
     public class FolderFav
     {
+        public string library_id = "";
         public string path = "";
         public string name = "";
         public string kind = "folder";
         public string qq = "";
+        public List<string> account_ids = new List<string>();
         public List<string> roots = new List<string>();
     }
 
@@ -40,6 +42,9 @@ namespace TiefseeFilterApp
         public int page_size = 100;
         public int grid_cols = 0;
         public string last_folder = "";
+        public string last_library_id = "";
+        public string last_library_kind = "";
+        public List<string> last_account_ids = new List<string>();
         public List<string> last_roots = new List<string>();
         public string qq_map_path = "";
         public string qce_export_dir = "";
@@ -122,6 +127,7 @@ namespace TiefseeFilterApp
         public long size;
         // 来源档案补充（不进缓存，每次载入时按档案计算）
         public string md5 = "";          // NTQQ 文件名里的 32 位 MD5
+        internal string content_md5 = ""; // 文件实际字节 MD5（仅用于无 qq_media_key 的 File/dataline 等精确来源匹配，不参与去重合并）
         public string sender_name = "";  // 群名片优先，其次 QQ 昵称
         public long group_id = -1;       // 首发所在群；-1 = 档案里没有记录（来源未知）；0 = 私聊
         public string source_kind = "";  // d 直接发送 / f 合并转发原作者 / q 被引用的原发送者 / legacy 旧映射 / 空 = 无

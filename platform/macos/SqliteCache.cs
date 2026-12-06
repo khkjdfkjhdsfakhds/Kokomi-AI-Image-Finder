@@ -245,11 +245,7 @@ internal static partial class Program
 
     private static string ComputeRootKindMac(string filePath)
     {
-        if (string.IsNullOrEmpty(filePath)) return "folder";
-        if (filePath.IndexOf("/nt_data/Pic/", StringComparison.OrdinalIgnoreCase) >= 0) return "pic";
-        if (filePath.IndexOf("/nt_data/File/", StringComparison.OrdinalIgnoreCase) >= 0) return "file";
-        if (filePath.IndexOf("/nt_data/dataline/", StringComparison.OrdinalIgnoreCase) >= 0) return "dataline";
-        return "folder";
+        return GetQqRootKind(filePath);
     }
 
     private static string ComputeFamilyMac(string source, string model)
@@ -382,6 +378,7 @@ internal static partial class Program
             CREATE INDEX IF NOT EXISTS idx_libimg_key_rep ON library_image(library_key, rep_file_id);
             CREATE INDEX IF NOT EXISTS idx_libimg_key_src ON library_image(library_key, source, is_tomato, anim_kind);
             CREATE INDEX IF NOT EXISTS idx_libimg_key_qqmk ON library_image(library_key, qq_media_key) WHERE qq_media_key != '';
+            CREATE INDEX IF NOT EXISTS idx_libimg_key_cmd5 ON library_image(library_key, content_md5) WHERE content_md5 != '';
 
             CREATE TABLE IF NOT EXISTS library_image_member (
                 library_image_id INTEGER NOT NULL REFERENCES library_image(id) ON DELETE CASCADE,
@@ -440,6 +437,7 @@ internal static partial class Program
 
             _cacheDbInitialized = true;
             MaybeMigrateJsonlToSqliteLocked(_cacheDb);
+            EnsureTicket04IdentifierHygieneLocked(_cacheDb);
 
             if (!HasMetaFlagLocked(_cacheDb, "tsv_hydrated") && HasAnyFileLocked(_cacheDb) && HasAnyAnalysisTsvOnDisk())
             {
@@ -937,7 +935,11 @@ internal static partial class Program
                 display_hint = excluded.display_hint,
                 origin_tag = excluded.origin_tag,
                 qq_media_key = excluded.qq_media_key,
-                content_md5 = CASE WHEN excluded.content_md5 != '' THEN excluded.content_md5 ELSE file.content_md5 END,
+                content_md5 = CASE
+                    WHEN excluded.content_md5 != '' THEN excluded.content_md5
+                    WHEN file.mtime = excluded.mtime AND file.size = excluded.size THEN file.content_md5
+                    ELSE ''
+                END,
                 sender_qq = CASE WHEN excluded.sender_qq != '' THEN excluded.sender_qq ELSE file.sender_qq END,
                 chat_time = CASE WHEN excluded.chat_time > 0 THEN excluded.chat_time ELSE file.chat_time END
             RETURNING file_id;
@@ -1729,4 +1731,191 @@ internal static partial class Program
             }
         }
     }
+
+    private static void EnsureTicket04IdentifierHygieneLocked(IntPtr db)
+        {
+            if (HasMetaFlagLocked(db, "t4_id_hygiene_v1")) return;
+            SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+            bool committed = false;
+            try
+            {
+                int fixedFiles = 0;
+                if (HasAnyFileLocked(db))
+                {
+                    var updates = new List<(long FileId, string RootKind, string OriginTag, string QqMediaKey, long DisplayHint)>();
+                    using (var sel = new SqliteStmtScope(db,
+                        "SELECT file_id, path, mtime, root_kind, origin_tag, qq_media_key, display_hint FROM file;"))
+                    {
+                        while (SqliteNative.Step(sel.Stmt) == SqliteNative.Row)
+                        {
+                            long fid = SqliteNative.ColumnInt64(sel.Stmt, 0);
+                            string p = SqliteNative.ColText(sel.Stmt, 1);
+                            long mtime = SqliteNative.ColumnInt64(sel.Stmt, 2);
+                            string oldRk = SqliteNative.ColText(sel.Stmt, 3);
+                            string oldOt = SqliteNative.ColText(sel.Stmt, 4);
+                            string oldMk = SqliteNative.ColText(sel.Stmt, 5);
+                            long oldDh = SqliteNative.ColumnInt64(sel.Stmt, 6);
+
+                            string newRk = ComputeRootKindMac(p);
+                            string newOt = GetOriginTag(p);
+                            string newMk = ExtractNtqqMd5Key(p);
+                            long newDh = ComputeDisplayHintMac(p, mtime);
+                            if (newRk != oldRk || newOt != oldOt || newMk != oldMk || newDh != oldDh)
+                                updates.Add((fid, newRk, newOt, newMk, newDh));
+                        }
+                    }
+                    if (updates.Count > 0)
+                    {
+                        using var upd = new SqliteStmtScope(db,
+                            "UPDATE file SET root_kind = ?1, origin_tag = ?2, qq_media_key = ?3, display_hint = ?4 WHERE file_id = ?5;");
+                        foreach (var u in updates)
+                        {
+                            SqliteNative.Reset(upd.Stmt);
+                            SqliteNative.ClearBindings(upd.Stmt);
+                            SqliteNative.BindText(upd.Stmt, 1, u.RootKind);
+                            SqliteNative.BindText(upd.Stmt, 2, u.OriginTag);
+                            SqliteNative.BindText(upd.Stmt, 3, u.QqMediaKey);
+                            SqliteNative.BindInt64(upd.Stmt, 4, u.DisplayHint);
+                            SqliteNative.BindInt64(upd.Stmt, 5, u.FileId);
+                            SqliteNative.StepDoneOrThrow(db, upd.Stmt);
+                        }
+                        fixedFiles = updates.Count;
+                    }
+                }
+                if (fixedFiles > 0)
+                {
+                    // Re-project libraries that may have stored stale UUID qq_media_key or non-QQ origin/date tags
+                    SqliteNative.ExecOrThrow(db, "DELETE FROM library_image;");
+                }
+                SetMetaTextLocked(db, "t4_id_hygiene_v1", "1");
+                SqliteNative.ExecOrThrow(db, "COMMIT;");
+                committed = true;
+            }
+            finally
+            {
+                if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
+            }
+        }
+
+        private static void SqlitePlanVirtualPurge(string libraryId, List<string> roots, out int projectionCount, out int underlyingFilesCount)
+        {
+            projectionCount = 0;
+            underlyingFilesCount = 0;
+            lock (_cacheFileLock)
+            {
+                IntPtr db = EnsureCacheDbOpenedLocked();
+                if (!string.IsNullOrEmpty(libraryId))
+                {
+                    string prefix = "v3|lib=" + libraryId + "|";
+                    using var stmt = new SqliteStmtScope(db, "SELECT COUNT(*) FROM library_image WHERE substr(library_key, 1, ?2) = ?1;");
+                    SqliteNative.BindText(stmt.Stmt, 1, prefix);
+                    SqliteNative.BindInt(stmt.Stmt, 2, prefix.Length);
+                    if (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                        projectionCount = SqliteNative.ColumnInt(stmt.Stmt, 0);
+                }
+                if (roots != null && roots.Count > 0)
+                {
+                    var seenIds = new HashSet<long>();
+                    using var fStmt = new SqliteStmtScope(db, "SELECT file_id FROM file WHERE path >= ?1 AND path < ?2;");
+                    foreach (string nr in NormalizeDistinctRoots(roots))
+                    {
+                        PrefixBounds(nr, out string prefix, out string upper);
+                        SqliteNative.Reset(fStmt.Stmt);
+                        SqliteNative.ClearBindings(fStmt.Stmt);
+                        SqliteNative.BindText(fStmt.Stmt, 1, prefix);
+                        SqliteNative.BindText(fStmt.Stmt, 2, upper);
+                        while (SqliteNative.Step(fStmt.Stmt) == SqliteNative.Row)
+                            seenIds.Add(SqliteNative.ColumnInt64(fStmt.Stmt, 0));
+                    }
+                    underlyingFilesCount = seenIds.Count;
+                }
+            }
+        }
+
+        private static bool SqliteDeleteVirtualProjection(string libraryId, out int removedCount)
+        {
+            removedCount = 0;
+            if (string.IsNullOrEmpty(libraryId)) return true;
+            try
+            {
+                lock (_cacheFileLock)
+                {
+                    IntPtr db = EnsureCacheDbOpenedLocked();
+                    string prefix = "v3|lib=" + libraryId + "|";
+                    SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+                    bool committed = false;
+                    try
+                    {
+                        using (var cntStmt = new SqliteStmtScope(db, "SELECT COUNT(*) FROM library_image WHERE substr(library_key, 1, ?2) = ?1;"))
+                        {
+                            SqliteNative.BindText(cntStmt.Stmt, 1, prefix);
+                            SqliteNative.BindInt(cntStmt.Stmt, 2, prefix.Length);
+                            if (SqliteNative.Step(cntStmt.Stmt) == SqliteNative.Row)
+                                removedCount = SqliteNative.ColumnInt(cntStmt.Stmt, 0);
+                        }
+                        using (var delStmt = new SqliteStmtScope(db, "DELETE FROM library_image WHERE substr(library_key, 1, ?2) = ?1;"))
+                        {
+                            SqliteNative.BindText(delStmt.Stmt, 1, prefix);
+                            SqliteNative.BindInt(delStmt.Stmt, 2, prefix.Length);
+                            SqliteNative.StepDoneOrThrow(db, delStmt.Stmt);
+                        }
+                        using (var metaStmt = new SqliteStmtScope(db, "DELETE FROM cache_meta WHERE instr(key, ?1) > 0;"))
+                        {
+                            SqliteNative.BindText(metaStmt.Stmt, 1, ":" + prefix);
+                            SqliteNative.StepDoneOrThrow(db, metaStmt.Stmt);
+                        }
+                        SqliteNative.ExecOrThrow(db, "COMMIT;");
+                        committed = true;
+                    }
+                    finally
+                    {
+                        if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                LogError("删除虚拟图库 SQLite 投影失败", ex);
+                return false;
+            }
+        }
+
+        private static void SqliteMarkRootsScannedMac(IEnumerable<string> roots)
+        {
+            if (roots == null) return;
+            var normRoots = NormalizeDistinctRoots(roots);
+            if (normRoots.Count == 0) return;
+            lock (_cacheFileLock)
+            {
+                IntPtr db = EnsureCacheDbOpenedLocked();
+                SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+                bool committed = false;
+                try
+                {
+                    foreach (string nr in normRoots)
+                        SetMetaTextLocked(db, "root_scanned:" + nr, "1");
+                    SqliteNative.ExecOrThrow(db, "COMMIT;");
+                    committed = true;
+                }
+                finally
+                {
+                    if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
+                }
+            }
+        }
+
+        private static void PersistContentMd5UpdatesLocked(IntPtr db, IReadOnlyList<(long FileId, string ContentMd5)> updates)
+        {
+            if (updates == null || updates.Count == 0) return;
+            using var stmt = new SqliteStmtScope(db, "UPDATE file SET content_md5 = ?1 WHERE file_id = ?2;");
+            for (int i = 0; i < updates.Count; i++)
+            {
+                SqliteNative.Reset(stmt.Stmt);
+                SqliteNative.ClearBindings(stmt.Stmt);
+                SqliteNative.BindText(stmt.Stmt, 1, updates[i].ContentMd5 ?? "");
+                SqliteNative.BindInt64(stmt.Stmt, 2, updates[i].FileId);
+                SqliteNative.StepDoneOrThrow(db, stmt.Stmt);
+            }
+        }
 }

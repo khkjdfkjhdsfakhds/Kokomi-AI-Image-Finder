@@ -147,21 +147,39 @@ namespace TiefseeFilterApp
             var allAccounts = new List<object>();
             var unifiedRoots = new List<string>();
 #if MACOS
-            var seenRealPics = new HashSet<string>(PathComparer);
+            var seenRealAccounts = new HashSet<string>(PathComparer);
             foreach (var kv in roots)
             {
                 var accounts = new List<object>();
                 foreach (Dictionary<string, object> account in DescribeQqAccounts(kv.Key))
                 {
+                    var acctRoots = account["roots"] as List<string>;
                     string pic = account["pic"] as string ?? "";
-                    string realPic = pic;
-                    try { if (Directory.Exists(pic)) realPic = TrimDirectoryEnd(NativeMethods.ResolveExistingPath(pic)); }
-                    catch { realPic = TrimDirectoryEnd(pic); }
-                    if (realPic.Length == 0 || seenRealPics.Add(realPic))
+                    string identityDir = "";
+                    if (acctRoots != null && acctRoots.Count > 0)
+                        identityDir = Path.GetDirectoryName(acctRoots[0]) ?? acctRoots[0];
+                    else
+                        identityDir = pic;
+                    string realIdentity = identityDir;
+                    try { if (Directory.Exists(identityDir)) realIdentity = TrimDirectoryEnd(NativeMethods.ResolveExistingPath(identityDir)); }
+                    catch { realIdentity = TrimDirectoryEnd(identityDir); }
+                    if (realIdentity.Length == 0 || seenRealAccounts.Add(realIdentity))
                     {
                         accounts.Add(account);
                         allAccounts.Add(account);
-                        if (!string.IsNullOrEmpty(pic)) unifiedRoots.Add(NormDir(pic));
+                        if (acctRoots != null && acctRoots.Count > 0)
+                        {
+                            foreach (string ar in acctRoots)
+                            {
+                                string nr = NormDir(ar);
+                                if (!string.IsNullOrEmpty(nr) && !unifiedRoots.Contains(nr, PathComparer)) unifiedRoots.Add(nr);
+                            }
+                        }
+                        else if (!string.IsNullOrEmpty(pic))
+                        {
+                            string np = NormDir(pic);
+                            if (!string.IsNullOrEmpty(np) && !unifiedRoots.Contains(np, PathComparer)) unifiedRoots.Add(np);
+                        }
                     }
                 }
                 if (accounts.Count > 0)
@@ -188,13 +206,27 @@ namespace TiefseeFilterApp
                 { "permission_denied", permissionDenied }
 #endif
             };
-            if (unifiedRoots.Count >= 2)
+            var unifiedAccountIds = new List<string>();
+            if (allAccounts.Count >= 2 && unifiedRoots.Count > 0)
             {
+                foreach (object item in allAccounts)
+                {
+                    var d = item as IDictionary<string, object>;
+                    object qObj;
+                    if (d != null && d.TryGetValue("qq", out qObj) && qObj != null)
+                    {
+                        string aid = qObj.ToString();
+                        if (!string.IsNullOrEmpty(aid) && !unifiedAccountIds.Contains(aid, StringComparer.OrdinalIgnoreCase))
+                            unifiedAccountIds.Add(aid);
+                    }
+                }
                 res["unified"] = new Dictionary<string, object>
                 {
+                    { "library_id", "qq_all" },
                     { "name", AllQqAccountsKey },
                     { "path", AllQqAccountsKey },
                     { "kind", "qq_all" },
+                    { "account_ids", unifiedAccountIds },
                     { "roots", unifiedRoots },
                     { "accounts", allAccounts }
                 };
@@ -204,19 +236,375 @@ namespace TiefseeFilterApp
 
         private const string AllQqAccountsKey = "全部 QQ 账号";
 
+        private static string ShortStableId(string input)
+        {
+            ulong h = 14695981039346656037UL;
+            string s = input ?? "";
+            for (int i = 0; i < s.Length; i++) { h ^= s[i]; h *= 1099511628211UL; }
+            return h.ToString("x16", CultureInfo.InvariantCulture);
+        }
+
+        private static List<string> NormalizeDistinctIds(IEnumerable<string> rawIds)
+        {
+            var res = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (rawIds == null) return res;
+            foreach (string id in rawIds)
+            {
+                string trimmed = (id ?? "").Trim();
+                if (trimmed.Length > 0 && seen.Add(trimmed)) res.Add(trimmed);
+            }
+            return res;
+        }
+
+        private static string NormalizeLibraryKindValue(string kind, string folder, IEnumerable<string> accountIds)
+        {
+            string k = (kind ?? "").Trim().ToLowerInvariant();
+            if (k == "qq") return "qq_single";
+            if (k == "qq_all" || k == "qq_multi" || k == "qq_single" || k == "folder") return k;
+            if (string.Equals((folder ?? "").Trim(), AllQqAccountsKey, StringComparison.Ordinal)) return "qq_all";
+            if (!string.IsNullOrEmpty(folder) && IsQqLibraryFolder(folder)) return "qq_single";
+            if (accountIds != null)
+            {
+                int cnt = 0;
+                foreach (string a in accountIds) if (!string.IsNullOrEmpty(a)) cnt++;
+                if (cnt >= 2) return "qq_multi";
+            }
+            return "folder";
+        }
+
+        private static string ExtractQqAccountIdForPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return "";
+            string qq, month;
+            if (ParseQqPicPath(path, out qq, out month) && !string.IsNullOrEmpty(qq)) return qq;
+#if MACOS
+            if (ParseMacQqDataPath(path, out _, out string macAcct, out _, out _, out _) && !string.IsNullOrEmpty(macAcct))
+                return macAcct;
+#endif
+            return "";
+        }
+
+        private static bool IsMonthScopedQqPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            string qq, month;
+            if (ParseQqPicPath(path, out qq, out month) && !string.IsNullOrEmpty(month)) return true;
+#if MACOS
+            if (ParseMacQqDataPath(path, out _, out _, out _, out string mMonth, out string subpath) && (!string.IsNullOrEmpty(mMonth) || !string.IsNullOrEmpty(subpath)))
+                return true;
+#endif
+            return false;
+        }
+
+        private static string ComputeLibraryIdForTarget(string kind, string folder, IEnumerable<string> roots, IEnumerable<string> accountIds, string preferredId)
+        {
+            if (!string.IsNullOrWhiteSpace(preferredId)) return preferredId.Trim();
+            var normAccts = NormalizeDistinctIds(accountIds);
+            var normRoots = NormalizeDistinctRoots(roots);
+            string k = NormalizeLibraryKindValue(kind, folder, normAccts);
+            if (k == "qq_all") return "qq_all";
+            if (k == "qq_multi")
+            {
+                if (normAccts.Count > 0)
+                {
+                    var sorted = new List<string>(normAccts);
+                    sorted.Sort(StringComparer.OrdinalIgnoreCase);
+                    return "qq_multi:" + ShortStableId(string.Join(",", sorted.ToArray()));
+                }
+                var sortedRoots = new List<string>(normRoots);
+                sortedRoots.Sort(PathComparer);
+                return "qq_multi:" + ShortStableId(string.Join("|", sortedRoots.ToArray()));
+            }
+            string refPath = !string.IsNullOrEmpty(folder) ? NormDir(folder) : (normRoots.Count > 0 ? normRoots[0] : "");
+            if (k == "qq_single")
+            {
+                if (IsMonthScopedQqPath(refPath))
+                    return "qq_month:" + ShortStableId(refPath);
+                string acct = ExtractQqAccountIdForPath(refPath);
+                if (string.IsNullOrEmpty(acct) && normAccts.Count == 1) acct = normAccts[0];
+                if (!string.IsNullOrEmpty(acct)) return "qq_single:" + acct.ToLowerInvariant();
+                return "qq_single:" + ShortStableId(refPath);
+            }
+            return "folder:" + ShortStableId(refPath);
+        }
+
+        private sealed class ResolvedLibraryTarget
+        {
+            public string LibraryId = "";
+            public string Kind = "folder";
+            public string Folder = "";
+            public List<string> AccountIds = new List<string>();
+            public List<string> Roots = new List<string>();
+            public FolderFav ExistingFav;
+        }
+
+        private static bool IsOfflineOrDeniedRoot(string root)
+        {
+            if (string.IsNullOrEmpty(root)) return false;
+            try
+            {
+                if (!Directory.Exists(root)) return true;
+#if MACOS
+                if (NativeMethods.IsPathPermissionDenied(root)) return true;
+#endif
+                string denial;
+                if (!CanReadDirectory(root, out denial)) return true;
+            }
+            catch { return true; }
+            return false;
+        }
+
+        private static ResolvedLibraryTarget ResolveLibraryTarget(
+            string rawFolder, string rawKind, IEnumerable<string> rawExplicitRoots,
+            IEnumerable<string> rawAccountIds, string rawLibraryId, bool recursive)
+        {
+            string folder = (rawFolder ?? "").Trim();
+            string reqLibId = (rawLibraryId ?? "").Trim();
+            var explicitRoots = NormalizeDistinctRoots(rawExplicitRoots);
+            var reqAccts = NormalizeDistinctIds(rawAccountIds);
+
+            var favs = FolderFavsSnapshot();
+            FolderFav matchedFav = null;
+            if (reqLibId.Length > 0)
+                matchedFav = favs.FirstOrDefault(f => f != null && string.Equals(f.library_id, reqLibId, StringComparison.OrdinalIgnoreCase));
+            if (matchedFav == null && (string.Equals(rawKind, "qq_all", StringComparison.OrdinalIgnoreCase) || string.Equals(folder, AllQqAccountsKey, StringComparison.Ordinal)))
+                matchedFav = favs.FirstOrDefault(f => f != null && string.Equals(f.kind, "qq_all", StringComparison.OrdinalIgnoreCase));
+            if (matchedFav == null && folder.Length > 0)
+            {
+                string normF = Path.IsPathRooted(folder) ? NormDir(folder) : folder;
+                matchedFav = favs.FirstOrDefault(f => f != null && (string.Equals(f.path, folder, PathComparison) || (Path.IsPathRooted(f.path) && string.Equals(NormDir(f.path), normF, PathComparison))));
+            }
+
+            string kind = (rawKind ?? "").Trim();
+            if (string.Equals(kind, "qq", StringComparison.OrdinalIgnoreCase)) kind = "qq_single";
+            if (kind.Length == 0 && matchedFav != null && !string.IsNullOrEmpty(matchedFav.kind)) kind = matchedFav.kind;
+            if (kind.Length == 0)
+            {
+                string hintPath = folder.Length > 0 ? folder : (explicitRoots.Count > 0 ? explicitRoots[0] : "");
+                kind = NormalizeLibraryKindValue("", hintPath, reqAccts);
+            }
+            else kind = NormalizeLibraryKindValue(kind, folder, reqAccts);
+
+            var res = new ResolvedLibraryTarget { Kind = kind, ExistingFav = matchedFav };
+
+            if (kind == "qq_all")
+            {
+                res.LibraryId = reqLibId.Length > 0 ? reqLibId : (matchedFav != null && !string.IsNullOrEmpty(matchedFav.library_id) ? matchedFav.library_id : "qq_all");
+                res.Folder = AllQqAccountsKey;
+                if (!recursive && explicitRoots.Count > 0)
+                {
+                    res.Roots = explicitRoots;
+                    res.AccountIds = reqAccts;
+                    return res;
+                }
+                var detectedRoots = new List<string>();
+                var detectedAccts = new List<string>();
+                CollectDetectedAccountRoots(null, detectedRoots, detectedAccts);
+                var prevRoots = new List<string>();
+                if (matchedFav != null) prevRoots.AddRange(FolderFavRoots(matchedFav));
+                if (_config.last_roots != null && string.Equals(_config.last_library_kind, "qq_all", StringComparison.OrdinalIgnoreCase))
+                    prevRoots.AddRange(_config.last_roots);
+                foreach (string pr in NormalizeDistinctRoots(prevRoots))
+                {
+                    if (!detectedRoots.Contains(pr, PathComparer) && IsOfflineOrDeniedRoot(pr))
+                    {
+                        detectedRoots.Add(pr);
+                        string pa = ExtractQqAccountIdForPath(pr);
+                        if (!string.IsNullOrEmpty(pa) && !detectedAccts.Contains(pa, StringComparer.OrdinalIgnoreCase))
+                            detectedAccts.Add(pa);
+                    }
+                }
+                if (detectedRoots.Count == 0 && explicitRoots.Count > 0) detectedRoots.AddRange(explicitRoots);
+                res.Roots = NormalizeDistinctRoots(detectedRoots);
+                res.AccountIds = NormalizeDistinctIds(detectedAccts);
+                return res;
+            }
+
+            if (kind == "qq_multi")
+            {
+                var targetAccts = new List<string>(reqAccts);
+                if (targetAccts.Count == 0 && matchedFav != null && matchedFav.account_ids != null)
+                    targetAccts = NormalizeDistinctIds(matchedFav.account_ids);
+                if (targetAccts.Count == 0)
+                {
+                    var seedRoots = explicitRoots.Count > 0 ? explicitRoots : (matchedFav != null ? FolderFavRoots(matchedFav) : new List<string>());
+                    foreach (string sr in seedRoots)
+                    {
+                        string aid = ExtractQqAccountIdForPath(sr);
+                        if (!string.IsNullOrEmpty(aid) && !targetAccts.Contains(aid, StringComparer.OrdinalIgnoreCase))
+                            targetAccts.Add(aid);
+                    }
+                }
+                res.AccountIds = targetAccts;
+                var wantSet = new HashSet<string>(targetAccts, StringComparer.OrdinalIgnoreCase);
+                var resolvedRoots = new List<string>();
+                if (wantSet.Count > 0) CollectDetectedAccountRoots(wantSet, resolvedRoots, null);
+                if (matchedFav != null)
+                {
+                    foreach (string pr in FolderFavRoots(matchedFav))
+                    {
+                        string pa = ExtractQqAccountIdForPath(pr);
+                        if ((wantSet.Count == 0 || (!string.IsNullOrEmpty(pa) && wantSet.Contains(pa)))
+                            && !resolvedRoots.Contains(pr, PathComparer) && IsOfflineOrDeniedRoot(pr))
+                            resolvedRoots.Add(pr);
+                    }
+                }
+                if (resolvedRoots.Count == 0 && explicitRoots.Count > 0) resolvedRoots.AddRange(explicitRoots);
+                res.Roots = NormalizeDistinctRoots(resolvedRoots);
+                res.LibraryId = ComputeLibraryIdForTarget("qq_multi", folder, res.Roots, res.AccountIds, reqLibId.Length > 0 ? reqLibId : (matchedFav != null ? matchedFav.library_id : ""));
+                res.Folder = (matchedFav != null && !string.IsNullOrEmpty(matchedFav.path)) ? matchedFav.path : (folder.Length > 0 ? folder : res.LibraryId);
+                return res;
+            }
+
+            if (kind == "qq_single")
+            {
+                string basePath = folder.Length > 0 ? NormDir(folder) : (explicitRoots.Count > 0 ? explicitRoots[0] : (matchedFav != null ? NormDir(matchedFav.path) : ""));
+                var resolvedRoots = new List<string>();
+                if (!recursive)
+                {
+                    resolvedRoots = explicitRoots.Count > 0 ? explicitRoots : (!string.IsNullOrEmpty(basePath) ? new List<string> { basePath } : new List<string>());
+                }
+                else if (explicitRoots.Count > 0 && IsMonthScopedQqPath(explicitRoots[0]))
+                {
+                    resolvedRoots = explicitRoots;
+                }
+                else if (!string.IsNullOrEmpty(basePath) && IsMonthScopedQqPath(basePath))
+                {
+                    resolvedRoots = new List<string> { basePath };
+                }
+                else
+                {
+                    if (!string.IsNullOrEmpty(basePath)) resolvedRoots = ResolveSingleQqAccountSubRoots(basePath);
+                    if (resolvedRoots.Count == 0 && explicitRoots.Count > 0)
+                        resolvedRoots = ResolveSingleQqAccountSubRoots(explicitRoots[0]);
+                    if (explicitRoots.Count > 0)
+                        foreach (string er in explicitRoots)
+                            if (!resolvedRoots.Contains(er, PathComparer) && Directory.Exists(er)) resolvedRoots.Add(er);
+                    if (matchedFav != null)
+                        foreach (string pr in FolderFavRoots(matchedFav))
+                            if (!resolvedRoots.Contains(pr, PathComparer) && IsOfflineOrDeniedRoot(pr)) resolvedRoots.Add(pr);
+                }
+                res.Roots = NormalizeDistinctRoots(resolvedRoots);
+                if (res.Roots.Count == 0 && !string.IsNullOrEmpty(basePath) && IsOfflineOrDeniedRoot(basePath))
+                    res.Roots.Add(basePath);
+                res.Folder = !string.IsNullOrEmpty(basePath) ? basePath : (res.Roots.Count > 0 ? res.Roots[0] : "");
+                string acct = ExtractQqAccountIdForPath(res.Folder);
+                if (string.IsNullOrEmpty(acct) && res.Roots.Count > 0) acct = ExtractQqAccountIdForPath(res.Roots[0]);
+                if (string.IsNullOrEmpty(acct) && reqAccts.Count > 0) acct = reqAccts[0];
+                if (!string.IsNullOrEmpty(acct)) res.AccountIds = new List<string> { acct };
+                res.LibraryId = ComputeLibraryIdForTarget("qq_single", res.Folder, res.Roots, res.AccountIds, reqLibId.Length > 0 ? reqLibId : (matchedFav != null ? matchedFav.library_id : ""));
+                return res;
+            }
+
+            string dirFolder = !string.IsNullOrEmpty(folder) ? NormDir(folder) : (explicitRoots.Count > 0 ? explicitRoots[0] : "");
+            res.Folder = dirFolder;
+            res.Roots = explicitRoots.Count > 0 ? explicitRoots : (!string.IsNullOrEmpty(dirFolder) ? new List<string> { dirFolder } : new List<string>());
+            res.LibraryId = ComputeLibraryIdForTarget("folder", res.Folder, res.Roots, null, reqLibId.Length > 0 ? reqLibId : (matchedFav != null ? matchedFav.library_id : ""));
+            return res;
+        }
+
+        private static void CollectDetectedAccountRoots(HashSet<string> filterAcctIds, List<string> outRoots, List<string> outAcctIds)
+        {
+            var detected = DetectQqData();
+            object rawObj;
+            var accounts = detected.TryGetValue("all_accounts", out rawObj) ? rawObj as List<object> : null;
+            if (accounts == null) return;
+            var seen = new HashSet<string>(PathComparer);
+            foreach (var item in accounts)
+            {
+                var d = item as IDictionary<string, object>;
+                if (d == null) continue;
+                object qObj;
+                string aid = d.TryGetValue("qq", out qObj) && qObj != null ? qObj.ToString() : "";
+                if (filterAcctIds != null && (string.IsNullOrEmpty(aid) || !filterAcctIds.Contains(aid))) continue;
+                if (outAcctIds != null && !string.IsNullOrEmpty(aid) && !outAcctIds.Contains(aid, StringComparer.OrdinalIgnoreCase))
+                    outAcctIds.Add(aid);
+                object rootsObj;
+                var acctRoots = d.TryGetValue("roots", out rootsObj) ? rootsObj as IEnumerable<string> : null;
+                if (acctRoots != null)
+                {
+                    foreach (string ar in acctRoots)
+                    {
+                        string nr = NormDir(ar);
+                        if (nr.Length > 0 && seen.Add(nr)) outRoots.Add(nr);
+                    }
+                }
+                else
+                {
+                    object pObj;
+                    if (d.TryGetValue("pic", out pObj) && pObj != null)
+                    {
+                        string pic = NormDir(pObj.ToString());
+                        if (pic.Length > 0 && seen.Add(pic)) outRoots.Add(pic);
+                    }
+                }
+            }
+        }
+
+        private static List<string> ResolveAccountSubRoots(string root, string qq)
+        {
+#if MACOS
+            return ResolveMacAccountSubRoots(root, qq);
+#else
+            var res = new List<string>(1);
+            string pic = PicDirOf(root, qq);
+            if (!string.IsNullOrEmpty(pic) && Directory.Exists(pic)) res.Add(pic);
+            return res;
+#endif
+        }
+
+        private static List<string> ResolveSingleQqAccountSubRoots(string folderOrRoot)
+        {
+            var res = new List<string>();
+#if MACOS
+            if (string.IsNullOrWhiteSpace(folderOrRoot)) return res;
+            string containerRoot, acctId, dataKind, month, subpath;
+            if (ParseMacQqDataPath(NormDir(folderOrRoot), out containerRoot, out acctId, out dataKind, out month, out subpath))
+            {
+                if (string.IsNullOrEmpty(month) && (dataKind == "account" || dataKind == "nt_data" || (string.IsNullOrEmpty(subpath) && (dataKind == "pic" || dataKind == "file" || dataKind == "dataline"))))
+                {
+                    var subs = ResolveMacAccountSubRoots(containerRoot, acctId);
+                    if (subs.Count > 0) return subs;
+                }
+            }
+#endif
+            if (!string.IsNullOrEmpty(folderOrRoot) && Directory.Exists(folderOrRoot))
+                res.Add(NormDir(folderOrRoot));
+            return res;
+        }
+
         private static List<string> DiscoverAllQqAccountPicRoots()
         {
             var detected = DetectQqData();
             var list = new List<string>();
             var seen = new HashSet<string>(PathComparer);
-            if (detected.TryGetValue("all_accounts", out var raw) && raw is List<object> accounts)
+            object rawObj;
+            var accounts = detected.TryGetValue("all_accounts", out rawObj) ? rawObj as List<object> : null;
+            if (accounts != null)
             {
                 foreach (var item in accounts)
                 {
-                    if (item is IDictionary<string, object> d && d.TryGetValue("pic", out var pObj) && pObj != null)
+                    var d = item as IDictionary<string, object>;
+                    if (d == null) continue;
+                    object rootsObj;
+                    var acctRoots = d.TryGetValue("roots", out rootsObj) ? rootsObj as IEnumerable<string> : null;
+                    if (acctRoots != null)
                     {
-                        string pic = NormDir(pObj.ToString());
-                        if (pic.Length > 0 && seen.Add(pic)) list.Add(pic);
+                        foreach (string ar in acctRoots)
+                        {
+                            string nr = NormDir(ar);
+                            if (nr.Length > 0 && seen.Add(nr)) list.Add(nr);
+                        }
+                    }
+                    else
+                    {
+                        object pObj;
+                        if (d.TryGetValue("pic", out pObj) && pObj != null)
+                        {
+                            string pic = NormDir(pObj.ToString());
+                            if (pic.Length > 0 && seen.Add(pic)) list.Add(pic);
+                        }
                     }
                 }
             }
@@ -262,22 +650,34 @@ namespace TiefseeFilterApp
             foreach (string qq in QqAccountsUnder(root))
             {
                 string pic = PicDirOf(root, qq);
+                var subRoots = ResolveAccountSubRoots(root, qq);
                 var months = new List<string>();
                 DateTime last = DateTime.MinValue;
                 try
                 {
-                    foreach (string d in Directory.GetDirectories(pic))
-                        if (PicMonthRe.IsMatch(Path.GetFileName(d))) { months.Add(Path.GetFileName(d)); var t = Directory.GetLastWriteTime(d); if (t > last) last = t; }
+                    if (Directory.Exists(pic))
+                        foreach (string d in Directory.GetDirectories(pic))
+                            if (PicMonthRe.IsMatch(Path.GetFileName(d))) { months.Add(Path.GetFileName(d)); var t = Directory.GetLastWriteTime(d); if (t > last) last = t; }
                 }
                 catch { }
+                if (last == DateTime.MinValue)
+                {
+                    foreach (string sr in subRoots)
+                    {
+                        try { var t = Directory.GetLastWriteTime(sr); if (t > last) last = t; }
+                        catch { }
+                    }
+                }
                 months.Sort(StringComparer.Ordinal);
                 string nick = QqNickOf(qq);
                 res.Add(new Dictionary<string, object>
                 {
-                    #if MACOS
+#if MACOS
                     { "account_label", FriendlyQqAccountLabel(qq, pic, nick) },
 #endif
-                    { "qq", qq }, { "nick", nick }, { "pic", pic }, { "month_count", months.Count },
+                    { "library_id", "qq_single:" + qq.ToLowerInvariant() },
+                    { "qq", qq }, { "nick", nick }, { "pic", pic }, { "roots", subRoots }, { "kind", "qq_single" },
+                    { "month_count", months.Count },
                     { "first_month", months.Count > 0 ? months[0] : "" }, { "latest_month", months.Count > 0 ? months[months.Count - 1] : "" },
                     { "last_used", last == DateTime.MinValue ? "" : last.ToString("yyyy-MM-dd") }
                 });
@@ -377,16 +777,33 @@ namespace TiefseeFilterApp
         {
             string p = (path ?? "").Trim().TrimEnd('\\', '/');
             if (p.Length == 2 && p[1] == ':') p += "\\";
+#if MACOS
+            if (Path.IsPathRooted(p)) p = NormDir(p);
+#endif
             string qq, month;
             if (ParseQqPicPath(p, out qq, out month))
             {
                 string nick = QqNickOf(qq);
+                var subRoots = string.IsNullOrEmpty(month) ? ResolveSingleQqAccountSubRoots(p) : new List<string> { p };
+                var acctList = !string.IsNullOrEmpty(qq) ? new List<string> { qq } : new List<string>();
+                string libId = ComputeLibraryIdForTarget("qq_single", p, subRoots, acctList, "");
 #if MACOS
-                return new FolderFav { path = p, kind = "qq", qq = qq, name = MacQqAccountLabel(qq, nick) + " · " + (month.Length > 0 ? month : "全部月份") };
+                return new FolderFav { library_id = libId, path = p, kind = "qq_single", qq = qq, account_ids = acctList, roots = subRoots, name = MacQqAccountLabel(qq, nick) + " · " + (month.Length > 0 ? month : "全部月份") };
 #else
-                return new FolderFav { path = p, kind = "qq", qq = qq, name = (nick.Length > 0 ? nick + "（" + qq + "）" : "QQ " + qq) + " · " + (month.Length > 0 ? month : "全部月份") };
+                return new FolderFav { library_id = libId, path = p, kind = "qq_single", qq = qq, account_ids = acctList, roots = subRoots, name = (nick.Length > 0 ? nick + "（" + qq + "）" : "QQ " + qq) + " · " + (month.Length > 0 ? month : "全部月份") };
 #endif
             }
+#if MACOS
+            if (ParseMacQqDataPath(p, out string cRoot, out string macAcct, out string dKind, out string mMonth, out _))
+            {
+                string nick = QqNickOf(macAcct);
+                var subRoots = string.IsNullOrEmpty(mMonth) ? ResolveSingleQqAccountSubRoots(p) : new List<string> { p };
+                var acctList = !string.IsNullOrEmpty(macAcct) ? new List<string> { macAcct } : new List<string>();
+                string favPath = (dKind == "account" || dKind == "nt_data") && subRoots.Count > 0 ? subRoots[0] : p;
+                string libId = ComputeLibraryIdForTarget("qq_single", favPath, subRoots, acctList, "");
+                return new FolderFav { library_id = libId, path = favPath, kind = "qq_single", qq = macAcct, account_ids = acctList, roots = subRoots, name = MacQqAccountLabel(macAcct, nick) + " · " + (mMonth.Length > 0 ? mMonth : "全部月份") };
+            }
+#endif
             string name = Path.GetFileName(p);
             if (string.IsNullOrEmpty(name)) name = p;
             // 名字太普通（Ori / Thumb / 2026-11 这类）时带上上一级
@@ -397,7 +814,7 @@ namespace TiefseeFilterApp
                     name = parent + "\\" + name;
             }
             catch { }
-            return new FolderFav { path = p, kind = "folder", name = name };
+            return new FolderFav { library_id = ComputeLibraryIdForTarget("folder", p, new List<string> { p }, null, ""), path = p, kind = "folder", name = name, roots = new List<string> { p } };
         }
 
         private static List<string> NormalizeDistinctRoots(IEnumerable<string> rawRoots)
@@ -425,7 +842,7 @@ namespace TiefseeFilterApp
         private static bool IsMultiRootFav(FolderFav fav)
         {
             return fav != null && (string.Equals(fav.kind, "qq_all", StringComparison.OrdinalIgnoreCase)
-                || (fav.roots != null && fav.roots.Count > 1)
+                || string.Equals(fav.kind, "qq_multi", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(fav.path, AllQqAccountsKey, StringComparison.Ordinal));
         }
 
@@ -434,33 +851,65 @@ namespace TiefseeFilterApp
             lock (_stateLock) { return FolderFavsSnapshotLocked(); }
         }
 
-        /// <summary>新增一个收藏（同一路径已存在时不重复加）；返回新的列表。</summary>
-        private static Dictionary<string, object> AddFolderFav(string path, List<string> roots = null, string name = "", string kind = "")
+        /// <summary>新增一个收藏（同一路径/ID已存在时不重复加）；返回新的列表。</summary>
+        private static Dictionary<string, object> AddFolderFav(string path, List<string> roots = null, string name = "", string kind = "", List<string> accountIds = null, string libraryId = "")
         {
             List<string> normRoots = NormalizeDistinctRoots(roots);
-            bool multi = string.Equals(kind, "qq_all", StringComparison.OrdinalIgnoreCase)
-                || string.Equals((path ?? "").Trim(), AllQqAccountsKey, StringComparison.Ordinal)
-                || normRoots.Count > 1;
-            if (multi)
+            List<string> normAccts = NormalizeDistinctIds(accountIds);
+            string reqKind = (kind ?? "").Trim().ToLowerInvariant();
+            if (reqKind == "qq") reqKind = "qq_single";
+            bool isAll = reqKind == "qq_all" || string.Equals((path ?? "").Trim(), AllQqAccountsKey, StringComparison.Ordinal);
+            bool isCustomMulti = reqKind == "qq_multi";
+            if (isAll || isCustomMulti)
             {
-                if (normRoots.Count == 0) normRoots = DiscoverAllQqAccountPicRoots();
+                string favKind = isCustomMulti ? "qq_multi" : "qq_all";
+                if (isCustomMulti)
+                {
+                    if (normAccts.Count < 2 && normRoots.Count < 2)
+                        return new Dictionary<string, object> { { "error", "自定义多账号组合至少需要选择 2 个 QQ 账号。" } };
+                    if (normAccts.Count > 0 && normRoots.Count == 0)
+                        CollectDetectedAccountRoots(new HashSet<string>(normAccts, StringComparer.OrdinalIgnoreCase), normRoots, null);
+                }
+                else
+                {
+                    if (normRoots.Count == 0) CollectDetectedAccountRoots(null, normRoots, normAccts);
+                    else if (normAccts.Count == 0)
+                        foreach (string nr in normRoots) { string a = ExtractQqAccountIdForPath(nr); if (!string.IsNullOrEmpty(a) && !normAccts.Contains(a, StringComparer.OrdinalIgnoreCase)) normAccts.Add(a); }
+                }
+                normRoots = NormalizeDistinctRoots(normRoots);
+                normAccts = NormalizeDistinctIds(normAccts);
                 if (normRoots.Count == 0 || !normRoots.Any(Directory.Exists))
                     return new Dictionary<string, object> { { "error", "未找到可用的 QQ 账号图片目录" } };
-                string favKind = string.IsNullOrEmpty(kind) ? "qq_all" : kind.Trim();
-                string favPath = string.IsNullOrWhiteSpace(path) ? AllQqAccountsKey : path.Trim();
-                string favName = string.IsNullOrWhiteSpace(name) ? AllQqAccountsKey : name.Trim();
+
+                string computedId = ComputeLibraryIdForTarget(favKind, path, normRoots, normAccts, libraryId);
+                string favName = string.IsNullOrWhiteSpace(name) ? (isCustomMulti ? ("QQ 多账号 · " + normAccts.Count + " 个") : AllQqAccountsKey) : name.Trim();
                 if (favName.Length > 60) favName = favName.Substring(0, 60);
-                var multiFav = new FolderFav { path = favPath, name = favName, kind = favKind, qq = "", roots = normRoots };
+                string favPath = isCustomMulti
+                    ? (string.IsNullOrWhiteSpace(path) ? computedId : path.Trim())
+                    : (string.IsNullOrWhiteSpace(path) ? AllQqAccountsKey : path.Trim());
+
+                var multiFav = new FolderFav
+                {
+                    library_id = computedId,
+                    path = favPath,
+                    name = favName,
+                    kind = favKind,
+                    qq = "",
+                    account_ids = normAccts,
+                    roots = normRoots
+                };
                 lock (_stateLock)
                 {
                     if (_config.folder_favs == null) _config.folder_favs = new List<FolderFav>();
                     var existing = _config.folder_favs.FirstOrDefault(f => f != null &&
-                        (string.Equals(f.kind, favKind, StringComparison.OrdinalIgnoreCase) && string.Equals(f.path, favPath, PathComparison)));
+                        (string.Equals(f.library_id, computedId, StringComparison.OrdinalIgnoreCase)
+                         || (string.Equals(f.kind, favKind, StringComparison.OrdinalIgnoreCase) && string.Equals(f.path, favPath, PathComparison))));
                     if (existing != null)
-                        return new Dictionary<string, object> { { "ok", true }, { "exists", true }, { "folder_favs", FolderFavsSnapshotLocked() } };
+                        return new Dictionary<string, object> { { "ok", true }, { "exists", true }, { "added", existing }, { "folder_favs", FolderFavsSnapshotLocked() } };
                     if (_config.folder_favs.Count >= 100)
                         return new Dictionary<string, object> { { "error", "已有图库最多 100 个，请先删掉一些。" } };
                     _config.folder_favs.Add(multiFav);
+                    _libraryStateVersion++;
                 }
                 SaveConfig();
                 return new Dictionary<string, object> { { "ok", true }, { "added", multiFav }, { "folder_favs", FolderFavsSnapshot() } };
@@ -471,16 +920,22 @@ namespace TiefseeFilterApp
             if (p.Length == 0 || !Path.IsPathRooted(p) || p.StartsWith("\\\\") || !Directory.Exists(p))
                 return new Dictionary<string, object> { { "error", "这个文件夹不存在：" + p } };
             var fav = BuildFolderFav(p);
+            if (!string.IsNullOrWhiteSpace(libraryId)) fav.library_id = libraryId.Trim();
             if (!string.IsNullOrWhiteSpace(name)) fav.name = name.Trim().Length > 60 ? name.Trim().Substring(0, 60) : name.Trim();
             List<FolderFav> list;
             lock (_stateLock)
             {
                 if (_config.folder_favs == null) _config.folder_favs = new List<FolderFav>();
                 list = _config.folder_favs;
-                var same = list.FirstOrDefault(f => f != null && string.Equals((f.path ?? "").TrimEnd('\\', '/'), fav.path.TrimEnd('\\', '/'), PathComparison));
-                if (same != null) return new Dictionary<string, object> { { "ok", true }, { "exists", true }, { "folder_favs", FolderFavsSnapshotLocked() } };
+                string favNormPath = NormDir(fav.path);
+                var same = list.FirstOrDefault(f => f != null && (
+                    string.Equals(f.library_id, fav.library_id, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals((f.path ?? "").TrimEnd('\\', '/'), fav.path.TrimEnd('\\', '/'), PathComparison)
+                    || (favNormPath.Length > 0 && Path.IsPathRooted(f.path) && string.Equals(NormDir(f.path), favNormPath, PathComparison))));
+                if (same != null) return new Dictionary<string, object> { { "ok", true }, { "exists", true }, { "added", same }, { "folder_favs", FolderFavsSnapshotLocked() } };
                 if (list.Count >= 100) return new Dictionary<string, object> { { "error", "已有图库最多 100 个，请先删掉一些。" } };
                 list.Add(fav);
+                _libraryStateVersion++;
             }
             SaveConfig();
             return new Dictionary<string, object> { { "ok", true }, { "added", fav }, { "folder_favs", FolderFavsSnapshot() } };
@@ -491,18 +946,28 @@ namespace TiefseeFilterApp
             if (_config.folder_favs == null) return new List<FolderFav>();
             return _config.folder_favs
                 .Where(f => f != null && (!string.IsNullOrEmpty(f.path) || (f.roots != null && f.roots.Count > 0)))
-                .Select(f => new FolderFav
+                .Select(delegate(FolderFav f)
                 {
-                    path = f.path ?? "",
-                    name = f.name ?? "",
-                    kind = string.IsNullOrEmpty(f.kind) ? "folder" : f.kind,
-                    qq = f.qq ?? "",
-                    roots = f.roots != null ? new List<string>(f.roots) : new List<string>()
+                    string k = string.IsNullOrEmpty(f.kind) ? "folder" : (string.Equals(f.kind, "qq", StringComparison.OrdinalIgnoreCase) ? "qq_single" : f.kind);
+                    var accts = f.account_ids != null ? new List<string>(f.account_ids) : new List<string>();
+                    if (accts.Count == 0 && !string.IsNullOrEmpty(f.qq)) accts.Add(f.qq);
+                    var rts = f.roots != null ? new List<string>(f.roots) : new List<string>();
+                    string lid = !string.IsNullOrEmpty(f.library_id) ? f.library_id : ComputeLibraryIdForTarget(k, f.path, rts, accts, "");
+                    return new FolderFav
+                    {
+                        library_id = lid,
+                        path = f.path ?? "",
+                        name = f.name ?? "",
+                        kind = k,
+                        qq = f.qq ?? "",
+                        account_ids = accts,
+                        roots = rts
+                    };
                 })
                 .ToList();
         }
 
-        /// <summary>保存整个收藏列表（改名 / 删除 / 排序）：只接受列表里已有的路径，名字最长 60 字。</summary>
+        /// <summary>保存整个收藏列表（改名 / 删除 / 排序）：只接受列表里已有的路径或 library_id，名字最长 60 字。</summary>
         private static Dictionary<string, object> SaveFolderFavs(object rawList)
         {
             var arr = rawList as System.Collections.IEnumerable;
@@ -511,20 +976,39 @@ namespace TiefseeFilterApp
             {
                 var old = FolderFavsSnapshotLocked();
                 var next = new List<FolderFav>();
-                var seen = new HashSet<string>(PathComparer);
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (object item in arr)
                 {
                     var d = item as IDictionary<string, object>;
                     if (d == null) continue;
+                    string lid = d.ContainsKey("library_id") && d["library_id"] != null ? d["library_id"].ToString() : "";
                     string path = d.ContainsKey("path") && d["path"] != null ? d["path"].ToString() : "";
-                    var src = old.FirstOrDefault(f => string.Equals(f.path, path, PathComparison));
-                    if (src == null || !seen.Add(src.path)) continue;
+                    var src = !string.IsNullOrEmpty(lid)
+                        ? old.FirstOrDefault(f => string.Equals(f.library_id, lid, StringComparison.OrdinalIgnoreCase))
+                        : null;
+                    if (src == null && path.Length > 0)
+                    {
+                        string normPath = Path.IsPathRooted(path) ? NormDir(path) : path;
+                        src = old.FirstOrDefault(f => string.Equals(f.path, path, PathComparison)
+                            || (normPath.Length > 0 && string.Equals(Path.IsPathRooted(f.path) ? NormDir(f.path) : f.path, normPath, PathComparison)));
+                    }
+                    if (src == null || !seen.Add(src.library_id)) continue;
                     string name = d.ContainsKey("name") && d["name"] != null ? d["name"].ToString().Trim() : "";
                     if (name.Length == 0) name = src.name;
                     if (name.Length > 60) name = name.Substring(0, 60);
-                    next.Add(new FolderFav { path = src.path, kind = src.kind, qq = src.qq, name = name, roots = src.roots != null ? new List<string>(src.roots) : new List<string>() });
+                    next.Add(new FolderFav
+                    {
+                        library_id = src.library_id,
+                        path = src.path,
+                        kind = src.kind,
+                        qq = src.qq,
+                        name = name,
+                        account_ids = src.account_ids != null ? new List<string>(src.account_ids) : new List<string>(),
+                        roots = src.roots != null ? new List<string>(src.roots) : new List<string>()
+                    });
                 }
                 _config.folder_favs = next;
+                _libraryStateVersion++;
             }
             SaveConfig();
             return new Dictionary<string, object> { { "ok", true }, { "folder_favs", FolderFavsSnapshot() } };

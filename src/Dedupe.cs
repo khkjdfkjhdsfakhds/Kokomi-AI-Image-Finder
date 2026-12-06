@@ -30,10 +30,9 @@ namespace TiefseeFilterApp
             int end = dot > start ? dot : filePath.Length; // 文件名去扩展名的部分 [start, end)
             if (end - start < 32) return "";
             if (IsHex32At(filePath, start, end)) return LowerHex(filePath, start);
-            string stem = filePath.Substring(start, end - start);
-            if (stem.IndexOf('{') < 0 && stem.IndexOf('}') < 0 && stem.IndexOf('-') < 0) return "";
-            string compact = stem.Replace("{", "").Replace("}", "").Replace("-", "");
-            if (compact.Length >= 32 && IsHex32At(compact, 0, compact.Length)) return LowerHex(compact, 0);
+            // 仅兼容老版带花括号的 {32位HEX}（可跟 _720 等非十六进制后缀）；绝不去除 '-'，避免将 RFC-4122 UUID 误判为 NTQQ MD5
+            if (filePath[start] == '{' && end - start >= 34 && filePath[start + 33] == '}' && IsHex32At(filePath, start + 1, start + 33))
+                return LowerHex(filePath, start + 1);
             return "";
         }
 
@@ -55,17 +54,81 @@ namespace TiefseeFilterApp
             return lower ? sub : sub.ToLowerInvariant();
         }
 
-        /// <summary>从后往前找最近的 Ori / Thumb 目录名（不再整段 Split）。</summary>
+        /// <summary>识别路径所属 QQ 数据目录类型（pic / file / dataline），非 QQ 数据目录一律返回 folder。</summary>
+        private static string GetQqRootKind(string filePath)
+        {
+            int subStart;
+            return GetQqRootKindAndSubpathStart(filePath, out subStart);
+        }
+
+        private static string GetQqRootKindAndSubpathStart(string filePath, out int subpathStart)
+        {
+            subpathStart = -1;
+            if (string.IsNullOrEmpty(filePath)) return "folder";
+            int len = filePath.Length;
+            int i = 0;
+            while (i < len)
+            {
+                while (i < len && (filePath[i] == '/' || filePath[i] == '\\')) i++;
+                if (i >= len) break;
+                int segStart = i;
+                while (i < len && filePath[i] != '/' && filePath[i] != '\\') i++;
+                int segLen = i - segStart;
+                if (segLen == 7 && string.Compare(filePath, segStart, "nt_data", 0, 7, StringComparison.OrdinalIgnoreCase) == 0)
+                {
+                    int next = i;
+                    while (next < len && (filePath[next] == '/' || filePath[next] == '\\')) next++;
+                    if (next >= len) break;
+                    int nextEnd = next;
+                    while (nextEnd < len && filePath[nextEnd] != '/' && filePath[nextEnd] != '\\') nextEnd++;
+                    int nextLen = nextEnd - next;
+                    if (nextLen == 3 && string.Compare(filePath, next, "Pic", 0, 3, StringComparison.OrdinalIgnoreCase) == 0)
+                    {
+                        subpathStart = nextEnd;
+                        return "pic";
+                    }
+                    if (nextLen == 4 && string.Compare(filePath, next, "File", 0, 4, StringComparison.OrdinalIgnoreCase) == 0)
+                    {
+                        subpathStart = nextEnd;
+                        return "file";
+                    }
+                    if (nextLen == 8 && string.Compare(filePath, next, "dataline", 0, 8, StringComparison.OrdinalIgnoreCase) == 0)
+                    {
+                        subpathStart = nextEnd;
+                        return "dataline";
+                    }
+                }
+            }
+            return "folder";
+        }
+
+        /// <summary>从后往前找 QQ 子目录内的 Ori / Thumb（dataline 下为 .thumb）；普通文件夹仅在含合法 NTQQ MD5 时做去重优先级比较。</summary>
         private static int GetPathOriginTier(string filePath)
         {
             if (string.IsNullOrEmpty(filePath)) return 2;
+            int subStart;
+            string rootKind = GetQqRootKindAndSubpathStart(filePath, out subStart);
+            if (rootKind == "folder")
+            {
+                if (string.IsNullOrEmpty(ExtractNtqqMd5Key(filePath))) return 2;
+                subStart = 0;
+            }
             int end = Math.Max(filePath.LastIndexOf('\\'), filePath.LastIndexOf('/')); // 文件名前的分隔符
-            while (end > 0)
+            while (end > subStart)
             {
                 int prev = Math.Max(filePath.LastIndexOf('\\', end - 1), filePath.LastIndexOf('/', end - 1));
+                if (prev < subStart && rootKind != "folder") prev = subStart - 1;
                 int len = end - prev - 1;
-                if (len == 3 && string.Compare(filePath, prev + 1, "Ori", 0, 3, StringComparison.OrdinalIgnoreCase) == 0) return 3;
-                if (len == 5 && string.Compare(filePath, prev + 1, "Thumb", 0, 5, StringComparison.OrdinalIgnoreCase) == 0) return 1;
+                if (rootKind == "dataline")
+                {
+                    if ((len == 6 && string.Compare(filePath, prev + 1, ".thumb", 0, 6, StringComparison.OrdinalIgnoreCase) == 0) ||
+                        (len == 5 && string.Compare(filePath, prev + 1, "Thumb", 0, 5, StringComparison.OrdinalIgnoreCase) == 0)) return 1;
+                }
+                else
+                {
+                    if (len == 3 && string.Compare(filePath, prev + 1, "Ori", 0, 3, StringComparison.OrdinalIgnoreCase) == 0) return 3;
+                    if (len == 5 && string.Compare(filePath, prev + 1, "Thumb", 0, 5, StringComparison.OrdinalIgnoreCase) == 0) return 1;
+                }
                 if (prev < 0) break;
                 end = prev;
             }
@@ -74,8 +137,125 @@ namespace TiefseeFilterApp
 
         private static string GetOriginTag(string filePath)
         {
+            if (GetQqRootKind(filePath) == "folder") return "";
             int tier = GetPathOriginTier(filePath);
             return tier == 3 ? "ori" : (tier == 1 ? "thumb" : "");
+        }
+
+        private static bool FindNtDataSegmentEnd(string path, out int ntDataEnd)
+        {
+            ntDataEnd = -1;
+            if (string.IsNullOrEmpty(path)) return false;
+            int len = path.Length;
+            int i = 0;
+            while (i < len)
+            {
+                while (i < len && (path[i] == '/' || path[i] == '\\')) i++;
+                if (i >= len) break;
+                int segStart = i;
+                while (i < len && path[i] != '/' && path[i] != '\\') i++;
+                if (i - segStart == 7 && string.Compare(path, segStart, "nt_data", 0, 7, StringComparison.OrdinalIgnoreCase) == 0)
+                {
+                    ntDataEnd = i;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsTempOrBlockedQqSegment(string path, int start, int len, bool allowDotThumb)
+        {
+            if (len <= 0) return false;
+            if (len == 4 && string.Compare(path, start, ".tmp", 0, 4, StringComparison.OrdinalIgnoreCase) == 0) return true;
+            if (len == 3 && string.Compare(path, start, "tmp", 0, 3, StringComparison.OrdinalIgnoreCase) == 0) return true;
+            if (len == 4 && string.Compare(path, start, "temp", 0, 4, StringComparison.OrdinalIgnoreCase) == 0) return true;
+            if (len == 9 && string.Compare(path, start, "ThumbTemp", 0, 9, StringComparison.OrdinalIgnoreCase) == 0) return true;
+            if (len == 5 && string.Compare(path, start, "cache", 0, 5, StringComparison.OrdinalIgnoreCase) == 0) return true;
+            if (len == 6 && string.Compare(path, start, ".cache", 0, 6, StringComparison.OrdinalIgnoreCase) == 0) return true;
+            if (path[start] == '.')
+            {
+                if (allowDotThumb && len == 6 && string.Compare(path, start, ".thumb", 0, 6, StringComparison.OrdinalIgnoreCase) == 0)
+                    return false;
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>扫描与监控共用的 QQ 目录白名单：nt_data 下仅允许 Pic/File/dataline；File 下仅 Ori/Thumb 子树（跳过 ThumbTemp）；dataline 跳过 .tmp/temp。</summary>
+        private static bool IsQqDirectoryWhitelisted(string dirPath)
+        {
+            int ntEnd;
+            if (!FindNtDataSegmentEnd(dirPath, out ntEnd)) return true;
+            int len = dirPath.Length;
+            while (len > ntEnd && (dirPath[len - 1] == '/' || dirPath[len - 1] == '\\')) len--;
+            if (len <= ntEnd) return true; // nt_data 本体
+
+            int i = ntEnd;
+            while (i < len && (dirPath[i] == '/' || dirPath[i] == '\\')) i++;
+            if (i >= len) return true;
+            int seg1Start = i;
+            while (i < len && dirPath[i] != '/' && dirPath[i] != '\\') i++;
+            int seg1Len = i - seg1Start;
+
+            bool isPic = seg1Len == 3 && string.Compare(dirPath, seg1Start, "Pic", 0, 3, StringComparison.OrdinalIgnoreCase) == 0;
+            bool isFile = !isPic && seg1Len == 4 && string.Compare(dirPath, seg1Start, "File", 0, 4, StringComparison.OrdinalIgnoreCase) == 0;
+            bool isDataline = !isPic && !isFile && seg1Len == 8 && string.Compare(dirPath, seg1Start, "dataline", 0, 8, StringComparison.OrdinalIgnoreCase) == 0;
+            if (!isPic && !isFile && !isDataline) return false; // 跳过 nt_db / Emoji 等无关目录
+
+            if (i >= len) return true; // nt_data/Pic、nt_data/File、nt_data/dataline 根目录
+            if (isPic) return true;
+
+            int segIdx = 2;
+            while (i < len)
+            {
+                while (i < len && (dirPath[i] == '/' || dirPath[i] == '\\')) i++;
+                if (i >= len) break;
+                int s = i;
+                while (i < len && dirPath[i] != '/' && dirPath[i] != '\\') i++;
+                int sl = i - s;
+                if (isFile)
+                {
+                    if (segIdx == 2)
+                    {
+                        bool okSub = (sl == 3 && string.Compare(dirPath, s, "Ori", 0, 3, StringComparison.OrdinalIgnoreCase) == 0)
+                            || (sl == 5 && string.Compare(dirPath, s, "Thumb", 0, 5, StringComparison.OrdinalIgnoreCase) == 0);
+                        if (!okSub) return false;
+                    }
+                    else if (IsTempOrBlockedQqSegment(dirPath, s, sl, false)) return false;
+                }
+                else // dataline
+                {
+                    if (IsTempOrBlockedQqSegment(dirPath, s, sl, true)) return false;
+                }
+                segIdx++;
+            }
+            return true;
+        }
+
+        /// <summary>扫描与监控共用的 QQ 文件路径白名单：nt_data/File 下必须位于 Ori/Thumb 内，dataline/Pic 遵循目录白名单。</summary>
+        private static bool IsQqFilePathWhitelisted(string filePath)
+        {
+            if (string.IsNullOrEmpty(filePath)) return false;
+            int slash = Math.Max(filePath.LastIndexOf('/'), filePath.LastIndexOf('\\'));
+            if (slash <= 0) return true;
+            string dir = filePath.Substring(0, slash);
+            int ntEnd;
+            if (!FindNtDataSegmentEnd(dir, out ntEnd)) return true;
+            if (dir.Length <= ntEnd) return false; // nt_data 根目录下的散落文件不纳入
+
+            int i = ntEnd;
+            while (i < dir.Length && (dir[i] == '/' || dir[i] == '\\')) i++;
+            if (i >= dir.Length) return false;
+            int seg1Start = i;
+            while (i < dir.Length && dir[i] != '/' && dir[i] != '\\') i++;
+            int seg1Len = i - seg1Start;
+            bool isFile = seg1Len == 4 && string.Compare(dir, seg1Start, "File", 0, 4, StringComparison.OrdinalIgnoreCase) == 0;
+            if (isFile)
+            {
+                while (i < dir.Length && (dir[i] == '/' || dir[i] == '\\')) i++;
+                if (i >= dir.Length) return false; // nt_data/File 根目录下的散落文件（未进 Ori/Thumb）
+            }
+            return IsQqDirectoryWhitelisted(dir);
         }
 
         private static int GetThumbResolutionScore(string filePath)
@@ -188,7 +368,11 @@ namespace TiefseeFilterApp
                         return a.Id;
                 }
             }
-            if (ParseQqPicPath(path, out string qq, out _) && !string.IsNullOrEmpty(qq)) return qq;
+            string qq, month;
+            if (ParseQqPicPath(path, out qq, out month) && !string.IsNullOrEmpty(qq)) return qq;
+#if MACOS
+            if (ParseMacQqDataPath(path, out _, out string acctId, out _, out _, out _) && !string.IsNullOrEmpty(acctId)) return acctId;
+#endif
             return "";
         }
 

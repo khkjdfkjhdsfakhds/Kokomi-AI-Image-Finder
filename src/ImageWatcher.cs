@@ -27,6 +27,9 @@ namespace TiefseeFilterApp
         private const int MaxWatchRetries = 6;
         private static readonly ConcurrentDictionary<string, DateTime> _watchDeniedRoots = new ConcurrentDictionary<string, DateTime>(PathComparer);
         private static readonly TimeSpan WatchDeniedCooldown = TimeSpan.FromSeconds(60);
+        private static readonly Dictionary<string, FileSystemWatcher> _ntDataWatchers = new Dictionary<string, FileSystemWatcher>(PathComparer);
+        private static readonly ConcurrentDictionary<string, byte> _pendingNewSubRoots = new ConcurrentDictionary<string, byte>(PathComparer);
+        private static DateTime _nextNtDataProbeUtc = DateTime.MinValue;
 
         private static string PermissionDeniedGuidance()
         {
@@ -192,7 +195,96 @@ namespace TiefseeFilterApp
                 }
                 lock (_watcherLock) { StartRootWatcherLocked(folder, recursive); }
             }
+#if MACOS
+            if (recursive)
+            {
+                lock (_watcherLock) { StartNtDataParentWatchersLocked(normRoots); }
+            }
+#endif
         }
+
+#if MACOS
+        private static void StartNtDataParentWatchersLocked(IReadOnlyList<string> roots)
+        {
+            if (roots == null) return;
+            foreach (string r in roots)
+            {
+                if (!TryGetMacQqNtDataParent(r, out string ntDataDir, out _)) continue;
+                if (string.IsNullOrEmpty(ntDataDir) || _ntDataWatchers.ContainsKey(ntDataDir) || !Directory.Exists(ntDataDir)) continue;
+                if (!CanReadDirectory(ntDataDir, out _)) continue;
+                try
+                {
+                    var w = new FileSystemWatcher(ntDataDir);
+                    w.IncludeSubdirectories = false;
+                    w.InternalBufferSize = 16 * 1024;
+                    w.NotifyFilter = NotifyFilters.DirectoryName;
+                    w.Created += OnNtDataDirEvent;
+                    w.Renamed += OnNtDataDirRenamed;
+                    w.EnableRaisingEvents = true;
+                    _ntDataWatchers[ntDataDir] = w;
+                }
+                catch { }
+            }
+        }
+
+        private static void OnNtDataDirEvent(object sender, FileSystemEventArgs e)
+        {
+            MaybeEnqueueDiscoveredQqSubRoot(e.FullPath);
+        }
+
+        private static void OnNtDataDirRenamed(object sender, RenamedEventArgs e)
+        {
+            MaybeEnqueueDiscoveredQqSubRoot(e.FullPath);
+        }
+
+        private static void MaybeEnqueueDiscoveredQqSubRoot(string fullPath)
+        {
+            if (string.IsNullOrEmpty(fullPath)) return;
+            string name = Path.GetFileName(fullPath);
+            if (!(string.Equals(name, "Pic", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "File", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "dataline", StringComparison.OrdinalIgnoreCase)))
+                return;
+            try
+            {
+                if (Directory.Exists(fullPath))
+                {
+                    string nr = NormDir(fullPath);
+                    if (nr.Length > 0) _pendingNewSubRoots[nr] = 1;
+                }
+            }
+            catch { }
+        }
+
+        private static void ProbeTrackedNtDataNewSubRoots(IReadOnlyList<string> roots)
+        {
+            if (roots == null || roots.Count == 0) return;
+            var ntDirs = new HashSet<string>(PathComparer);
+            var existing = new HashSet<string>(PathComparer);
+            for (int i = 0; i < roots.Count; i++)
+            {
+                string nr = NormDir(roots[i]);
+                if (nr.Length > 0) existing.Add(nr);
+                if (TryGetMacQqNtDataParent(roots[i], out string ntDataDir, out _) && !string.IsNullOrEmpty(ntDataDir))
+                    ntDirs.Add(ntDataDir);
+            }
+            if (ntDirs.Count == 0) return;
+            foreach (string ntDataDir in ntDirs)
+            {
+                foreach (string subName in new[] { "Pic", "File", "dataline" })
+                {
+                    string cand = NormDir(Path.Combine(ntDataDir, subName));
+                    if (cand.Length == 0 || existing.Contains(cand)) continue;
+                    try
+                    {
+                        if (Directory.Exists(cand) && CanReadDirectory(cand, out _))
+                            _pendingNewSubRoots[cand] = 1;
+                    }
+                    catch { }
+                }
+            }
+        }
+#endif
 
         private static void StopImageWatcher() { lock (_watcherLock) { StopImageWatcherInternal(); } }
         private static void StopImageWatcherInternal()
@@ -202,6 +294,12 @@ namespace TiefseeFilterApp
                 try { w.EnableRaisingEvents = false; w.Dispose(); } catch { }
             }
             _imgWatchers.Clear();
+            foreach (var w in _ntDataWatchers.Values)
+            {
+                try { w.EnableRaisingEvents = false; w.Dispose(); } catch { }
+            }
+            _ntDataWatchers.Clear();
+            _pendingNewSubRoots.Clear();
         }
         private static void OnImageFileEvent(object sender, FileSystemEventArgs e)
         {
@@ -244,6 +342,7 @@ namespace TiefseeFilterApp
             if (sender is FileSystemWatcher watcher && watcher.IncludeSubdirectories &&
                 path.IndexOf(ViewDirName, StringComparison.OrdinalIgnoreCase) < 0 &&
                 !IsAppleDouble(Path.GetFileName(path)) &&
+                IsQqDirectoryWhitelisted(path) &&
                 (deleted ? !IsWatchableImagePath(path) : Directory.Exists(path)))
             {
                 string normRoot = TrimDirectoryEnd(watcher.Path);
@@ -273,6 +372,7 @@ namespace TiefseeFilterApp
 #if MACOS
             if (IsAppleDouble(Path.GetFileName(fullPath))) return false;
 #endif
+            if (!IsQqFilePathWhitelisted(fullPath)) return false;
             string ext = Path.GetExtension(fullPath);
             return !string.IsNullOrEmpty(ext) && ImageExts.Contains(ext);
         }
@@ -289,16 +389,25 @@ namespace TiefseeFilterApp
 
         private static bool HasPendingWatchWork()
         {
-            if (!_pendingImages.IsEmpty || !_pendingDeletes.IsEmpty || !_watcherOverflows.IsEmpty) return true;
-            List<string> roots; bool scanning;
+            if (!_pendingImages.IsEmpty || !_pendingDeletes.IsEmpty || !_watcherOverflows.IsEmpty || !_pendingNewSubRoots.IsEmpty) return true;
+            List<string> roots; bool scanning; bool recursiveNow;
             lock (_stateLock)
             {
                 scanning = _scanning;
+                recursiveNow = _currentRecursive;
                 roots = _currentRoots.Count > 0
                     ? new List<string>(_currentRoots)
                     : (string.IsNullOrEmpty(_currentFolder) ? new List<string>() : new List<string> { _currentFolder });
             }
             if (scanning || roots.Count == 0) return false;
+#if MACOS
+            if (recursiveNow && DateTime.UtcNow >= _nextNtDataProbeUtc)
+            {
+                _nextNtDataProbeUtc = DateTime.UtcNow.AddSeconds(1.0);
+                ProbeTrackedNtDataNewSubRoots(roots);
+                if (!_pendingNewSubRoots.IsEmpty) return true;
+            }
+#endif
             foreach (string root in roots)
             {
                 if (string.IsNullOrEmpty(root) || !Path.IsPathRooted(root)) continue;
@@ -397,6 +506,58 @@ namespace TiefseeFilterApp
                 enableStealth = _currentStealth; fastAlpha = _currentFastAlpha; dedupe = _currentDedupe; recursive = _currentRecursive; aiOnly = _currentAiOnly;
             }
             if (isScanningNow || (!immediate && isReconcilingNow) || roots.Count == 0) return;
+
+#if MACOS
+            if (recursive)
+            {
+                ProbeTrackedNtDataNewSubRoots(roots);
+                if (!_pendingNewSubRoots.IsEmpty)
+                {
+                    var adopted = new List<string>();
+                    foreach (string cand in _pendingNewSubRoots.Keys.ToList())
+                    {
+                        byte ignored;
+                        if (!_pendingNewSubRoots.TryRemove(cand, out ignored)) continue;
+                        string nr = NormDir(cand);
+                        if (nr.Length == 0 || roots.Contains(nr, PathComparer) || !Directory.Exists(nr)) continue;
+                        string subDenial;
+                        if (!CanReadDirectory(nr, out subDenial))
+                        {
+                            HandleWatchPermissionDenied(nr, subDenial);
+                            continue;
+                        }
+                        adopted.Add(nr);
+                    }
+                    if (adopted.Count > 0)
+                    {
+                        lock (_stateLock)
+                        {
+                            if (_scanning || activeToken != _scanToken) return;
+                            foreach (string nr in adopted)
+                            {
+                                if (!_currentRoots.Contains(nr, PathComparer)) _currentRoots.Add(nr);
+                                if (!roots.Contains(nr, PathComparer)) roots.Add(nr);
+                                var desc = ResolveAccountDescriptorForRoot(nr);
+                                if (desc != null && !string.IsNullOrEmpty(desc.Id) && !_currentAccounts.Any(a => string.Equals(a.Root, desc.Root, PathComparison)))
+                                    _currentAccounts.Add(desc);
+                            }
+                            accounts = new List<AccountDescriptor>(_currentAccounts);
+                            if (_config.last_roots != null && (_config.last_roots.Count > 0 || !string.IsNullOrEmpty(_currentLibraryKind)))
+                                _config.last_roots = new List<string>(_currentRoots);
+                            _dataVersion++;
+                        }
+                        SqliteMarkRootsScannedMac(adopted);
+                        foreach (string nr in adopted)
+                        {
+                            if (_config.auto_watch_images)
+                                lock (_watcherLock) { StartRootWatcherLocked(nr, recursive); }
+                            _watcherOverflows[TrimDirectoryEnd(nr)] = 1;
+                        }
+                        LogInfo("发现并接入新的 QQ 子目录：" + string.Join(", ", adopted.ToArray()));
+                    }
+                }
+            }
+#endif
 
             var readableRoots = new List<string>();
             bool anyActiveDenied = false;
