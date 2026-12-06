@@ -326,7 +326,7 @@ internal static partial class Program
                 if (TryGetPrimarySourceForRecordLocked(it.Rep.QqMediaKey, it.Rep.ContentMd5, it.Rep.Size, it.Rep.Path, out Sighting s))
                 {
                     effQq = s.Qq.ToString(CultureInfo.InvariantCulture);
-                    chatTime = TryGetEarliestChatTimeTicksForRecordLocked(it.Rep.QqMediaKey, it.Rep.ContentMd5, it.Rep.Size, it.Rep.Path);
+                    chatTime = PrimarySightingChatTimeTicks(s);
                 }
                 it.EffectiveSenderQq = effQq;
                 it.RepChatTime = chatTime;
@@ -827,8 +827,7 @@ internal static partial class Program
             r.group_id = s.Group;
             r.source_kind = s.Kind.ToString();
             r.sender_name = DisplayNameLocked(s.Qq, s.Group);
-            long ct = TryGetEarliestChatTimeTicksForRecordLocked(r.md5, r.content_md5, r.size, r.path);
-            if (ct > 0) r.chat_time = ct;
+            r.chat_time = PrimarySightingChatTimeTicks(s);
         }
         else
         {
@@ -836,7 +835,9 @@ internal static partial class Program
             bool hasQq = long.TryParse(r.sender_qq, out long q);
             r.source_kind = hasQq ? "legacy" : "";
             r.sender_name = hasQq ? DisplayNameLocked(q, 0) : "";
+            r.chat_time = 0;
         }
+        r.display_time = ResolveDisplayTime(r);
     }
 
     private static ImageRecord GetLibraryRecordByIdMac(int id)
@@ -1910,6 +1911,7 @@ internal static partial class Program
             { "origin_tag", r.origin_tag }, { "prompt", promptPreview ?? "" }, { "prompt_len", promptLen },
             { "mtime", r.mtime.ToString() }, { "file_mtime", r.mtime.ToString() }, { "display_time", displayTicks.ToString() }, { "size", r.size },
             { "date", new DateTime(safeDisplayTicks, DateTimeKind.Utc).ToLocalTime().ToString("yyyy-MM-dd HH:mm") },
+            { "time_source", TimeSourceOf(r) },
             { "starred", IsRecordStarred(r, starSnap) }
         };
         if (r.source == "none" && IsTomatoRecord(r)) d["tomato"] = true;
@@ -2804,7 +2806,7 @@ internal static partial class Program
                        li.sender_qq, li.display_time, li.rep_chat_time, f.display_hint, li.rep_mtime, f.root_kind
                 FROM library_image li
                 JOIN file f ON f.file_id = li.rep_file_id
-                WHERE li.library_key = ?1 AND (li.qq_media_key != '' OR li.content_md5 != '' OR f.root_kind IN ('file', 'dataline') OR (?2 = 1 AND li.sender_qq != ''));"))
+                WHERE li.library_key = ?1 AND (li.qq_media_key != '' OR li.content_md5 != '' OR f.root_kind IN ('file', 'dataline') OR (?2 = 1 AND (li.sender_qq != '' OR li.rep_chat_time > 0)));"))
             {
                 SqliteNative.BindText(stmt.Stmt, 1, libKey);
                 SqliteNative.BindInt(stmt.Stmt, 2, allowClearMissing ? 1 : 0);
@@ -2855,7 +2857,7 @@ internal static partial class Program
                     if (TryGetPrimarySourceForRecordLocked(c.QqMediaKey, c.ContentMd5, c.RepSize, c.RepPath, out Sighting s))
                     {
                         string newQq = s.Qq.ToString(CultureInfo.InvariantCulture);
-                        long newChat = TryGetEarliestChatTimeTicksForRecordLocked(c.QqMediaKey, c.ContentMd5, c.RepSize, c.RepPath);
+                        long newChat = PrimarySightingChatTimeTicks(s);
                         long newDisplay = IsValidChatTimeTicks(newChat) ? newChat : (c.DisplayHint > 0 ? c.DisplayHint : c.Mtime);
                         if (newQq != c.OldSender || newDisplay != c.OldDisplay || newChat != c.OldChat || cmd5Added)
                             updates.Add((c.Id, c.RepFileId, newQq, newDisplay, newChat, c.ContentMd5));

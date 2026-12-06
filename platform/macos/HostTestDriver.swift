@@ -170,7 +170,8 @@ final class HostTestDriver {
             window?.performClose(nil)
             reply(id)
         case "focus":
-            NSApp.activate()
+            NSRunningApplication.current.activate(options: [.activateAllWindows])
+            window?.orderFrontRegardless()
             window?.makeKeyAndOrderFront(nil)
             reply(id)
         case "status":

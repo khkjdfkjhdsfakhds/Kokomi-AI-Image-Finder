@@ -2,7 +2,25 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { withChrome } from './chrome.mjs';
 
-const [url, home, secondLibrary, dropped] = process.argv.slice(2);
+const args = process.argv.slice(2);
+if (args[0] === '--release') {
+  const [url, home, expectedCountText] = args.slice(1);
+  const expectedCount = Number(expectedCountText || 0);
+  await withChrome(join(home, 'chrome-release'), async ({ send, evaluate, wait, click }) => {
+    await send('Page.navigate', { url });
+    await wait('document.body?.dataset?.platform === "macos"', 'macOS UI initialization');
+    await wait('!isScanning && document.querySelectorAll("#grid .card").length >= ' + expectedCount, 'release grid cards');
+    await wait('Array.from(document.querySelectorAll("#grid .thumb-box img")).every(img => img.complete && img.naturalWidth > 0)', 'release thumbnails');
+    await click('#grid .card[data-id]');
+    await wait('!!selectedItem && document.querySelector("#sideImg")?.complete && document.querySelector("#sideImg")?.naturalWidth > 0', 'release side image');
+    const meta = await evaluate('document.querySelector("#sideMeta")?.textContent || ""');
+    assert.ok(meta.includes('生成工具：'), `expected populated sideMeta in release mode: ${meta}`);
+    console.log('PASS packaged Chrome release smoke render, thumbnails, and side panel');
+  });
+  process.exit(0);
+}
+
+const [url, home, secondLibrary, dropped] = args;
 await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) => {
   const key = async (key, code, windowsVirtualKeyCode) => {
     for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key, code, windowsVirtualKeyCode });

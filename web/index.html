@@ -3109,7 +3109,17 @@ function renderSideMeta(it) {
     if (accList) lines.push(`账号：${accList}`);
   }
   if (it.sender_qq) lines.push(`${it.drop ? '图库里也有这张图，发送者' : '发送者'}：${qqName ? qqName + ' ' : ''}（${it.sender_qq}）${it.group_name ? ' · ' + it.group_name : ''}`);
-  lines.push(`时间：${it.date || ''}　·　${fmtBytes(it.size || 0)}` + (it._dims ? `　·　${it._dims}` : ''));
+  let timeLabel = '时间', timeHint = '';
+  if (it.time_source === 'chat') {
+    timeLabel = '发送时间';
+  } else if (it.time_source === 'qq_month') {
+    timeLabel = '估算时间';
+    timeHint = '（按 QQ 月份目录估算）';
+  } else if (it.time_source === 'mtime') {
+    timeLabel = '估算时间';
+    timeHint = '（按文件修改时间估算）';
+  }
+  lines.push(`${timeLabel}：${it.date || ''}${timeHint}　·　${fmtBytes(it.size || 0)}` + (it._dims ? `　·　${it._dims}` : ''));
   if (!it.drop) lines.push(`路径：${it.path}`);
   $('sideMeta').textContent = lines.join('\n');
 }
@@ -3741,7 +3751,8 @@ async function loadSources(it) {
   const p = d.primary, kindText = { d: '首发', f: '转发原作者', q: '被引原发者' }[p.kind] || '发送者';
   // 数据放 data- 属性，点击时再读（以前把 QQ 号拼进 onclick 字符串，写法脆弱，审查 F14）
   const person = (qq, name) => `<a class='src-person' title='按此人筛选（QQ ${esc(qq)}）' data-qq='${esc(qq)}' onclick='filterByQq(this.dataset.qq)'>${esc(name || ('QQ ' + qq))}</a>`;
-  let h = `<div class='src-line'><span class='src-k'>${kindText}</span>${person(p.qq, p.name)} <span class='dim'>(${esc(p.qq)})</span> · ${esc(p.group)} · ${esc(p.time)}</div>`;
+  const timeText = p.time ? esc(p.time) : '时间未知';
+  let h = `<div class='src-line'><span class='src-k'>${kindText}</span>${person(p.qq, p.name)} <span class='dim'>(${esc(p.qq)})</span> · ${esc(p.group)} · ${timeText}</div>`;
   if (d.groups.length > 1 || (d.groups[0] && d.groups[0].count > 1))
     h += `<div class='src-line'><span class='src-k'>出现在</span>${d.groups.map(g => `<a class='src-group' title='按此群筛选' data-g='${esc(g.id)}' onclick='filterByGroup(this.dataset.g)'>${esc(g.name)}</a> ×${g.count}`).join('、')}</div>`;
   const others = d.senders.filter(s => s.qq !== p.qq);

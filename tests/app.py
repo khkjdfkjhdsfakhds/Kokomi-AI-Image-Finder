@@ -9,9 +9,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from urllib.request import urlopen
 import uuid
 
+from PIL import Image
+
 from host import fixture_command, request, wait_for
+from images import picture, scan, scramble_square, stealth
 from library import make_libraries, png
 from qq import qq_pic
 
@@ -71,7 +75,7 @@ class SignedHost:
             config.write_text(json.dumps({"auto_check_update": False, "auto_sync_qce": False}))
         self.launchers = []
 
-    def launch(self, *, data=None, background=False, observe=True):
+    def launch(self, *, data=None, background=False, observe=True, env=None):
         args = ["--dev", f"--data-dir={data or self.data}", "--port=0"]
         if observe:
             args.append("--host-test")
@@ -79,6 +83,8 @@ class SignedHost:
             args.append("--no-browser")
         evidence = os.environ.get("KOKOMI_API_EVIDENCE")
         env_args = ["--env", f"KOKOMI_API_EVIDENCE={evidence}"] if evidence else []
+        for k, v in (env or {}).items():
+            env_args.extend(["--env", f"{k}={v}"])
         launcher = subprocess.Popen(
             ["/usr/bin/open", "-n", "-g", "-W", "--env", f"HOME={self.home}", *env_args, "--env",
              "KOKOMI_DESKTOP_BACKGROUND=1", str(self.app), "--args", *args],
@@ -195,6 +201,9 @@ def check_keyboard(host):
     # The launcher stays in the background. This opt-in exercise focuses only the fixture
     # window because WebKit edits text through the active AppKit responder chain.
     host.control("focus")
+    if not host.control("state")["active"]:
+        subprocess.run(["/usr/bin/open", str(host.app)], check=True, timeout=10)
+        host.control("focus")
     wait_for(lambda: host.control("state")["active"])
     assert host.javascript("""
         const field = document.querySelector('#folderInput');
@@ -227,11 +236,57 @@ def test(app, *, window_only=False, release=False, keyboard=False):
         app = isolated_bundle(app, home, plist)
         data = home / "state"
         if release:
-            with packaged(app, home, data, plist, background=True) as (host, launcher):
-                assert not (data / "host-test").exists()
-                signal_fixture(host.pid, host.executable, data, signal.SIGTERM)
-                host.exited(launcher)
-            print("PASS signed release background launch has no test control and shuts down cleanly")
+            first, _, _ = make_libraries(home)
+            alpha = stealth(picture(), True)
+            scramble_square(alpha).save(first / "混淆.png", compress_level=0)
+            board = "com.kokomi.release." + uuid.uuid4().hex
+            readback = home / "read-pasteboard"
+            subprocess.run(["swiftc", "-O", str(Path(__file__).with_name("PasteboardRead.swift")),
+                            "-o", str(readback)], timeout=45, check=True)
+            try:
+                with packaged(app, home, data, plist, background=True, env={"KOKOMI_PASTEBOARD_NAME": board}) as (host, launcher):
+                    assert not (data / "host-test").exists(), "Release bundle must not compile HostTestDriver"
+                    with urlopen(host.url + "/", timeout=5) as resp:
+                        assert resp.status == 200
+                        html = resp.read().decode("utf-8", errors="replace")
+                    assert "id='grid'" in html and "id='sideImg'" in html
+
+                    records = scan(host.url, first, ai_only=False)
+                    assert len(records) == 6, records
+                    tomato_id = records["混淆.png"]["id"]
+                    wait_for(lambda: tomato_id in request(host.url, "/api/tomato_flags", {"ids": [tomato_id]})["ids"])
+                    q_res = request(host.url, "/api/query", {"source": "all", "page_size": 20})
+                    assert q_res["total"] == 6 and len(q_res["items"]) == 6, q_res
+                    target = records["角色.png"]
+                    thumb = request(host.url, f"/api/thumb?id={target['id']}")
+                    assert isinstance(thumb, (bytes, bytearray)) and len(thumb) > 64
+
+                    copied = request(host.url, "/api/copy_image", {"id": target["id"]})
+                    assert copied.get("ok") and copied.get("with_bitmap"), copied
+                    out_png = home / "release-read.png"
+                    pb_info = json.loads(subprocess.check_output([str(readback), board, str(out_png)], timeout=5))
+                    assert Path(pb_info["path"]).name == "角色.png", pb_info
+                    assert {"public.file-url", "public.png"} <= set(pb_info["types"].split(",")), pb_info
+                    assert Image.open(out_png).convert("RGB").tobytes() == picture().tobytes()
+
+                    if os.environ.get("KOKOMI_SKIP_BROWSER") != "1":
+                        subprocess.run(["node", str(Path(__file__).with_name("app-browser.mjs")),
+                                        "--release", host.url, str(home), "6"], check=True, timeout=60)
+
+                    signal_fixture(host.pid, host.executable, data, signal.SIGTERM)
+                    host.exited(launcher)
+                    assert not fixture_pids(host.executable, data)
+                    assert not fixture_pids(host.backend, data)
+
+                log_text = (data / "运行日志.log").read_text(encoding="utf-8-sig")
+                err_lines = [ln for ln in log_text.splitlines() if "[ERROR]" in ln]
+                assert not err_lines, "\n".join(err_lines)
+                assert not list(app.rglob("tiefsee_filter_config.json"))
+                assert not list(app.rglob("tiefsee_filter_cache.sqlite"))
+                assert not list(app.rglob("instance.lock"))
+            finally:
+                subprocess.run([str(readback), board, "--release"], timeout=5, check=False)
+            print("PASS signed release bundle (no test hooks), HTTP/HTML render, scan/thumb, native pasteboard, Chrome smoke, zero errors, and clean exit")
             return
 
         first, second, _ = make_libraries(home)

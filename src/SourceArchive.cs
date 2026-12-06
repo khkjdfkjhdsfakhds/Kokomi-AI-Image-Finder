@@ -1435,23 +1435,18 @@ namespace TiefseeFilterApp
             return matched;
         }
 
-        private static long TryGetEarliestChatTimeTicksLocked(string md5)
+        private static long PrimarySightingChatTimeTicks(Sighting s)
         {
-            return TryGetEarliestChatTimeTicksForRecordLocked(md5, "", 0, "");
+            long sec = NormalizeChatUnixTime(s.Time);
+            if (!IsValidChatUnixTime(sec)) return 0;
+            return new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(sec).Ticks;
         }
 
-        private static long TryGetEarliestChatTimeTicksForRecordLocked(string qqMediaKey, string contentMd5, long fileSize, string filePath)
+        private static long TryGetPrimaryChatTimeTicksForRecordLocked(string qqMediaKey, string contentMd5, long fileSize, string filePath)
         {
-            var list = GetMatchingSightingsForRecordLocked(qqMediaKey, contentMd5, fileSize, filePath);
-            if (list == null || list.Count == 0) return 0;
-            long earliestSec = long.MaxValue;
-            for (int i = 0; i < list.Count; i++)
-            {
-                long sec = NormalizeChatUnixTime(list[i].Time);
-                if (IsValidChatUnixTime(sec) && sec < earliestSec) earliestSec = sec;
-            }
-            if (earliestSec == long.MaxValue) return 0;
-            return DateTimeOffset.FromUnixTimeSeconds(earliestSec).UtcTicks;
+            Sighting s;
+            if (!TryGetPrimarySourceForRecordLocked(qqMediaKey, contentMd5, fileSize, filePath, out s)) return 0;
+            return PrimarySightingChatTimeTicks(s);
         }
 
         private static bool TryGetPrimarySourceLocked(string md5, out Sighting primary)
@@ -1533,6 +1528,7 @@ namespace TiefseeFilterApp
                         r.group_id = s.Group;
                         r.source_kind = s.Kind.ToString();
                         r.sender_name = DisplayNameLocked(s.Qq, s.Group);
+                        r.chat_time = PrimarySightingChatTimeTicks(s);
                     }
                     else
                     {
@@ -1541,8 +1537,8 @@ namespace TiefseeFilterApp
                         bool hasQq = long.TryParse(r.sender_qq, out q);
                         r.source_kind = hasQq ? "legacy" : "";
                         r.sender_name = hasQq ? DisplayNameLocked(q, 0) : "";
+                        r.chat_time = 0;
                     }
-                    r.chat_time = TryGetEarliestChatTimeTicksForRecordLocked(r.md5, r.content_md5, r.size, r.path);
                     r.display_time = ResolveDisplayTime(r);
                 }
             }
@@ -1707,7 +1703,7 @@ namespace TiefseeFilterApp
                     };
                 }
                 Sighting pri; TryGetPrimarySourceForRecordLocked(qmk, cmd5, rec.size, rec.path, out pri);
-                Func<long, string> ts = t => { long sec = NormalizeChatUnixTime(t); return IsValidChatUnixTime(sec) ? DateTimeOffset.FromUnixTimeSeconds(sec).ToLocalTime().ToString("yyyy-MM-dd HH:mm") : ""; };
+                Func<long, string> ts = t => { long sec = NormalizeChatUnixTime(t); return IsValidChatUnixTime(sec) ? new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(sec).ToLocalTime().ToString("yyyy-MM-dd HH:mm") : ""; };
                 var groups = list.GroupBy(s => s.Group).Select(g => (object)new Dictionary<string, object> { { "id", g.Key.ToString(CultureInfo.InvariantCulture) }, { "name", GroupNameLocked(g.Key) }, { "count", g.Count() } }).ToList();
                 var senders = list.Where(s => s.Kind != 'q').GroupBy(s => s.Qq).OrderBy(g => g.Min(s => { long nt = NormalizeChatUnixTime(s.Time); return IsValidChatUnixTime(nt) ? nt : long.MaxValue; }))
                     .Select(g => (object)new Dictionary<string, object> { { "qq", g.Key.ToString(CultureInfo.InvariantCulture) }, { "name", DisplayNameLocked(g.Key, g.First().Group) }, { "count", g.Count() }, { "first", ts(g.Min(s => { long nt = NormalizeChatUnixTime(s.Time); return IsValidChatUnixTime(nt) ? nt : long.MaxValue; })) } }).ToList();

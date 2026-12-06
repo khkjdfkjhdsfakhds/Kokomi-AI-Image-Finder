@@ -296,7 +296,7 @@ namespace TiefseeFilterApp
         }
 
 #if !MACOS
-        private static bool IsQcePortOpen(int timeoutMs) => IsTcpPortOpen(QcePort, timeoutMs);
+        private static bool IsQcePortOpen(int timeoutMs) { return IsTcpPortOpen(QcePort, timeoutMs); }
 #endif
         private static bool TryProbeQceAccount(int timeoutMs, out bool online, out string selfUin, out string selfNick)
         {
@@ -2210,8 +2210,9 @@ namespace TiefseeFilterApp
                     tr = QceApiCall("GET", "/api/tasks/" + Uri.EscapeDataString(taskId), null, 15000);
                     pollErrors = 0;
                 }
-                catch (Exception ex) when (ex is IOException || ex is WebException)
+                catch (Exception ex)
                 {
+                    if (!(ex is IOException || ex is WebException)) throw;
                     pollErrors++;
                     if (pollErrors <= 4 && !job.Cancel)
                     {

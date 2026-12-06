@@ -375,6 +375,91 @@ def test_t5_live_appear_during_reconcile(binary):
         print("PASS Slice 4 headless Chrome live Page 1 auto-appear and Page 2 notice bar during active reconcile")
 
 
+def test_t9_timeline_ui(binary):
+    if os.environ.get("KOKOMI_SKIP_BROWSER") == "1":
+        print("SKIP Ticket 09 timeline Chrome UI check (no local Chromium executable)")
+        return
+    from datetime import datetime
+    import time
+    with tempfile.TemporaryDirectory(prefix="kokomi-t9-ui-") as temp:
+        home = Path(temp).resolve()
+        qq_base = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ"
+        pic = qq_base / "nt_qq_t9ui001/nt_data/Pic"
+        (pic / "2026-11/Ori").mkdir(parents=True)
+
+        m_chat = "e1000000000000000000000000000001"
+        m_qqmonth = "e1000000000000000000000000000002"
+        m_mtime = "e1000000000000000000000000000003"
+        m_q0 = "e1000000000000000000000000000004"
+
+        for m in (m_chat, m_qqmonth, m_mtime, m_q0):
+            png(pic / "2026-11/Ori" / f"{m}.png", {"Software": "NovelAI", "Description": f"ui-{m}"})
+
+        ts_dec = datetime(2026, 12, 1, 9, 30, 0).timestamp()
+        ts_nov15 = datetime(2026, 11, 15, 12, 20, 0).timestamp()
+        os.utime(pic / "2026-11/Ori" / f"{m_chat}.png", (ts_dec, ts_dec))
+        os.utime(pic / "2026-11/Ori" / f"{m_qqmonth}.png", (ts_dec, ts_dec))
+        os.utime(pic / "2026-11/Ori" / f"{m_mtime}.png", (ts_nov15, ts_nov15))
+        os.utime(pic / "2026-11/Ori" / f"{m_q0}.png", (ts_dec, ts_dec))
+
+        exports = home / "exports"
+        exports.mkdir()
+        ts_q_early = int(datetime(2025, 5, 1, 10, 0, 0).timestamp())
+        ts_d_late = int(datetime(2026, 11, 10, 12, 34, 0).timestamp())
+        ts_reply_later = int(datetime(2026, 12, 5, 15, 0, 0).timestamp())
+
+        e1 = exports / "group_UiOne_910201_20261112_100000.json"
+        e1.write_text(json.dumps({
+            "chatInfo": {"type": "group", "peerUid": "910201", "name": "UiGroupOne"},
+            "messages": [
+                {
+                    "id": "u-q1", "timestamp": ts_reply_later,
+                    "sender": {"uin": "910002", "nickname": "Quoter"},
+                    "content": {"elements": [{"type": "reply", "data": {
+                        "senderUin": "910001", "senderName": "QuotedUser", "timestamp": ts_q_early,
+                        "previewElements": [{"type": "image", "data": {"md5": m_chat, "filename": f"{m_chat}.png"}}],
+                    }}]},
+                },
+                {
+                    "id": "u-q0", "timestamp": ts_reply_later,
+                    "sender": {"uin": "910002", "nickname": "Quoter"},
+                    "content": {"elements": [{"type": "reply", "data": {
+                        "senderUin": "910001", "senderName": "ZeroOrigUser", "timestamp": 0,
+                        "previewElements": [{"type": "image", "data": {"md5": m_q0, "filename": f"{m_q0}.png"}}],
+                    }}]},
+                },
+            ],
+        }), encoding="utf-8")
+        e2 = exports / "group_UiTwo_910202_20261112_110000.json"
+        e2.write_text(json.dumps({
+            "chatInfo": {"type": "group", "peerUid": "910202", "name": "UiGroupTwo"},
+            "messages": [{
+                "id": "u-d2", "timestamp": ts_d_late,
+                "sender": {"uin": "910004", "nickname": "DirectUser"},
+                "content": {"elements": [{"type": "image", "data": {"md5": m_chat, "filename": f"{m_chat}.png"}}]},
+            }],
+        }), encoding="utf-8")
+        old_ts = time.time() - 10
+        os.utime(e1, (old_ts, old_ts))
+        os.utime(e2, (old_ts, old_ts))
+
+        data = home / "state"
+        data.mkdir()
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "qce_export_dir": str(exports),
+            "ai_only": False, "last_folder": str(pic), "last_library_kind": "qq_single", "last_recursive": True,
+        }))
+
+        with backend(binary, home, data) as (_, url, _):
+            assert request(url, "/api/sync_qce_now", {}).get("files") == 2
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and st.get("folder") and not st["scanning"])
+            subprocess.run(
+                ["node", str(Path(__file__).with_name("library-browser.mjs")),
+                 url, str(home), "--t9-timeline-ui", m_chat, m_qqmonth, m_mtime, m_q0],
+                timeout=60, check=True,
+            )
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     if sys.argv[2:] == ["--qq-privacy"]:
@@ -389,6 +474,8 @@ if __name__ == "__main__":
         test_t4_multi_qq_ui(binary)
     elif sys.argv[2:] == ["--t5-slice4"]:
         test_t5_live_appear_during_reconcile(binary)
+    elif sys.argv[2:] == ["--t9-timeline-ui"]:
+        test_t9_timeline_ui(binary)
     else:
         if os.environ.get("KOKOMI_SKIP_BROWSER") != "1":
             test_qq_privacy(binary)
@@ -398,4 +485,5 @@ if __name__ == "__main__":
             test_option_a_ui(binary)
             test_t4_multi_qq_ui(binary)
             test_t5_live_appear_during_reconcile(binary)
+            test_t9_timeline_ui(binary)
         test(binary)

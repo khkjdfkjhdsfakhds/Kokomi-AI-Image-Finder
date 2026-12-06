@@ -222,7 +222,9 @@ def test(binary):
             (data / "qq_map.json").write_text(json.dumps({"qq_like": "912345001"}), encoding="utf-8")
             t_recs = scan(url, timeline_lib)
             assert t_recs["normal.png"]["date"].startswith("2026-09-12"), t_recs["normal.png"]
-            assert t_recs["qq_like.png"]["date"].startswith("2024-08-12"), t_recs["qq_like.png"]
+            assert t_recs["normal.png"]["time_source"] == "mtime", t_recs["normal.png"]
+            assert t_recs["qq_like.png"]["date"] == "2024-08-31 23:59", t_recs["qq_like.png"]
+            assert t_recs["qq_like.png"]["time_source"] == "qq_month", t_recs["qq_like.png"]
             assert set(query(url, date_from="2024-08-01", date_to="2024-08-31")) == {"qq_like.png"}
             assert set(query(url, date_from="2026-09-01", date_to="2026-09-30")) == {"normal.png"}
 
@@ -1462,6 +1464,170 @@ def test_12digit_and_all_appearances_sender_fav_consistency(binary):
         print("PASS Slice 3 12-digit QQ/group IDs, all-appearances sender filter ('d'/'f' vs 'q'), fav_counts == fav_only == qq, and log redaction")
 
 
+def test_timeline_cross_month_and_primary_alignment(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-t9-timeline-") as tmp:
+        home = Path(tmp).resolve()
+        qq_base = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ"
+        pic = qq_base / "nt_qq_t9timeline001/nt_data/Pic"
+        (pic / "2026-11/Ori").mkdir(parents=True)
+        (pic / "2024-02/Ori").mkdir(parents=True)
+        normal_sub = home / "普通目录/2026-11"
+        normal_sub.mkdir(parents=True)
+
+        md5_after = "d1000000000000000000000000000001"
+        md5_before = "d1000000000000000000000000000002"
+        md5_leap = "d1000000000000000000000000000003"
+        md5_in_month = "d1000000000000000000000000000004"
+        md5_quote_zero = "d1000000000000000000000000000005"
+        md5_primary_align = "d1000000000000000000000000000006"
+
+        p_after = pic / "2026-11/Ori" / f"{md5_after}.png"
+        p_before = pic / "2026-11/Ori" / f"{md5_before}.png"
+        p_leap = pic / "2024-02/Ori" / f"{md5_leap}.png"
+        p_in_month = pic / "2026-11/Ori" / f"{md5_in_month}.png"
+        p_quote_zero = pic / "2026-11/Ori" / f"{md5_quote_zero}.png"
+        p_primary = pic / "2026-11/Ori" / f"{md5_primary_align}.png"
+        p_normal = normal_sub / "normal_folder.png"
+
+        for p, desc in (
+            (p_after, "after"), (p_before, "before"), (p_leap, "leap"),
+            (p_in_month, "in_month"), (p_quote_zero, "quote_zero"), (p_primary, "primary_align"),
+            (p_normal, "normal_folder"),
+        ):
+            png(p, {"Software": "NovelAI", "Description": desc})
+
+        ts_dec = datetime(2026, 12, 1, 9, 30, 0).timestamp()
+        ts_oct = datetime(2026, 10, 28, 14, 0, 0).timestamp()
+        ts_mar24 = datetime(2024, 3, 2, 10, 0, 0).timestamp()
+        ts_nov15 = datetime(2026, 11, 15, 12, 20, 0).timestamp()
+        os.utime(p_after, (ts_dec, ts_dec))
+        os.utime(p_before, (ts_oct, ts_oct))
+        os.utime(p_leap, (ts_mar24, ts_mar24))
+        os.utime(p_in_month, (ts_nov15, ts_nov15))
+        os.utime(p_quote_zero, (ts_dec, ts_dec))
+        os.utime(p_primary, (ts_dec, ts_dec))
+        os.utime(p_normal, (ts_dec, ts_dec))
+
+        exports = home / "exports"
+        exports.mkdir()
+        ts_reply_later = int(datetime(2026, 12, 5, 15, 0, 0).timestamp())
+        ts_q_early = int(datetime(2025, 5, 1, 10, 0, 0).timestamp())
+        ts_d_late = int(datetime(2026, 11, 10, 12, 34, 0).timestamp())
+
+        # Export 1 (Group 910101): quote-only with missing origTime (0), and 'q' on 2025-05-01 for md5_primary_align
+        exp1 = exports / "group_TimelineOne_910101_20261112_100000.json"
+        exp1.write_text(json.dumps({
+            "chatInfo": {"type": "group", "peerUid": "910101", "name": "TimelineGroup1"},
+            "messages": [
+                {
+                    "id": "m-q0", "timestamp": ts_reply_later,
+                    "sender": {"uin": "910002", "nickname": "Replier"},
+                    "content": {"elements": [{"type": "reply", "data": {
+                        "senderUin": "910001", "senderName": "OrigAuthor", "timestamp": 0,
+                        "previewElements": [{"type": "image", "data": {"md5": md5_quote_zero, "filename": f"{md5_quote_zero}.png"}}],
+                    }}]},
+                },
+                {
+                    "id": "m-q1", "timestamp": ts_reply_later,
+                    "sender": {"uin": "910003", "nickname": "Quoter"},
+                    "content": {"elements": [{"type": "reply", "data": {
+                        "senderUin": "910001", "senderName": "QuotedSender", "timestamp": ts_q_early,
+                        "previewElements": [{"type": "image", "data": {"md5": md5_primary_align, "filename": f"{md5_primary_align}.png"}}],
+                    }}]},
+                },
+            ],
+        }), encoding="utf-8")
+        old_exp_ts = time.time() - 10
+        os.utime(exp1, (old_exp_ts, old_exp_ts))
+
+        data = home / "state"
+        data.mkdir()
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "qce_export_dir": str(exports),
+        }))
+
+        with backend(binary, home, data) as (_, url, _):
+            # Verify non-QQ folder stays mtime
+            n_recs = scan(url, normal_sub, ai_only=False, dedupe=False)
+            n_it = n_recs["normal_folder.png"]
+            assert n_it["date"] == "2026-12-01 09:30", n_it
+            assert n_it["time_source"] == "mtime", n_it
+
+            # Sync Export 1, then scan QQ Pic root
+            assert request(url, "/api/sync_qce_now", {}).get("files") == 1
+            recs = scan(url, pic, ai_only=False, dedupe=False)
+
+            it_after = recs[f"{md5_after}.png"]
+            assert it_after["date"] == "2026-11-30 23:59", it_after
+            assert it_after["time_source"] == "qq_month", it_after
+
+            it_before = recs[f"{md5_before}.png"]
+            assert it_before["date"] == "2026-11-01 00:00", it_before
+            assert it_before["time_source"] == "qq_month", it_before
+
+            it_leap = recs[f"{md5_leap}.png"]
+            assert it_leap["date"] == "2024-02-29 23:59", it_leap
+            assert it_leap["time_source"] == "qq_month", it_leap
+
+            it_in = recs[f"{md5_in_month}.png"]
+            assert it_in["date"] == "2026-11-15 12:20", it_in
+            assert it_in["time_source"] == "mtime", it_in
+
+            it_q0 = recs[f"{md5_quote_zero}.png"]
+            assert it_q0["date"] == "2026-11-30 23:59", it_q0
+            assert it_q0["time_source"] == "qq_month", it_q0
+            src_q0 = request(url, f"/api/image_sources?id={it_q0['id']}")
+            assert src_q0["found"] and src_q0["primary"]["kind"] == "q" and src_q0["primary"]["time"] == "", src_q0
+
+            it_p1 = recs[f"{md5_primary_align}.png"]
+            assert it_p1["date"] == "2025-05-01 10:00", it_p1
+            assert it_p1["time_source"] == "chat", it_p1
+
+            # Import Group 2 (910102) with later direct send ('d' at 2026-11-10 12:34) -> 'd' wins primary!
+            exp2 = exports / "group_TimelineTwo_910102_20261112_110000.json"
+            exp2.write_text(json.dumps({
+                "chatInfo": {"type": "group", "peerUid": "910102", "name": "TimelineGroup2"},
+                "messages": [{
+                    "id": "m-d2", "timestamp": ts_d_late,
+                    "sender": {"uin": "910004", "nickname": "DirectSender"},
+                    "content": {"elements": [{"type": "image", "data": {"md5": md5_primary_align, "filename": f"{md5_primary_align}.png"}}]},
+                }],
+            }), encoding="utf-8")
+            os.utime(exp2, (old_exp_ts, old_exp_ts))
+            assert request(url, "/api/sync_qce_now", {}).get("files") == 1
+
+            it_p2 = query(url, source="all")[f"{md5_primary_align}.png"]
+            src_p2 = request(url, f"/api/image_sources?id={it_p2['id']}")
+            assert src_p2["found"] and src_p2["primary"]["kind"] == "d" and src_p2["primary"]["qq"] == "910004", src_p2
+            assert src_p2["primary"]["time"] == "2026-11-10 12:34", src_p2
+            assert it_p2["date"] == "2026-11-10 12:34", it_p2
+            assert it_p2["time_source"] == "chat", it_p2
+
+        # Warm SQLite reload must preserve identical aligned dates and time_source
+        with backend(binary, home, data) as (_, url, _):
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and st.get("folder") and not st["scanning"])
+            items = query(url, source="all")
+            assert items[f"{md5_after}.png"]["date"] == "2026-11-30 23:59" and items[f"{md5_after}.png"]["time_source"] == "qq_month"
+            assert items[f"{md5_before}.png"]["date"] == "2026-11-01 00:00" and items[f"{md5_before}.png"]["time_source"] == "qq_month"
+            assert items[f"{md5_leap}.png"]["date"] == "2024-02-29 23:59" and items[f"{md5_leap}.png"]["time_source"] == "qq_month"
+            assert items[f"{md5_in_month}.png"]["date"] == "2026-11-15 12:20" and items[f"{md5_in_month}.png"]["time_source"] == "mtime"
+            assert items[f"{md5_quote_zero}.png"]["date"] == "2026-11-30 23:59" and items[f"{md5_quote_zero}.png"]["time_source"] == "qq_month"
+            assert items[f"{md5_primary_align}.png"]["date"] == "2026-11-10 12:34" and items[f"{md5_primary_align}.png"]["time_source"] == "chat"
+
+        # Simulate pre-Ticket-09 SQLite cache missing t9_timeline_align_v1 with stale 2026-11-01 display_hint -> auto-migrates
+        stale_ticks = int(datetime(2026, 11, 1, 9, 30, 0).astimezone().timestamp() * 10_000_000) + 621355968000000000
+        with sqlite3.connect(data / "tiefsee_filter_cache.sqlite") as conn:
+            conn.execute("DELETE FROM cache_meta WHERE key = 't9_timeline_align_v1';")
+            conn.execute("UPDATE file SET display_hint = ? WHERE path = ?;", (stale_ticks, str(p_after)))
+            conn.execute("UPDATE library_image SET display_time = ? WHERE rep_path = ?;", (stale_ticks, str(p_after)))
+            conn.commit()
+        with backend(binary, home, data) as (_, url, _):
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and st.get("folder") and not st["scanning"])
+            upgraded = query(url, source="all")[f"{md5_after}.png"]
+            assert upgraded["date"] == "2026-11-30 23:59" and upgraded["time_source"] == "qq_month", upgraded
+    print("PASS Slice 1 cross-month QQ folder clamp, leap-year Feb, missing-origTime guard, primary-date alignment, and time_source")
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     only = sys.argv[2:]
@@ -1475,6 +1641,8 @@ if __name__ == "__main__":
         test_reconcile_subphase_profiling_and_accuracy(binary)
     elif only == ["--t6-slice3"]:
         test_12digit_and_all_appearances_sender_fav_consistency(binary)
+    elif only == ["--t9-slice1"]:
+        test_timeline_cross_month_and_primary_alignment(binary)
     elif only == ["--fix-transient"]:
         test_transient_records_respect_all_filters(binary)
     elif only == ["--fix-delete"]:
@@ -1495,3 +1663,4 @@ if __name__ == "__main__":
         test_reconcile_subphase_profiling_and_accuracy(binary)
         test_reconcile_10k_benchmark(binary)
         test_12digit_and_all_appearances_sender_fav_consistency(binary)
+        test_timeline_cross_month_and_primary_alignment(binary)

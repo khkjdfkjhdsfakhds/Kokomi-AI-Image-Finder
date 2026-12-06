@@ -508,6 +508,7 @@ internal static partial class Program
             _cacheDbInitialized = true;
             MaybeMigrateJsonlToSqliteLocked(_cacheDb);
             EnsureTicket04IdentifierHygieneLocked(_cacheDb);
+            EnsureTicket09TimelineAlignmentLocked(_cacheDb);
 
             if (!HasMetaFlagLocked(_cacheDb, "tsv_hydrated") && HasAnyFileLocked(_cacheDb) && HasAnyAnalysisTsvOnDisk())
             {
@@ -1876,6 +1877,56 @@ internal static partial class Program
                 if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
             }
         }
+
+    private static void EnsureTicket09TimelineAlignmentLocked(IntPtr db)
+    {
+        if (HasMetaFlagLocked(db, "t9_timeline_align_v1")) return;
+        SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+        bool committed = false;
+        try
+        {
+            bool hasFiles = HasAnyFileLocked(db);
+            if (hasFiles)
+            {
+                var updates = new List<(long FileId, long DisplayHint)>();
+                using (var sel = new SqliteStmtScope(db,
+                    "SELECT file_id, path, mtime, display_hint FROM file WHERE root_kind = 'pic' OR display_hint > 0;"))
+                {
+                    while (SqliteNative.Step(sel.Stmt) == SqliteNative.Row)
+                    {
+                        long fid = SqliteNative.ColumnInt64(sel.Stmt, 0);
+                        string p = SqliteNative.ColText(sel.Stmt, 1);
+                        long mtime = SqliteNative.ColumnInt64(sel.Stmt, 2);
+                        long oldDh = SqliteNative.ColumnInt64(sel.Stmt, 3);
+                        long newDh = ComputeDisplayHintMac(p, mtime);
+                        if (newDh != oldDh)
+                            updates.Add((fid, newDh));
+                    }
+                }
+                if (updates.Count > 0)
+                {
+                    using var upd = new SqliteStmtScope(db, "UPDATE file SET display_hint = ?1 WHERE file_id = ?2;");
+                    foreach (var u in updates)
+                    {
+                        SqliteNative.Reset(upd.Stmt);
+                        SqliteNative.ClearBindings(upd.Stmt);
+                        SqliteNative.BindInt64(upd.Stmt, 1, u.DisplayHint);
+                        SqliteNative.BindInt64(upd.Stmt, 2, u.FileId);
+                        SqliteNative.StepDoneOrThrow(db, upd.Stmt);
+                    }
+                }
+                SqliteNative.ExecOrThrow(db, "DELETE FROM library_image;");
+                SqliteNative.ExecOrThrow(db, "DELETE FROM cache_meta WHERE key LIKE 'proj_sources_sig:%';");
+            }
+            SetMetaTextLocked(db, "t9_timeline_align_v1", "1");
+            SqliteNative.ExecOrThrow(db, "COMMIT;");
+            committed = true;
+        }
+        finally
+        {
+            if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
+        }
+    }
 
         private static void SqlitePlanVirtualPurge(string libraryId, List<string> roots, out int projectionCount, out int underlyingFilesCount)
         {

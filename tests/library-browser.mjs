@@ -3,8 +3,8 @@ import { copyFileSync, readdirSync, unlinkSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { withChrome } from './chrome.mjs';
 
-const [url, home, scrollLibOrSlice, newImageSrc, extraArg, arg5, arg6] = process.argv.slice(2);
-const slice = (scrollLibOrSlice === '--qq-privacy' || scrollLibOrSlice === '--multi-account' || scrollLibOrSlice === '--per-library-filters' || scrollLibOrSlice === '--return-position' || scrollLibOrSlice === '--option-a-ui' || scrollLibOrSlice === '--t4-multi-ui' || scrollLibOrSlice === '--t5-slice4-p1' || scrollLibOrSlice === '--t5-slice4-p2') ? scrollLibOrSlice : '';
+const [url, home, scrollLibOrSlice, newImageSrc, extraArg, arg5, arg6, arg7] = process.argv.slice(2);
+const slice = (scrollLibOrSlice === '--qq-privacy' || scrollLibOrSlice === '--multi-account' || scrollLibOrSlice === '--per-library-filters' || scrollLibOrSlice === '--return-position' || scrollLibOrSlice === '--option-a-ui' || scrollLibOrSlice === '--t4-multi-ui' || scrollLibOrSlice === '--t5-slice4-p1' || scrollLibOrSlice === '--t5-slice4-p2' || scrollLibOrSlice === '--t9-timeline-ui') ? scrollLibOrSlice : '';
 const scrollLib = slice ? '' : scrollLibOrSlice;
 const singleFolderArg = slice === '--multi-account' ? newImageSrc : '';
 const libBArg = slice === '--per-library-filters' ? extraArg : '';
@@ -506,6 +506,43 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
     const finalIds = await evaluate('Array.from(document.querySelectorAll("#grid .card")).map(e => Number(e.dataset.id))');
     assert.deepEqual(finalIds, beforeIds, 'reconcile completion must not disrupt Page 2');
     console.log(`PASS Chrome Page 2 notice bar without disruption during active reconcile in ${elapsedMs}ms`);
+    return;
+  }
+  if (slice === '--t9-timeline-ui') {
+    const [mChat, mQqMonth, mMtime, mQ0] = [newImageSrc, extraArg, arg5, arg6];
+    await wait('currentItems.length === 4 && !isScanning && document.querySelectorAll("#grid .card").length === 4', 'Ticket 09 timeline UI grid loaded');
+    const clickByMd5 = async md5 => {
+      const id = await evaluate(`currentItems.find(it => it.name === ${JSON.stringify(md5 + '.png')})?.id`);
+      assert.ok(id > 0, `expected item for ${md5}`);
+      await click(`#grid .card[data-id="${id}"]`);
+      await wait(`selectedItem && selectedItem.id === ${id} && document.querySelector("#sideBody").dataset.itemId === ${JSON.stringify(String(id))}`, `selected ${md5}`);
+    };
+
+    await clickByMd5(mChat);
+    await wait('document.querySelector("#sideSource")?.textContent?.includes("首发")', 'sideSource loaded for chat');
+    const chatMeta = await evaluate('document.querySelector("#sideMeta").textContent');
+    const chatSrc = await evaluate('document.querySelector("#sideSource").textContent');
+    assert.match(chatMeta, /发送时间：2026-11-10 12:34/, `expected 发送时间 in sideMeta: ${chatMeta}`);
+    assert.match(chatSrc, /首发.*2026-11-10 12:34/, `expected matching 首发 date in sideSource: ${chatSrc}`);
+
+    await clickByMd5(mQqMonth);
+    const qqMeta = await evaluate('document.querySelector("#sideMeta").textContent');
+    assert.match(qqMeta, /估算时间：2026-11-30 23:59（按 QQ 月份目录估算）/, `expected qq_month hint: ${qqMeta}`);
+
+    await clickByMd5(mMtime);
+    await wait('document.querySelector("#sideSource")?.textContent?.includes("没有这张图的来源记录")', 'sideSource loaded for mtime');
+    const mtimeMeta = await evaluate('document.querySelector("#sideMeta").textContent');
+    assert.match(mtimeMeta, /估算时间：2026-11-15 12:20（按文件修改时间估算）/, `expected mtime hint: ${mtimeMeta}`);
+
+    await clickByMd5(mQ0);
+    await wait('document.querySelector("#sideSource")?.textContent?.includes("被引原发者") && document.querySelector("#sideSource")?.textContent?.includes("时间未知")', 'sideSource loaded for quote-zero');
+    const q0Meta = await evaluate('document.querySelector("#sideMeta").textContent');
+    const q0Src = await evaluate('document.querySelector("#sideSource").textContent');
+    assert.match(q0Meta, /估算时间：2026-11-30 23:59（按 QQ 月份目录估算）/, `expected qq_month fallback for q0: ${q0Meta}`);
+    assert.match(q0Src, /时间未知/, `expected 时间未知 for missing origTime in sideSource: ${q0Src}`);
+    assert.doesNotMatch(q0Src, /·\s*$/, `sideSource must not have trailing separator: ${q0Src}`);
+
+    console.log('PASS Chrome timeline labels (发送时间 / 按 QQ 月份目录估算 / 按文件修改时间估算 / 时间未知) and 首发 alignment');
     return;
   }
   if (slice === '--qq-privacy') {
