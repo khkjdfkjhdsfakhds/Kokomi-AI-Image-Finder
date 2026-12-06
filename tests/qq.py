@@ -319,7 +319,7 @@ def test_timeline_and_watcher_guard(binary):
 
         files_and_times = [
             (pic / "2024-08/Ori" / f"{md5_aug}.png", datetime(2026, 9, 12, 10, 0, 0).timestamp()),
-            (pic / "2024-08/Ori" / f"{md5_corrupt}.png", datetime(2026, 9, 12, 8, 0, 0).timestamp()),
+            (pic / "2024-08/Ori" / f"{md5_corrupt}.png", datetime(2024, 8, 10, 8, 0, 0).timestamp()),
             (pic / "2025-02/Ori" / f"{md5_feb}.png", datetime(2026, 3, 31, 14, 15, 0).timestamp()),
             (pic / "2026-06/Ori" / f"{md5_jun}.png", datetime(2026, 9, 12, 14, 30, 0).timestamp()),
             (pic / "2026-06/Ori" / f"{md5_chat}.png", datetime(2026, 9, 12, 16, 0, 0).timestamp()),
@@ -346,12 +346,12 @@ def test_timeline_and_watcher_guard(binary):
             recs = scan(url, pic)
             assert len(recs) == 6, recs
 
-            assert recs[f"{md5_aug}.png"]["date"].startswith("2024-08-12"), recs[f"{md5_aug}.png"]
-            assert recs[f"{md5_corrupt}.png"]["date"].startswith("2024-08-12"), recs[f"{md5_corrupt}.png"]
-            assert recs[f"{md5_feb}.png"]["date"].startswith("2025-02-28"), recs[f"{md5_feb}.png"]
-            assert recs[f"{md5_jun}.png"]["date"].startswith("2026-06-12"), recs[f"{md5_jun}.png"]
-            assert recs[f"{md5_chat}.png"]["date"].startswith("2026-06-03"), recs[f"{md5_chat}.png"]
-            assert recs[f"{md5_sep}.png"]["date"].startswith("2026-09-12"), recs[f"{md5_sep}.png"]
+            assert recs[f"{md5_aug}.png"]["date"] == "2024-08-31 23:59" and recs[f"{md5_aug}.png"]["time_source"] == "qq_month", recs[f"{md5_aug}.png"]
+            assert recs[f"{md5_corrupt}.png"]["date"].startswith("2024-08-10") and recs[f"{md5_corrupt}.png"]["time_source"] == "mtime", recs[f"{md5_corrupt}.png"]
+            assert recs[f"{md5_feb}.png"]["date"] == "2025-02-28 23:59" and recs[f"{md5_feb}.png"]["time_source"] == "qq_month", recs[f"{md5_feb}.png"]
+            assert recs[f"{md5_jun}.png"]["date"] == "2026-06-30 23:59" and recs[f"{md5_jun}.png"]["time_source"] == "qq_month", recs[f"{md5_jun}.png"]
+            assert recs[f"{md5_chat}.png"]["date"].startswith("2026-06-03") and recs[f"{md5_chat}.png"]["time_source"] == "chat", recs[f"{md5_chat}.png"]
+            assert recs[f"{md5_sep}.png"]["date"].startswith("2026-09-12") and recs[f"{md5_sep}.png"]["time_source"] == "mtime", recs[f"{md5_sep}.png"]
 
             assert set(query(url, date_from="2026-09-01", date_to="2026-09-30")) == {f"{md5_sep}.png"}
             assert set(query(url, date_from="2026-06-01", date_to="2026-06-30")) == {f"{md5_jun}.png", f"{md5_chat}.png"}
@@ -366,7 +366,7 @@ def test_timeline_and_watcher_guard(binary):
             assert actual_new == expected_new, (actual_new, expected_new)
             actual_old = [it["name"] for it in request(url, "/api/query", {"sort": "old"})["items"]]
             assert actual_old == list(reversed(expected_new)), actual_old
-            jump = request(url, "/api/query", {"sort": "new", "jump_date": "2024-08-12"})
+            jump = request(url, "/api/query", {"sort": "new", "jump_date": "2024-08-31"})
             assert jump["jump_id"] == recs[f"{md5_aug}.png"]["id"], jump
 
             # Second scan must still hit cache via raw file_mtime (zero re-parses).
@@ -425,11 +425,11 @@ def test_timeline_and_watcher_guard(binary):
             assert request(url, "/api/qce/status")["unmatched_ai_count"] == 2
             snap_recs = query(url)
             assert snap_recs[f"{md5_aug}.png"]["date"].startswith("2024-08-05"), snap_recs[f"{md5_aug}.png"]
-            assert snap_recs[f"{md5_corrupt}.png"]["date"].startswith("2024-08-12"), snap_recs[f"{md5_corrupt}.png"]
-            assert snap_recs[f"{md5_feb}.png"]["date"].startswith("2025-02-28"), snap_recs[f"{md5_feb}.png"]
-            assert snap_recs[f"{md5_jun}.png"]["date"].startswith("2026-06-12"), snap_recs[f"{md5_jun}.png"]
-            assert snap_recs[f"{md5_chat}.png"]["date"].startswith("2026-06-03"), snap_recs[f"{md5_chat}.png"]
-            assert snap_recs[f"{md5_sep}.png"]["date"].startswith("2026-09-12"), snap_recs[f"{md5_sep}.png"]
+            assert snap_recs[f"{md5_corrupt}.png"]["date"].startswith("2024-08-10") and snap_recs[f"{md5_corrupt}.png"]["time_source"] == "mtime", snap_recs[f"{md5_corrupt}.png"]
+            assert snap_recs[f"{md5_feb}.png"]["date"] == "2025-02-28 23:59" and snap_recs[f"{md5_feb}.png"]["time_source"] == "qq_month", snap_recs[f"{md5_feb}.png"]
+            assert snap_recs[f"{md5_jun}.png"]["date"] == "2026-06-30 23:59" and snap_recs[f"{md5_jun}.png"]["time_source"] == "qq_month", snap_recs[f"{md5_jun}.png"]
+            assert snap_recs[f"{md5_chat}.png"]["date"].startswith("2026-06-03") and snap_recs[f"{md5_chat}.png"]["time_source"] == "chat", snap_recs[f"{md5_chat}.png"]
+            assert snap_recs[f"{md5_sep}.png"]["date"].startswith("2026-09-12") and snap_recs[f"{md5_sep}.png"]["time_source"] == "mtime", snap_recs[f"{md5_sep}.png"]
 
             done_st = wait_for(lambda: (st if not (st := request(url, "/api/scan_status")).get("reconciling") else None))
             assert done_st["unmatched_ai_count"] == 2, done_st
@@ -444,7 +444,7 @@ def test_timeline_and_watcher_guard(binary):
             sep_ts = datetime(2026, 9, 12, 12, 0, 0).timestamp()
             os.utime(live_added, (sep_ts, sep_ts))
             wait_for(lambda: live_added.name in query(url))
-            assert query(url)[live_added.name]["date"].startswith("2026-06-12")
+            assert query(url)[live_added.name]["date"] == "2026-06-30 23:59" and query(url)[live_added.name]["time_source"] == "qq_month"
             assert request(url, "/api/scan_status")["unmatched_ai_count"] == 3
             assert request(url, "/api/qce/status")["unmatched_ai_count"] == 3
             live_added.unlink()
@@ -554,7 +554,7 @@ def test_multi_account_unified_library(binary):
             assert shared_item["sender_qq"] == SECOND and shared_item["group_name"] == NAMES[1], shared_item
             assert set(shared_item.get("accounts", [])) == {acct_a, acct_b}, shared_item
             assert all_items[unique_a.name]["date"].startswith("2026-09-05"), all_items[unique_a.name]
-            assert all_items[unique_b.name]["date"].startswith("2026-09-15"), all_items[unique_b.name]
+            assert all_items[unique_b.name]["date"] == "2026-09-30 23:59" and all_items[unique_b.name]["time_source"] == "qq_month", all_items[unique_b.name]
 
             facets = request(url, "/api/facets")
             acct_facets = {x["id"]: x for x in facets.get("accounts", {}).get("items", [])}

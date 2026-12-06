@@ -1980,9 +1980,11 @@ def tier2_friend_dm_opaque_msgid_and_elements(binary):
                 assert src_f.get("found") and src_f["primary"]["qq"] == "910020", src_f
                 # Non-image zip unattributed
                 assert not request(url, f"/api/image_sources?id={recs[md5_dm_zip + '.png']['id']}").get("found")
-                # Quoted image with missing origTime -> 'q', origTime=0 -> primary.time == ""
+                # Quoted image with missing origTime -> 'q', origTime=0 -> primary.time == "", time_source != "chat"
                 src_q = request(url, f"/api/image_sources?id={recs[md5_dm_quote + '.png']['id']}")
                 assert src_q.get("found") and src_q["primary"]["kind"] == "q" and src_q["primary"]["qq"] == "910001" and src_q["primary"]["time"] == "", src_q
+                q_quote_item = by_path[str(pic / f"{md5_dm_quote}.png")]
+                assert q_quote_item["time_source"] != "chat" and q_quote_item["date"] == "2026-06-30 23:59", q_quote_item
                 # Missing quoted senderUin -> unattributed
                 assert not request(url, f"/api/image_sources?id={recs[md5_dm_quote_nosender + '.png']['id']}").get("found")
                 # Forwarded & nested forwarded images -> 'f' with outerMostForwarder = 910020!
@@ -2341,10 +2343,12 @@ def structured_attribution_and_elem_path(binary):
             assert src_a1["senders"] == [], src_a1
             assert src_a1["quote_count"] == 1 and src_a1["quotes"][0]["by_qq"] == user_b, src_a1
 
-            # Case A2: missing origTime in reply -> time=0 -> quotes[0].orig_time == "" and primary.time == ""
+            # Case A2: missing origTime in reply -> time=0 -> quotes[0].orig_time == "" and primary.time == "", time_source != "chat"
             src_a2 = request(url, f"/api/image_sources?id={recs[md5_reply_notime + '.png']['id']}")
             assert src_a2["found"] and src_a2["primary"]["qq"] == user_a and src_a2["primary"]["time"] == "", src_a2
             assert src_a2["quotes"][0]["orig_time"] == "", src_a2
+            q_a2 = {it["name"]: it for it in request(url, "/api/query", {"source": "all"})["items"]}[md5_reply_notime + ".png"]
+            assert q_a2["time_source"] != "chat" and q_a2["date"] == "2026-06-30 23:59", q_a2
 
             # Case B: same-msg reply + direct send retains BOTH 'q' (qq=A, actor=B) AND 'd' (qq=B, actor=0)
             src_b = request(url, f"/api/image_sources?id={recs[md5_same_msg + '.png']['id']}")

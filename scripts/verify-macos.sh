@@ -19,6 +19,10 @@ chmod 700 "$scratch" "$scratch/runtime"
 export TMPDIR="$scratch/runtime"
 export KOKOMI_API_EVIDENCE="$scratch/http-routes.txt"
 
+if [[ "${KOKOMI_SKIP_BROWSER:-0}" == "1" && "${KOKOMI_ALLOW_SKIP_BROWSER:-0}" != "1" ]]; then
+    echo "ERROR: KOKOMI_SKIP_BROWSER=1 requires explicit KOKOMI_ALLOW_SKIP_BROWSER=1." >&2
+    exit 1
+fi
 if [[ -n "${KOKOMI_CHROME:-}" ]]; then
     if [[ ! -x "$KOKOMI_CHROME" ]]; then echo "KOKOMI_CHROME must point to an executable." >&2; exit 1; fi
 else
@@ -29,8 +33,13 @@ else
     done
 fi
 if [[ -z "${KOKOMI_CHROME:-}" ]]; then
-    export KOKOMI_SKIP_BROWSER=1
-    echo "SKIP Chrome/Edge UI automation (set KOKOMI_CHROME to a Chromium executable). HTTP, native and app lifecycle checks still run."
+    if [[ "${KOKOMI_ALLOW_SKIP_BROWSER:-0}" == "1" ]]; then
+        export KOKOMI_SKIP_BROWSER=1
+        echo "SKIP Chrome/Edge UI automation (KOKOMI_ALLOW_SKIP_BROWSER=1; no Chromium executable found)."
+    else
+        echo "ERROR: No Chromium executable found (set KOKOMI_CHROME or pass KOKOMI_ALLOW_SKIP_BROWSER=1 to skip browser checks)." >&2
+        exit 1
+    fi
 fi
 
 KOKOMI_BUILD_HOST_TESTING=1 ./scripts/build-macos.sh "$scratch/output"
@@ -46,6 +55,13 @@ for test in host images library browser_library desktop viewer qq update contrac
     run "$test" "$backend"
 done
 run app "$app"
+if [[ "${KOKOMI_SKIP_KEYBOARD:-0}" != "1" ]]; then
+    echo "Running tests/app.py --keyboard"
+    /usr/bin/time -p python3 -u tests/app.py "$app" --keyboard
+    test_count=$((test_count + 1))
+else
+    echo "SKIP keyboard responder check (KOKOMI_SKIP_KEYBOARD=1)"
+fi
 echo "Running tests/app-desktop.py signed WebKit integration"
 /usr/bin/time -p python3 -u tests/app-desktop.py "$app"
 test_count=$((test_count + 1))
@@ -55,6 +71,12 @@ echo "Running tests/qce.py browser integration"
 test_count=$((test_count + 1))
 echo "Running tests/qce.py signed WebKit integration"
 /usr/bin/time -p python3 -u tests/qce.py "$app" signed
+test_count=$((test_count + 1))
+
+echo "Building production bundle (KOKOMI_BUILD_HOST_TESTING=0) for --release verification"
+KOKOMI_BUILD_HOST_TESTING=0 ./scripts/build-macos.sh "$scratch/release-output"
+echo "Running tests/app.py --release"
+/usr/bin/time -p python3 -u tests/app.py "$scratch/release-output/Kokomi-AI-Image-Finder.app" --release
 test_count=$((test_count + 1))
 
 python3 - "$scratch" <<'PY'
