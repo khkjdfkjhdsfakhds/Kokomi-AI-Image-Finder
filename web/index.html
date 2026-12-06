@@ -94,6 +94,11 @@
   button.danger { color: var(--red); }
   button.danger:hover { background: var(--red); color: #fff; }
   button.qce { color: var(--violet); }
+  /* 顶栏「帮助」：米黄色问号，比别的按钮醒目，让人知道这里有说明、检查更新和下载地址 */
+  button.help-btn { color: var(--accent); background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-glow); }
+  button.help-btn:hover { background: var(--accent); color: var(--on-accent); }
+  .help-links { padding: 0 16px 10px; line-height: 1.75; }
+  .help-links b { color: var(--text); font-weight: 600; }
   button.active, button.on { background: var(--accent-soft); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent-glow); }
 
   .grow { flex: 1; min-width: 160px; }
@@ -270,7 +275,7 @@
   .side-acts .side-dd.split > .split-arrow { flex: none; width: 24px; padding: 0; margin-left: 1px; border-top-left-radius: 0; border-bottom-left-radius: 0; }
   @container (max-width: 340px) { .side-acts button { padding-left: 6px; padding-right: 6px; gap: 4px; } .side-acts .side-dd.split > .split-arrow { width: 20px; } }
   @container (max-width: 300px) { .side-acts .split-main .lbl { display: none; } }
-  .side-acts > button.icon-only { flex: none; width: 36px; padding-left: 0; padding-right: 0; justify-content: center; }
+  .side-acts > button.icon-only { flex: none; width: 36px; padding-left: 0; padding-right: 0; justify-content: center; align-self: stretch; } /* 只有图标没有文字时按钮矮一截：和同一行的按钮一样高 */
   .side-pop { display: none; position: absolute; top: calc(100% + 4px); left: 0; min-width: 210px; z-index: 50; background: var(--elevated); border-radius: var(--radius); box-shadow: var(--shadow-pop); padding: 4px; flex-direction: column; gap: 2px; }
   .side-pop.right { left: auto; right: 0; }
   .side-dd.open .side-pop { display: flex; }
@@ -681,7 +686,7 @@
     <button id='btnScan' onclick='startScan()' title='重新扫描当前目录（已读过的图秒过）'><svg class='i'><use href='#i-refresh'/></svg><span class='t'>扫描 / 刷新</span></button>
     <span class='sep'></span>
     <button onclick='pickTiefsee()' id='btnTiefsee' title='选择 Tiefsee.exe 的位置（看图软件 Tiefsee4）'><svg class='i'><use href='#i-sliders'/></svg><span class='t'>绑定 Tiefsee</span></button>
-    <button class='ghost icon' onclick='openHelp()' title='快捷键与使用说明（?）'><svg class='i'><use href='#i-keyboard'/></svg></button>
+    <button class='help-btn' onclick='openHelp()' title='帮助（?）：快捷键、检查更新、使用说明和下载地址（GitHub / Gitee）'><svg class='i'><use href='#i-help'/></svg><span class='t'>帮助</span></button>
     <button class='danger' onclick='shutdownApp()' title='清理临时视图并退出后台程序'><svg class='i'><use href='#i-power'/></svg><span class='t'>退出</span></button>
   </div>
   <div class='row' id='filterRow'>
@@ -933,7 +938,7 @@
 </div>
 <div id='helpModal' class='modal-mask' style='display:none;' onmousedown='if (event.target === this) closeModal("helpModal")'>
   <div class='modal small'>
-    <div class='modal-head'><svg class='i'><use href='#i-keyboard'/></svg>快捷键<button class='x' onclick='closeModal("helpModal")' title='关闭'><svg class='i'><use href='#i-x'/></svg></button></div>
+    <div class='modal-head'><svg class='i'><use href='#i-help'/></svg>帮助 · 快捷键<button class='x' onclick='closeModal("helpModal")' title='关闭'><svg class='i'><use href='#i-x'/></svg></button></div>
     <div class='modal-body'>
       <div class='kbd-grid'>
         <span><kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd></span><span>移动选中（到页边自动翻页）；大图里 ← → 是上一张 / 下一张</span>
@@ -951,7 +956,7 @@
       </div>
     </div>
     <div id='updateBox' class='guide-tip' style='padding:0 16px 8px;'></div>
-    <div class='guide-tip' style='padding:0 16px 10px;'>完整使用说明、下载新版本：<a href='https://github.com/kokomichanchan/Kokomi-AI-Image-Finder' target='_blank' rel='noopener'>github.com/kokomichanchan/Kokomi-AI-Image-Finder</a></div>
+    <div class='guide-tip help-links'>完整使用说明、下载新版本：<br><b>GitHub</b>　<a href='https://github.com/kokomichanchan/Kokomi-AI-Image-Finder' target='_blank' rel='noopener'>github.com/kokomichanchan/Kokomi-AI-Image-Finder</a><br><b>Gitee</b>（国内镜像，GitHub 打不开时用）　<a href='https://gitee.com/kokomichan/Kokomi-AI-Image-Finder' target='_blank' rel='noopener'>gitee.com/kokomichan/Kokomi-AI-Image-Finder</a></div>
     <div class='modal-foot'><button class='primary' onclick='closeModal("helpModal")'>知道了</button></div>
   </div>
 </div>
