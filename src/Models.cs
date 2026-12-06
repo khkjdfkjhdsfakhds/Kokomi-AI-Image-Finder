@@ -132,6 +132,13 @@ namespace TiefseeFilterApp
         internal bool simHashed, simFailed;
         // 动图识别（不进缓存，存在 image_anim.tsv）：'\0' 还没识别，'g' GIF 动图，'w' WebP 动图，'-' 不是动图
         internal char anim;
+#if MACOS
+        internal long _fileId;
+        internal bool _payloadLoaded;
+        internal bool _isTomato;
+        internal string _tomatoSrcPath = "";
+        internal int _tomatoDir;
+#endif
     }
 
     public class CacheEntry

@@ -85,7 +85,11 @@ namespace TiefseeFilterApp
         private static readonly object _qceSyncLock = new object();
         private static readonly object _watcherLock = new object();
 
+#if MACOS
+        private static int _nextRecordId = 1000000000;
+#else
         private static int _nextRecordId = 0;
+#endif
         private static List<ImageRecord> _records = new List<ImageRecord>();
         private static Dictionary<int, ImageRecord> _recordsById = new Dictionary<int, ImageRecord>();
         private static Dictionary<string, int> _qqCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -505,7 +509,11 @@ namespace TiefseeFilterApp
 
         private static Dictionary<string, int> NewEmptyStats()
         {
+#if MACOS
+            return new Dictionary<string, int> { { "all", 0 }, { "novelai", 0 }, { "comfyui", 0 }, { "none", 0 }, { "other_ai", 0 }, { "ai", 0 }, { "tomato", 0 } };
+#else
             return new Dictionary<string, int> { { "all", 0 }, { "novelai", 0 }, { "comfyui", 0 }, { "none", 0 }, { "other_ai", 0 } };
+#endif
         }
 
         private static JavaScriptSerializer NewJson()

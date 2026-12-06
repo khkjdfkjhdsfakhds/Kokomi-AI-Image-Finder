@@ -1,0 +1,3101 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading;
+
+namespace TiefseeFilterApp;
+
+internal static partial class Program
+{
+    private static string _currentLibraryKey = "";
+    private static int _macProjCacheGen = 0;
+    private static readonly BoundedLruCache<long, ImageRecord> _macRecordLru = new(1024);
+    private static readonly BoundedLruCache<(long FileId, long Mtime, long Size), (string Prompt, string PromptLower, int NegStart)> _macPayloadLru = new(128);
+    private static readonly List<ImageRecord> _macTransientRecords = new();
+
+    private static void InvalidateMacRecordCache()
+    {
+        Interlocked.Increment(ref _macProjCacheGen);
+        _macRecordLru.Clear();
+    }
+
+    private static string ComputeLibraryKeyMac(IReadOnlyList<string> roots, bool recursive, bool dedupe)
+    {
+        var norm = NormalizeDistinctRoots(roots);
+        norm.Sort(PathComparer);
+        return $"v2|rec={(recursive ? 1 : 0)}|dedupe={(dedupe ? 1 : 0)}|roots={string.Join("\n", norm)}";
+    }
+
+    private static string FileStatSigMac(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return "";
+        try
+        {
+            var fi = new FileInfo(path);
+            return fi.Exists ? (fi.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture) + ":" + fi.Length.ToString(CultureInfo.InvariantCulture)) : "0";
+        }
+        catch { return "0"; }
+    }
+
+    private static string GetExternalSourcesSigMac(IReadOnlyList<string> roots)
+    {
+        var sb = new StringBuilder(256);
+        sb.Append(FileStatSigMac(SourcesTsvPath)).Append('|')
+          .Append(FileStatSigMac(PeoplePath)).Append('|')
+          .Append(FileStatSigMac(GroupsPath)).Append('|')
+          .Append(FileStatSigMac(Path.Combine(DataDir, "qq_map.json")));
+        if (roots != null)
+        {
+            foreach (string r in roots)
+                if (!string.IsNullOrEmpty(r) && Path.IsPathRooted(r))
+                    sb.Append('|').Append(FileStatSigMac(Path.Combine(r, "qq_map.json")));
+        }
+        if (!string.IsNullOrEmpty(_config.qq_map_path))
+            sb.Append('|').Append(FileStatSigMac(_config.qq_map_path));
+        return sb.ToString();
+    }
+
+    private sealed class FileProjRow
+    {
+        public long FileId;
+        public string Path = "";
+        public string AccountId = "";
+        public long Mtime;
+        public long Size;
+        public string Source = "none";
+        public string Model = "";
+        public string Family = "";
+        public long DisplayHint;
+        public string OriginTag = "";
+        public string QqMediaKey = "";
+        public string ContentMd5 = "";
+        public string SenderQq = "";
+        public long ChatTime;
+        public bool HasPrompt;
+        public string AnimKind = "";
+        public int TomatoState = -1;
+        public int TomatoDir;
+        public string TomatoSrcPath = "";
+    }
+
+    private sealed class LogicalProjItem
+    {
+        public string LogicalKey = "";
+        public FileProjRow Rep;
+        public string MergedSenderQq = "";
+        public string EffectiveSenderQq = "";
+        public long RepChatTime;
+        public long DisplayTime;
+        public readonly List<(long FileId, string AccountId)> Members = new();
+        public readonly List<string> MemberPaths = new();
+    }
+
+    private static long EffectiveRowDisplayTime(FileProjRow r)
+    {
+        if (IsValidChatTimeTicks(r.ChatTime)) return r.ChatTime;
+        return r.DisplayHint > 0 ? r.DisplayHint : r.Mtime;
+    }
+
+    private static bool IsBetterProjCandidate(FileProjRow cand, FileProjRow best)
+    {
+        bool cAi = !string.IsNullOrEmpty(cand.Source) && cand.Source != "none";
+        bool bAi = !string.IsNullOrEmpty(best.Source) && best.Source != "none";
+        if (cAi != bAi) return cAi;
+        if (cand.HasPrompt != best.HasPrompt) return cand.HasPrompt;
+        int t1 = GetPathOriginTier(cand.Path), t2 = GetPathOriginTier(best.Path);
+        if (t1 != t2) return t1 > t2;
+        if (cand.Size != best.Size) return cand.Size > best.Size;
+        int r1 = GetThumbResolutionScore(cand.Path), r2 = GetThumbResolutionScore(best.Path);
+        if (r1 != r2) return r1 > r2;
+        int e1 = GetExtPriority(Path.GetExtension(cand.Path)), e2 = GetExtPriority(Path.GetExtension(best.Path));
+        if (e1 != e2) return e1 > e2;
+        long d1 = EffectiveRowDisplayTime(cand), d2 = EffectiveRowDisplayTime(best);
+        if (d1 != d2) return d1 > d2;
+        if (cand.Mtime != best.Mtime) return cand.Mtime > best.Mtime;
+        return string.Compare(cand.Path, best.Path, PathComparison) < 0;
+    }
+
+    private static string BuildAccountsCsv(FileProjRow rep, List<(long FileId, string AccountId)> members)
+    {
+        var list = new List<string>(members.Count);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrEmpty(rep.AccountId) && seen.Add(rep.AccountId))
+            list.Add(rep.AccountId);
+        var extras = new List<string>();
+        foreach (var m in members)
+        {
+            if (!string.IsNullOrEmpty(m.AccountId) && seen.Add(m.AccountId))
+                extras.Add(m.AccountId);
+        }
+        extras.Sort(StringComparer.OrdinalIgnoreCase);
+        list.AddRange(extras);
+        return list.Count == 0 ? "" : string.Join("\n", list);
+    }
+
+    private static void ParseAccountsCsv(string csv, out string primary, out string[] extras)
+    {
+        primary = "";
+        extras = null;
+        if (string.IsNullOrEmpty(csv)) return;
+        string[] parts = csv.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0) return;
+        primary = string.Intern(parts[0]);
+        if (parts.Length > 1)
+        {
+            var exList = new List<string>(parts.Length - 1);
+            for (int i = 1; i < parts.Length; i++)
+                if (!string.IsNullOrEmpty(parts[i])) exList.Add(string.Intern(parts[i]));
+            extras = InternExtraAccounts(exList);
+        }
+    }
+
+    private static List<FileProjRow> QueryFilesForProjectionLocked(IntPtr db, IReadOnlyList<string> roots, IReadOnlyList<AccountDescriptor> accounts, bool recursive)
+    {
+        var normRoots = NormalizeDistinctRoots(roots);
+        var list = new List<FileProjRow>();
+        if (normRoots.Count == 0) return list;
+        var seenFileIds = normRoots.Count > 1 ? new HashSet<long>() : null;
+
+        IntPtr stmt = SqliteNative.PrepareOrThrow(db, @"
+            SELECT f.file_id, f.path, f.account_id, f.mtime, f.size, f.source, f.model, f.family,
+                   f.display_hint, f.origin_tag, f.qq_media_key, f.content_md5, f.sender_qq, f.chat_time,
+                   EXISTS(SELECT 1 FROM file_payload fp WHERE fp.file_id = f.file_id AND fp.prompt != ''),
+                   COALESCE(fa.anim_kind, ''), COALESCE(fa.tomato_state, -1), COALESCE(fa.tomato_dir, 0), COALESCE(fa.tomato_src_path, '')
+            FROM file f
+            LEFT JOIN file_analysis fa ON fa.file_id = f.file_id AND fa.mtime = f.mtime AND fa.size = f.size
+            WHERE f.path >= ?1 AND f.path < ?2;");
+        try
+        {
+            foreach (string nr in normRoots)
+            {
+                PrefixBounds(nr, out string prefix, out string upper);
+                SqliteNative.Reset(stmt);
+                SqliteNative.ClearBindings(stmt);
+                SqliteNative.BindText(stmt, 1, prefix);
+                SqliteNative.BindText(stmt, 2, upper);
+                while (SqliteNative.Step(stmt) == SqliteNative.Row)
+                {
+                    long fid = SqliteNative.ColumnInt64(stmt, 0);
+                    string p = SqliteNative.ColText(stmt, 1);
+                    if (!recursive && !IsDirectChild(p, prefix)) continue;
+                    if (seenFileIds != null && !seenFileIds.Add(fid)) continue;
+                    string src = SqliteNative.ColText(stmt, 5);
+                    if (string.IsNullOrEmpty(src)) src = "none";
+                    string mdl = SqliteNative.ColText(stmt, 6);
+                    string fam = SqliteNative.ColText(stmt, 7);
+                    if (fam.Length == 0 && src != "none" && mdl.Length > 0) fam = ComputeFamilyMac(src, mdl);
+                    string acct = ResolveAccountIdForPath(p, accounts);
+                    if (string.IsNullOrEmpty(acct)) acct = SqliteNative.ColText(stmt, 2);
+
+                    list.Add(new FileProjRow
+                    {
+                        FileId = fid,
+                        Path = p,
+                        AccountId = acct.Length == 0 ? "" : string.Intern(acct),
+                        Mtime = SqliteNative.ColumnInt64(stmt, 3),
+                        Size = SqliteNative.ColumnInt64(stmt, 4),
+                        Source = string.Intern(src),
+                        Model = mdl.Length == 0 ? "" : string.Intern(mdl),
+                        Family = fam.Length == 0 ? "" : string.Intern(fam),
+                        DisplayHint = SqliteNative.ColumnInt64(stmt, 8),
+                        OriginTag = string.Intern(SqliteNative.ColText(stmt, 9)),
+                        QqMediaKey = SqliteNative.ColText(stmt, 10),
+                        ContentMd5 = SqliteNative.ColText(stmt, 11),
+                        SenderQq = SqliteNative.ColText(stmt, 12),
+                        ChatTime = SqliteNative.ColumnInt64(stmt, 13),
+                        HasPrompt = SqliteNative.ColumnInt(stmt, 14) != 0,
+                        AnimKind = SqliteNative.ColText(stmt, 15),
+                        TomatoState = SqliteNative.ColumnInt(stmt, 16),
+                        TomatoDir = SqliteNative.ColumnInt(stmt, 17),
+                        TomatoSrcPath = SqliteNative.ColText(stmt, 18)
+                    });
+                }
+            }
+        }
+        finally { SqliteNative.Finalize(stmt); }
+        return list;
+    }
+
+    private static List<LogicalProjItem> BuildLogicalProjectionItems(
+        List<FileProjRow> rows, IReadOnlyList<string> roots, bool dedupe, out int dedupedCount)
+    {
+        dedupedCount = 0;
+        var byKey = new Dictionary<string, LogicalProjItem>(rows.Count, StringComparer.Ordinal);
+        var logicalList = new List<LogicalProjItem>(rows.Count);
+        for (int i = 0; i < rows.Count; i++)
+        {
+            var r = rows[i];
+            string lkey = (dedupe && !string.IsNullOrEmpty(r.QqMediaKey))
+                ? ("m:" + r.QqMediaKey.ToLowerInvariant())
+                : ("f:" + r.FileId.ToString(CultureInfo.InvariantCulture));
+            if (!byKey.TryGetValue(lkey, out var item))
+            {
+                item = new LogicalProjItem
+                {
+                    LogicalKey = lkey,
+                    Rep = r,
+                    MergedSenderQq = r.SenderQq
+                };
+                item.Members.Add((r.FileId, r.AccountId));
+                item.MemberPaths.Add(r.Path);
+                byKey[lkey] = item;
+                logicalList.Add(item);
+            }
+            else
+            {
+                dedupedCount++;
+                item.Members.Add((r.FileId, r.AccountId));
+                item.MemberPaths.Add(r.Path);
+                if (IsBetterProjCandidate(r, item.Rep))
+                    item.Rep = r;
+                if (string.IsNullOrEmpty(item.MergedSenderQq) && !string.IsNullOrEmpty(r.SenderQq))
+                    item.MergedSenderQq = r.SenderQq;
+            }
+        }
+
+        // Enrich with qq_map.json if any map files exist across ANY member copy (e.g. Thumb carries sender key)
+        var wantKeys = BuildWantKeysForPaths(rows.Select(r => r.Path));
+        var qqMap = wantKeys.Count > 0 ? LoadQqMapForKeys(roots, wantKeys) : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var emptyChunks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var md5s = new List<string>();
+        foreach (var it in logicalList)
+        {
+            if (qqMap.Count > 0)
+            {
+                string mapped = ResolveSenderQq(it.Rep.Path, emptyChunks, qqMap);
+                if (string.IsNullOrEmpty(mapped))
+                {
+                    for (int i = 0; i < it.MemberPaths.Count; i++)
+                    {
+                        mapped = ResolveSenderQq(it.MemberPaths[i], emptyChunks, qqMap);
+                        if (!string.IsNullOrEmpty(mapped)) break;
+                    }
+                }
+                if (!string.IsNullOrEmpty(mapped)) it.MergedSenderQq = mapped;
+            }
+            if (!string.IsNullOrEmpty(it.Rep.QqMediaKey) && it.Rep.QqMediaKey.Length == 32)
+                md5s.Add(it.Rep.QqMediaKey);
+        }
+
+        lock (_srcLock)
+        {
+            EnsureSourcesForMd5sLocked(md5s, true);
+            foreach (var it in logicalList)
+            {
+                long chatTime = 0;
+                string effQq = it.MergedSenderQq ?? "";
+                if (!string.IsNullOrEmpty(it.Rep.QqMediaKey) && TryGetPrimarySourceLocked(it.Rep.QqMediaKey, out Sighting s))
+                {
+                    effQq = s.Qq.ToString(CultureInfo.InvariantCulture);
+                    chatTime = TryGetEarliestChatTimeTicksLocked(it.Rep.QqMediaKey);
+                }
+                it.EffectiveSenderQq = effQq;
+                it.RepChatTime = chatTime;
+                it.DisplayTime = IsValidChatTimeTicks(chatTime)
+                    ? chatTime
+                    : (it.Rep.DisplayHint > 0 ? it.Rep.DisplayHint : it.Rep.Mtime);
+            }
+        }
+        return logicalList;
+    }
+
+    private static bool HasLibraryProjectionLocked(IntPtr db, string libraryKey)
+    {
+        IntPtr stmt = SqliteNative.PrepareOrThrow(db, "SELECT 1 FROM library_image WHERE library_key = ?1 LIMIT 1;");
+        try
+        {
+            SqliteNative.BindText(stmt, 1, libraryKey);
+            return SqliteNative.Step(stmt) == SqliteNative.Row;
+        }
+        finally { SqliteNative.Finalize(stmt); }
+    }
+
+    private static IntPtr PrepareUpsertLibraryImageLocked(IntPtr db)
+    {
+        return SqliteNative.PrepareOrThrow(db, @"
+            INSERT INTO library_image(
+                library_key, logical_key, rep_file_id, rep_path, rep_mtime, rep_size,
+                display_time, rep_chat_time, source, model, family, origin_tag,
+                sender_qq, qq_media_key, content_md5, is_tomato, anim_kind, accounts_csv, proj_gen
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+            ON CONFLICT(library_key, logical_key) DO UPDATE SET
+                rep_file_id = excluded.rep_file_id,
+                rep_path = excluded.rep_path,
+                rep_mtime = excluded.rep_mtime,
+                rep_size = excluded.rep_size,
+                display_time = excluded.display_time,
+                rep_chat_time = excluded.rep_chat_time,
+                source = excluded.source,
+                model = excluded.model,
+                family = excluded.family,
+                origin_tag = excluded.origin_tag,
+                sender_qq = excluded.sender_qq,
+                qq_media_key = excluded.qq_media_key,
+                content_md5 = excluded.content_md5,
+                is_tomato = excluded.is_tomato,
+                anim_kind = excluded.anim_kind,
+                accounts_csv = excluded.accounts_csv,
+                proj_gen = excluded.proj_gen
+            RETURNING id;
+        ");
+    }
+
+    private static long UpsertLibraryImageRowLocked(IntPtr db, IntPtr stmt, string libraryKey, LogicalProjItem it, long projGen)
+    {
+        var rep = it.Rep;
+        string acctsCsv = BuildAccountsCsv(rep, it.Members);
+        int isTomato = rep.TomatoState == 1 ? 1 : 0;
+        string animKind = (rep.AnimKind == "g" || rep.AnimKind == "w") ? rep.AnimKind : "";
+
+        SqliteNative.Reset(stmt);
+        SqliteNative.ClearBindings(stmt);
+        SqliteNative.BindText(stmt, 1, libraryKey);
+        SqliteNative.BindText(stmt, 2, it.LogicalKey);
+        SqliteNative.BindInt64(stmt, 3, rep.FileId);
+        SqliteNative.BindText(stmt, 4, rep.Path);
+        SqliteNative.BindInt64(stmt, 5, rep.Mtime);
+        SqliteNative.BindInt64(stmt, 6, rep.Size);
+        SqliteNative.BindInt64(stmt, 7, it.DisplayTime);
+        SqliteNative.BindInt64(stmt, 8, it.RepChatTime);
+        SqliteNative.BindText(stmt, 9, rep.Source);
+        SqliteNative.BindText(stmt, 10, rep.Model);
+        SqliteNative.BindText(stmt, 11, rep.Family);
+        SqliteNative.BindText(stmt, 12, rep.OriginTag);
+        SqliteNative.BindText(stmt, 13, it.EffectiveSenderQq);
+        SqliteNative.BindText(stmt, 14, rep.QqMediaKey);
+        SqliteNative.BindText(stmt, 15, rep.ContentMd5);
+        SqliteNative.BindInt(stmt, 16, isTomato);
+        SqliteNative.BindText(stmt, 17, animKind);
+        SqliteNative.BindText(stmt, 18, acctsCsv);
+        SqliteNative.BindInt64(stmt, 19, projGen);
+        long id = SqliteNative.StepRowInt64OrThrow(db, stmt);
+        SqliteNative.Reset(stmt);
+        return id;
+    }
+
+    private static int RebuildLibraryProjectionLocked(
+        IntPtr db, string libraryKey, IReadOnlyList<string> roots, IReadOnlyList<AccountDescriptor> accounts,
+        bool recursive, bool dedupe, out int logicalCount, out int dedupedCount)
+    {
+        var rows = QueryFilesForProjectionLocked(db, roots, accounts, recursive);
+        var items = BuildLogicalProjectionItems(rows, roots, dedupe, out dedupedCount);
+        logicalCount = items.Count;
+
+        SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+        bool committed = false;
+        IntPtr upStmt = IntPtr.Zero;
+        IntPtr memDelStmt = IntPtr.Zero;
+        IntPtr memInsStmt = IntPtr.Zero;
+        try
+        {
+            long projGen = BumpMetaCounterLocked(db, "proj_gen");
+            upStmt = PrepareUpsertLibraryImageLocked(db);
+            var memberRows = new List<(long LibId, long FileId, string AccountId)>(rows.Count);
+            foreach (var it in items)
+            {
+                long id = UpsertLibraryImageRowLocked(db, upStmt, libraryKey, it, projGen);
+                foreach (var m in it.Members)
+                    memberRows.Add((id, m.FileId, m.AccountId));
+            }
+            SqliteNative.Finalize(upStmt); upStmt = IntPtr.Zero;
+
+            using (var delObsolete = new SqliteStmtScope(db, "DELETE FROM library_image WHERE library_key = ?1 AND proj_gen != ?2;"))
+            {
+                SqliteNative.BindText(delObsolete.Stmt, 1, libraryKey);
+                SqliteNative.BindInt64(delObsolete.Stmt, 2, projGen);
+                SqliteNative.StepDoneOrThrow(db, delObsolete.Stmt);
+            }
+
+            memDelStmt = SqliteNative.PrepareOrThrow(db,
+                "DELETE FROM library_image_member WHERE library_image_id IN (SELECT id FROM library_image WHERE library_key = ?1);");
+            SqliteNative.BindText(memDelStmt, 1, libraryKey);
+            SqliteNative.StepDoneOrThrow(db, memDelStmt);
+            SqliteNative.Finalize(memDelStmt); memDelStmt = IntPtr.Zero;
+
+            memInsStmt = SqliteNative.PrepareOrThrow(db,
+                "INSERT OR IGNORE INTO library_image_member(library_image_id, file_id, account_id) VALUES (?1, ?2, ?3);");
+            foreach (var m in memberRows)
+            {
+                SqliteNative.Reset(memInsStmt);
+                SqliteNative.ClearBindings(memInsStmt);
+                SqliteNative.BindInt64(memInsStmt, 1, m.LibId);
+                SqliteNative.BindInt64(memInsStmt, 2, m.FileId);
+                SqliteNative.BindText(memInsStmt, 3, m.AccountId);
+                SqliteNative.StepDoneOrThrow(db, memInsStmt);
+            }
+            SqliteNative.Finalize(memInsStmt); memInsStmt = IntPtr.Zero;
+
+            SetMetaTextLocked(db, "proj_sources_sig:" + libraryKey, GetExternalSourcesSigMac(roots));
+            SetMetaTextLocked(db, "proj_file_ver:" + libraryKey, GetMetaTextLocked(db, "proj_file_ver"));
+            SetMetaTextLocked(db, "proj_deduped:" + libraryKey, dedupedCount.ToString(CultureInfo.InvariantCulture));
+            SqliteNative.ExecOrThrow(db, "COMMIT;");
+            committed = true;
+            InvalidateMacRecordCache();
+        }
+        finally
+        {
+            if (upStmt != IntPtr.Zero) SqliteNative.Finalize(upStmt);
+            if (memDelStmt != IntPtr.Zero) SqliteNative.Finalize(memDelStmt);
+            if (memInsStmt != IntPtr.Zero) SqliteNative.Finalize(memInsStmt);
+            if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
+        }
+        return rows.Count;
+    }
+
+    private readonly struct SqliteStmtScope : IDisposable
+    {
+        public readonly IntPtr Stmt;
+        public SqliteStmtScope(IntPtr db, string sql) { Stmt = SqliteNative.PrepareOrThrow(db, sql); }
+        public void Dispose() { if (Stmt != IntPtr.Zero) SqliteNative.Finalize(Stmt); }
+    }
+
+    private static bool SqliteTryLoadLibrarySnapshotMac(
+        List<string> roots, List<AccountDescriptor> accounts, bool recursive, bool dedupe,
+        out int resultCount, out int totalFiles, out int dedupedCount)
+    {
+        resultCount = 0; totalFiles = 0; dedupedCount = 0;
+        var normRoots = NormalizeDistinctRoots(roots);
+        if (normRoots.Count == 0) return false;
+        string libKey = ComputeLibraryKeyMac(normRoots, recursive, dedupe);
+
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            for (int i = 0; i < normRoots.Count; i++)
+            {
+                string nr = normRoots[i];
+                PrefixBounds(nr, out string prefix, out string upper);
+                bool knownRoot = HasMetaFlagLocked(db, "root_scanned:" + nr) || HasAnyCacheEntryInBoundsLocked(db, prefix, upper, recursive);
+                if (!knownRoot) return false;
+            }
+
+            string curFileVer = GetMetaTextLocked(db, "proj_file_ver");
+            string projFileVer = GetMetaTextLocked(db, "proj_file_ver:" + libKey);
+            string curSrcSig = GetExternalSourcesSigMac(normRoots);
+            string projSrcSig = GetMetaTextLocked(db, "proj_sources_sig:" + libKey);
+
+            bool hasProj = HasLibraryProjectionLocked(db, libKey);
+            if (!hasProj || curFileVer != projFileVer || curSrcSig != projSrcSig)
+            {
+                totalFiles = RebuildLibraryProjectionLocked(db, libKey, normRoots, accounts, recursive, dedupe, out resultCount, out dedupedCount);
+            }
+            else
+            {
+                int.TryParse(GetMetaTextLocked(db, "proj_deduped:" + libKey), NumberStyles.Integer, CultureInfo.InvariantCulture, out dedupedCount);
+                using (var cntStmt = new SqliteStmtScope(db, "SELECT COUNT(*) FROM library_image WHERE library_key = ?1;"))
+                {
+                    SqliteNative.BindText(cntStmt.Stmt, 1, libKey);
+                    if (SqliteNative.Step(cntStmt.Stmt) == SqliteNative.Row)
+                        resultCount = SqliteNative.ColumnInt(cntStmt.Stmt, 0);
+                }
+                totalFiles = resultCount + dedupedCount;
+            }
+            _currentLibraryKey = libKey;
+            RefreshLibraryStatsFromSqliteLocked(db, libKey, normRoots, dedupedCount);
+            return true;
+        }
+    }
+
+    private static void SqliteRebuildAndActivateLibraryMac(
+        List<string> roots, List<AccountDescriptor> accounts, bool recursive, bool dedupe,
+        out int resultCount, out int dedupedCount)
+    {
+        var normRoots = NormalizeDistinctRoots(roots);
+        string libKey = ComputeLibraryKeyMac(normRoots, recursive, dedupe);
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            RebuildLibraryProjectionLocked(db, libKey, normRoots, accounts, recursive, dedupe, out resultCount, out dedupedCount);
+            _currentLibraryKey = libKey;
+            RefreshLibraryStatsFromSqliteLocked(db, libKey, normRoots, dedupedCount);
+        }
+    }
+
+    private static void RefreshLibraryStatsFromSqliteLocked(IntPtr db, string libraryKey, IReadOnlyList<string> roots, int dedupedCount)
+    {
+        var stats = NewEmptyStats();
+        var qqCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        int ntqq = 0;
+        int animCount = 0;
+        int tomatoCount = 0;
+
+        using (var stmt = new SqliteStmtScope(db, @"
+            SELECT source, is_tomato, CASE WHEN anim_kind IN ('g','w') THEN 1 ELSE 0 END, COUNT(*)
+            FROM library_image
+            WHERE library_key = ?1
+            GROUP BY 1, 2, 3;"))
+        {
+            SqliteNative.BindText(stmt.Stmt, 1, libraryKey);
+            while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+            {
+                string src = SqliteNative.ColText(stmt.Stmt, 0);
+                if (string.IsNullOrEmpty(src)) src = "none";
+                int isTom = SqliteNative.ColumnInt(stmt.Stmt, 1);
+                int isAnim = SqliteNative.ColumnInt(stmt.Stmt, 2);
+                int cnt = SqliteNative.ColumnInt(stmt.Stmt, 3);
+
+                stats["all"] = stats["all"] + cnt;
+                stats.TryGetValue(src, out int cur);
+                stats[src] = cur + cnt;
+                if (src != "none" || isTom == 1 || isAnim == 1)
+                    stats["ai"] = stats["ai"] + cnt;
+                if (src == "none" && isTom == 1)
+                {
+                    stats["tomato"] = stats["tomato"] + cnt;
+                    tomatoCount += cnt;
+                }
+                if (isAnim == 1)
+                    animCount += cnt;
+            }
+        }
+
+        using (var stmt = new SqliteStmtScope(db,
+            "SELECT sender_qq, COUNT(*) FROM library_image WHERE library_key = ?1 AND sender_qq != '' GROUP BY sender_qq;"))
+        {
+            SqliteNative.BindText(stmt.Stmt, 1, libraryKey);
+            while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+            {
+                string qq = SqliteNative.ColText(stmt.Stmt, 0);
+                int cnt = SqliteNative.ColumnInt(stmt.Stmt, 1);
+                if (!string.IsNullOrEmpty(qq))
+                {
+                    qqCounts.TryGetValue(qq, out int c);
+                    qqCounts[qq] = c + cnt;
+                }
+            }
+        }
+
+        using (var stmt = new SqliteStmtScope(db,
+            "SELECT COUNT(*) FROM library_image WHERE library_key = ?1 AND (origin_tag != '' OR qq_media_key != '');"))
+        {
+            SqliteNative.BindText(stmt.Stmt, 1, libraryKey);
+            if (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                ntqq = SqliteNative.ColumnInt(stmt.Stmt, 0);
+        }
+
+        // Fold transient unreadable uncached records if any
+        List<ImageRecord> transSnap;
+        lock (_stateLock) { transSnap = new List<ImageRecord>(_macTransientRecords); }
+        foreach (var r in transSnap)
+        {
+            stats["all"] = stats["all"] + 1;
+            string s = string.IsNullOrEmpty(r.source) ? "none" : r.source;
+            stats.TryGetValue(s, out int cur);
+            stats[s] = cur + 1;
+            if (s != "none") stats["ai"] = stats["ai"] + 1;
+            if (!string.IsNullOrEmpty(r.sender_qq))
+            {
+                qqCounts.TryGetValue(r.sender_qq, out int qc);
+                qqCounts[r.sender_qq] = qc + 1;
+            }
+            if (!string.IsNullOrEmpty(r.origin_tag) || !string.IsNullOrEmpty(r.md5)) ntqq++;
+        }
+
+        bool isQqLib = string.Equals(_currentLibraryKind, "qq_all", StringComparison.OrdinalIgnoreCase)
+            || (roots != null && roots.Any(IsQqLibraryFolder))
+            || IsQqLibraryFolder(_currentFolder)
+            || (stats["all"] > 0 && ntqq * 10 >= stats["all"] * 3);
+
+        int unmatched = 0;
+        if (isQqLib)
+        {
+            var checkMd5s = new List<string>();
+            using (var stmt = new SqliteStmtScope(db,
+                "SELECT qq_media_key FROM library_image WHERE library_key = ?1 AND source != 'none' AND sender_qq = '';"))
+            {
+                SqliteNative.BindText(stmt.Stmt, 1, libraryKey);
+                while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                {
+                    string m = SqliteNative.ColText(stmt.Stmt, 0);
+                    if (m.Length == 0) unmatched++;
+                    else checkMd5s.Add(m);
+                }
+            }
+            if (checkMd5s.Count > 0)
+            {
+                lock (_srcLock)
+                {
+                    EnsureSourcesForMd5sLocked(checkMd5s, false);
+                    foreach (string m in checkMd5s)
+                        if (!_srcByMd5.TryGetValue(m, out var sl) || sl.Count == 0) unmatched++;
+                }
+            }
+            foreach (var r in transSnap)
+            {
+                if (!string.Equals(r.source, "none", StringComparison.Ordinal) && r.group_id == -1 && string.IsNullOrEmpty(r.sender_qq))
+                    unmatched++;
+            }
+        }
+
+        int animDone = 0;
+        using (var stmt = new SqliteStmtScope(db, @"
+            SELECT COUNT(*)
+            FROM library_image li
+            JOIN file_analysis fa ON fa.file_id = li.rep_file_id AND fa.mtime = li.rep_mtime AND fa.size = li.rep_size
+            WHERE li.library_key = ?1 AND fa.anim_kind != '';"))
+        {
+            SqliteNative.BindText(stmt.Stmt, 1, libraryKey);
+            if (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                animDone = SqliteNative.ColumnInt(stmt.Stmt, 0);
+        }
+
+        int tomatoTotal = 0, tomatoDone = 0;
+        using (var stmt = new SqliteStmtScope(db, @"
+            SELECT COUNT(*),
+                   SUM(CASE WHEN fa.tomato_state >= 0 THEN 1 ELSE 0 END)
+            FROM library_image li
+            LEFT JOIN file_analysis fa ON fa.file_id = li.rep_file_id AND fa.mtime = li.rep_mtime AND fa.size = li.rep_size
+            WHERE li.library_key = ?1
+              AND li.source = 'none'
+              AND li.rep_size >= ?2
+              AND lower(li.rep_path) NOT LIKE '%.gif';"))
+        {
+            SqliteNative.BindText(stmt.Stmt, 1, libraryKey);
+            SqliteNative.BindInt64(stmt.Stmt, 2, 30 * 1024);
+            if (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+            {
+                tomatoTotal = SqliteNative.ColumnInt(stmt.Stmt, 0);
+                tomatoDone = SqliteNative.ColumnInt(stmt.Stmt, 1);
+            }
+        }
+
+        lock (_stateLock)
+        {
+            _stats = stats;
+            _qqCounts = qqCounts;
+            _unmatchedAiCount = unmatched;
+            _isQqLibrary = isQqLib;
+            _dedupedCount = dedupedCount;
+            _animTotal = stats["all"];
+            _animDone = animDone;
+            _animCount = animCount;
+            _tomatoTotal = tomatoTotal;
+            _tomatoDone = tomatoDone;
+            _tomatoCount = tomatoCount;
+        }
+        Interlocked.Increment(ref _animVersion);
+    }
+
+    // ---------- Record Hydration & Bounded LRU ----------
+    private static ImageRecord HydrateRecordFromLibRow(
+        IntPtr stmt, int idCol, int fileIdCol, int pathCol, int mtimeCol, int sizeCol,
+        int displayTimeCol, int chatTimeCol, int sourceCol, int modelCol, int familyCol,
+        int originCol, int senderQqCol, int qqMkCol, int isTomatoCol, int animKindCol, int acctsCsvCol)
+    {
+        int id = SqliteNative.ColumnInt(stmt, idCol);
+        long fileId = SqliteNative.ColumnInt64(stmt, fileIdCol);
+        string path = SqliteNative.ColText(stmt, pathCol);
+        long mtime = SqliteNative.ColumnInt64(stmt, mtimeCol);
+        long size = SqliteNative.ColumnInt64(stmt, sizeCol);
+        long displayTime = SqliteNative.ColumnInt64(stmt, displayTimeCol);
+        long chatTime = SqliteNative.ColumnInt64(stmt, chatTimeCol);
+        string src = SqliteNative.ColText(stmt, sourceCol);
+        if (string.IsNullOrEmpty(src)) src = "none";
+        string mdl = SqliteNative.ColText(stmt, modelCol);
+        string origin = SqliteNative.ColText(stmt, originCol);
+        string senderQq = SqliteNative.ColText(stmt, senderQqCol);
+        string qqmk = SqliteNative.ColText(stmt, qqMkCol);
+        bool isTom = SqliteNative.ColumnInt(stmt, isTomatoCol) != 0;
+        string animStr = SqliteNative.ColText(stmt, animKindCol);
+        string acctsCsv = SqliteNative.ColText(stmt, acctsCsvCol);
+
+        ParseAccountsCsv(acctsCsv, out string primaryAcct, out string[] extraAccts);
+        char animCh = '\0';
+        if (animStr == "g") animCh = 'g';
+        else if (animStr == "w") animCh = 'w';
+        else if (animStr == "-") animCh = '-';
+
+        var rec = new ImageRecord
+        {
+            id = id,
+            _fileId = fileId,
+            path = path,
+            name = Path.GetFileName(path) ?? "",
+            source = string.Intern(src),
+            model = mdl.Length == 0 ? "" : string.Intern(mdl),
+            model_lower = mdl.Length == 0 ? "" : string.Intern(LowerShared(mdl)),
+            sender_qq = senderQq.Length == 0 ? "" : string.Intern(senderQq),
+            origin_tag = origin.Length == 0 ? "" : string.Intern(origin),
+            mtime = mtime,
+            chat_time = chatTime,
+            display_time = displayTime,
+            size = size,
+            md5 = qqmk,
+            account = primaryAcct,
+            extra_accounts = extraAccts,
+            _isTomato = isTom,
+            anim = animCh
+        };
+        return rec;
+    }
+
+    private static void HydrateSourceDisplayFieldsLocked(ImageRecord r)
+    {
+        if (r == null) return;
+        EnsureDirectoriesLoadedLocked();
+        if (!string.IsNullOrEmpty(r.md5) && TryGetPrimarySourceLocked(r.md5, out Sighting s))
+        {
+            r.sender_qq = s.Qq.ToString(CultureInfo.InvariantCulture);
+            r.group_id = s.Group;
+            r.source_kind = s.Kind.ToString();
+            r.sender_name = DisplayNameLocked(s.Qq, s.Group);
+            long ct = TryGetEarliestChatTimeTicksLocked(r.md5);
+            if (ct > 0) r.chat_time = ct;
+        }
+        else
+        {
+            r.group_id = -1;
+            bool hasQq = long.TryParse(r.sender_qq, out long q);
+            r.source_kind = hasQq ? "legacy" : "";
+            r.sender_name = hasQq ? DisplayNameLocked(q, 0) : "";
+        }
+    }
+
+    private static ImageRecord GetLibraryRecordByIdMac(int id)
+    {
+        if (id <= 0) return null;
+        lock (_stateLock)
+        {
+            for (int i = 0; i < _macTransientRecords.Count; i++)
+                if (_macTransientRecords[i].id == id) return _macTransientRecords[i];
+        }
+        string libKey = _currentLibraryKey;
+        if (string.IsNullOrEmpty(libKey)) return null;
+        int gen = Volatile.Read(ref _macProjCacheGen);
+        long lruKey = ((long)gen << 32) | (uint)id;
+        if (_macRecordLru.TryGet(lruKey, out var cached) && cached != null)
+            return cached;
+
+        ImageRecord rec = null;
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            using (var stmt = new SqliteStmtScope(db, @"
+                SELECT li.id, li.rep_file_id, li.rep_path, li.rep_mtime, li.rep_size, li.display_time, li.rep_chat_time,
+                       li.source, li.model, li.family, li.origin_tag, li.sender_qq, li.qq_media_key,
+                       li.is_tomato, li.anim_kind, li.accounts_csv,
+                       COALESCE(fa.anim_kind, ''), COALESCE(fa.tomato_state, -1), COALESCE(fa.tomato_dir, 0), COALESCE(fa.tomato_src_path, '')
+                FROM library_image li
+                LEFT JOIN file_analysis fa ON fa.file_id = li.rep_file_id AND fa.mtime = li.rep_mtime AND fa.size = li.rep_size
+                WHERE li.id = ?1 AND li.library_key = ?2
+                LIMIT 1;"))
+            {
+                SqliteNative.BindInt(stmt.Stmt, 1, id);
+                SqliteNative.BindText(stmt.Stmt, 2, libKey);
+                if (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                {
+                    rec = HydrateRecordFromLibRow(stmt.Stmt, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+                    string faAnim = SqliteNative.ColText(stmt.Stmt, 16);
+                    if (faAnim.Length > 0 && rec.anim == '\0') rec.anim = faAnim[0];
+                    int faTom = SqliteNative.ColumnInt(stmt.Stmt, 17);
+                    if (faTom == 1) rec._isTomato = true;
+                    rec._tomatoDir = SqliteNative.ColumnInt(stmt.Stmt, 18);
+                    rec._tomatoSrcPath = SqliteNative.ColText(stmt.Stmt, 19);
+                }
+            }
+        }
+        if (rec != null)
+        {
+            lock (_srcLock)
+            {
+                if (!string.IsNullOrEmpty(rec.md5) && rec.md5.Length == 32)
+                    EnsureSourcesForMd5sLocked(new[] { rec.md5 }, false);
+                HydrateSourceDisplayFieldsLocked(rec);
+            }
+            if (Volatile.Read(ref _macProjCacheGen) == gen)
+                _macRecordLru.Set(lruKey, rec);
+        }
+        return rec;
+    }
+
+    private static void EnsureRecordPayloadLoadedMac(ImageRecord rec)
+    {
+        if (rec == null || rec.origin_tag == "drop" || rec._payloadLoaded) return;
+        long fid = rec._fileId;
+        var pKey = (fid, rec.mtime, rec.size);
+        if (fid > 0 && _macPayloadLru.TryGet(pKey, out var cached))
+        {
+            rec.prompt = cached.Prompt;
+            rec.prompt_lower = cached.PromptLower;
+            rec.neg_start = cached.NegStart;
+            rec._payloadLoaded = true;
+            return;
+        }
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            string sql = fid > 0
+                ? "SELECT fp.prompt, fp.prompt_lower, fp.neg_start, f.file_id FROM file f LEFT JOIN file_payload fp ON fp.file_id = f.file_id WHERE f.file_id = ?1 LIMIT 1;"
+                : "SELECT fp.prompt, fp.prompt_lower, fp.neg_start, f.file_id FROM file f LEFT JOIN file_payload fp ON fp.file_id = f.file_id WHERE f.path = ?1 LIMIT 1;";
+            using (var stmt = new SqliteStmtScope(db, sql))
+            {
+                if (fid > 0) SqliteNative.BindInt64(stmt.Stmt, 1, fid);
+                else SqliteNative.BindText(stmt.Stmt, 1, rec.path);
+                if (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                {
+                    string pr = SqliteNative.ColText(stmt.Stmt, 0);
+                    string prLow = SqliteNative.ColText(stmt.Stmt, 1);
+                    int negStart = SqliteNative.ColumnInt(stmt.Stmt, 2);
+                    long actualFid = SqliteNative.ColumnInt64(stmt.Stmt, 3);
+                    if (prLow.Length == 0 && pr.Length > 0)
+                        prLow = BuildSearchLower(pr, out negStart);
+                    rec.prompt = pr;
+                    rec.prompt_lower = prLow;
+                    rec.neg_start = negStart;
+                    rec._fileId = actualFid;
+                    rec._payloadLoaded = true;
+                    _macPayloadLru.Set((actualFid, rec.mtime, rec.size), (pr, prLow, negStart));
+                    return;
+                }
+            }
+        }
+        rec._payloadLoaded = true;
+    }
+
+    private static ImageRecord SqliteFindLibraryRecordByMd5Mac(string md5)
+    {
+        if (string.IsNullOrEmpty(md5)) return null;
+        string libKey = _currentLibraryKey;
+        if (string.IsNullOrEmpty(libKey)) return null;
+        int id = 0;
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            using (var stmt = new SqliteStmtScope(db,
+                "SELECT id FROM library_image WHERE library_key = ?1 AND qq_media_key = ?2 LIMIT 1;"))
+            {
+                SqliteNative.BindText(stmt.Stmt, 1, libKey);
+                SqliteNative.BindText(stmt.Stmt, 2, md5.ToLowerInvariant());
+                if (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                    id = SqliteNative.ColumnInt(stmt.Stmt, 0);
+            }
+        }
+        return id > 0 ? GetLibraryRecordByIdMac(id) : null;
+    }
+
+    // ---------- Query & Filtering ----------
+    private sealed class SqlBindParam
+    {
+        public string Text;
+        public long IntVal;
+        public bool IsInt;
+        public static SqlBindParam Str(string s) => new() { Text = s ?? "" };
+        public static SqlBindParam Num(long n) => new() { IntVal = n, IsInt = true };
+    }
+
+    private sealed class PreparedQueryContext
+    {
+        public string LibraryKey = "";
+        public string NormSrc = "all";
+        public string Origin = "all";
+        public string Model = "";
+        public string Family = "";
+        public string FamilyPrefix;
+        public string SubRoot;
+        public string Subdir = "";
+        public string AccountFilterId = "";
+        public HashSet<string> QqTargets = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> FavSet = new(StringComparer.OrdinalIgnoreCase);
+        public bool FavOnly;
+        public long GroupFilter;
+        public bool HasGroupFilter;
+        public HashSet<string> GroupMd5s;
+        public List<string> Includes = new();
+        public List<string> Excludes = new();
+        public List<string> ExactInc = new();
+        public List<string> ExactExc = new();
+        public bool HasTextFilter;
+        public string PromptScope = "pos";
+        public bool ModelCounts = true;
+        public long FromTicks = -1;
+        public long ToTicks = -1;
+        public HashSet<string> Stars;
+        public HashSet<int> KeepIds;
+        public HashSet<int> OnlyIds;
+        public string Sort = "new";
+        public bool NeedPayloadJoin;
+        public bool NeedStarFilter => Stars != null;
+        public bool NeedStarSort => Sort == "star_new" || Sort == "star_old";
+        public bool NeedCSharpVerify => HasTextFilter || HasGroupFilter || NeedStarFilter || NeedStarSort
+            || FamilyPrefix != null || Subdir == "." || (OnlyIds != null && OnlyIds.Count > 500)
+            || FavOnly || QqTargets.Count > 500;
+    }
+
+    private static PreparedQueryContext PrepareQueryContextMac(FilterSpec spec)
+    {
+        var ctx = new PreparedQueryContext
+        {
+            LibraryKey = _currentLibraryKey,
+            NormSrc = (spec.source ?? "all").Trim().ToLowerInvariant(),
+            Origin = string.IsNullOrEmpty(spec.origin) ? "all" : spec.origin,
+            Model = spec.model ?? "",
+            Family = spec.family ?? "",
+            Sort = spec.sort ?? "new",
+            FavOnly = spec.fav_only,
+            PromptScope = spec.prompt_scope == "neg" || spec.prompt_scope == "all" ? spec.prompt_scope : "pos"
+        };
+        ctx.FamilyPrefix = ctx.Family.Length > 1 && ctx.Family.EndsWith("*") ? ctx.Family.Substring(0, ctx.Family.Length - 1) : null;
+        ctx.ModelCounts = ctx.PromptScope != "neg";
+
+        string subdir = (spec.subdir ?? "").Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
+        ctx.Subdir = subdir;
+        if (subdir.Length > 0)
+        {
+            string cur; int rootCount;
+            lock (_stateLock) { cur = _currentFolder ?? ""; rootCount = _currentRoots.Count; }
+            if (rootCount <= 1 && cur.Length > 0 && Path.IsPathRooted(cur))
+                ctx.SubRoot = DirectoryPrefix(cur);
+        }
+
+        List<QqFavorite> favSnap;
+        List<AccountDescriptor> acctSnap;
+        lock (_stateLock)
+        {
+            favSnap = _config.fav_qqs != null ? new List<QqFavorite>(_config.fav_qqs) : new List<QqFavorite>();
+            acctSnap = new List<AccountDescriptor>(_currentAccounts);
+        }
+        string acctId = spec.account ?? "";
+        if (acctId.Length > 0 && !acctSnap.Any(a => string.Equals(a.Id, acctId, StringComparison.OrdinalIgnoreCase)))
+        {
+            var byLabel = acctSnap.FirstOrDefault(a => string.Equals(a.Label, acctId, StringComparison.OrdinalIgnoreCase));
+            if (byLabel != null) acctId = byLabel.Id;
+        }
+        ctx.AccountFilterId = acctId;
+        foreach (var f in favSnap) if (f != null && !string.IsNullOrEmpty(f.qq)) ctx.FavSet.Add(f.qq);
+
+        foreach (string rawTok in (spec.qq ?? "").Split(new[] { ',', '，', ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            string tok = rawTok.Trim();
+            if (string.IsNullOrEmpty(tok)) continue;
+            ctx.QqTargets.Add(tok);
+            foreach (var fav in favSnap)
+                if (fav != null && !string.IsNullOrEmpty(fav.qq) && !string.IsNullOrEmpty(fav.note) && fav.note.IndexOf(tok, StringComparison.OrdinalIgnoreCase) >= 0)
+                    ctx.QqTargets.Add(fav.qq);
+            if (!PureQqRe.IsMatch(tok)) lock (_srcLock) { EnsureDirectoriesLoadedLocked(); foreach (string q in FindQqByNameLocked(tok)) ctx.QqTargets.Add(q); }
+        }
+
+        if (!string.IsNullOrEmpty(spec.group))
+        {
+            if (spec.group == "unknown") { ctx.GroupFilter = -1; ctx.HasGroupFilter = true; }
+            else if (long.TryParse(spec.group, out long gf)) { ctx.GroupFilter = gf; ctx.HasGroupFilter = true; }
+        }
+        if (ctx.HasGroupFilter)
+        {
+            EnsureLibrarySourcesLoadedMac();
+            if (ctx.GroupFilter != -1)
+            {
+                var md5s = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                lock (_srcLock)
+                {
+                    foreach (var kv in _srcByMd5)
+                        foreach (var s in kv.Value)
+                            if (s.Group == ctx.GroupFilter) { md5s.Add(kv.Key); break; }
+                }
+                ctx.GroupMd5s = md5s;
+            }
+        }
+
+        foreach (System.Text.RegularExpressions.Match tm in SearchTokenRe.Matches(spec.prompt ?? ""))
+        {
+            string tok = tm.Value.Trim();
+            bool neg = tok.Length > 1 && tok[0] == '-';
+            if (neg) tok = tok.Substring(1);
+            bool exact = tok.Length >= 2 && ((tok[0] == '"' && tok[tok.Length - 1] == '"') || (tok[0] == '“' && tok[tok.Length - 1] == '”'));
+            if (exact) tok = tok.Substring(1, tok.Length - 2).Trim();
+            tok = tok.ToLowerInvariant();
+            if (tok.Length == 0 || tok == "-") continue;
+            if (exact) (neg ? ctx.ExactExc : ctx.ExactInc).Add(tok);
+            else (neg ? ctx.Excludes : ctx.Includes).Add(tok);
+        }
+        ctx.HasTextFilter = ctx.Includes.Count + ctx.Excludes.Count + ctx.ExactInc.Count + ctx.ExactExc.Count > 0;
+        ctx.NeedPayloadJoin = ctx.HasTextFilter;
+
+        ctx.FromTicks = LocalDateToUtcTicks(spec.date_from, false);
+        ctx.ToTicks = LocalDateToUtcTicks(spec.date_to, true);
+        if (spec.starred_only) ctx.Stars = GetStarKeysSnapshot();
+        ctx.KeepIds = spec.starred_only && spec.keep_ids != null && spec.keep_ids.Count > 0 ? new HashSet<int>(spec.keep_ids) : null;
+        ctx.OnlyIds = spec.only_ids != null && spec.only_ids.Count > 0 ? new HashSet<int>(spec.only_ids) : null;
+        return ctx;
+    }
+
+    private static bool HasNonAscii(string s)
+    {
+        for (int i = 0; i < s.Length; i++) if (s[i] > 127) return true;
+        return false;
+    }
+
+    private static string BuildWhereClause(PreparedQueryContext ctx, List<SqlBindParam> parms, out bool impossible)
+    {
+        impossible = false;
+        var clauses = new List<string> { "li.library_key = ?" + (parms.Count + 1) };
+        parms.Add(SqlBindParam.Str(ctx.LibraryKey));
+
+        if (ctx.OnlyIds != null)
+        {
+            if (ctx.OnlyIds.Count == 0) { impossible = true; return ""; }
+            if (ctx.OnlyIds.Count <= 500)
+            {
+                var idMarks = new List<string>(ctx.OnlyIds.Count);
+                foreach (int id in ctx.OnlyIds)
+                {
+                    parms.Add(SqlBindParam.Num(id));
+                    idMarks.Add("?" + parms.Count);
+                }
+                clauses.Add("li.id IN (" + string.Join(",", idMarks) + ")");
+            }
+        }
+
+        if (ctx.NormSrc == "anim")
+            clauses.Add("li.anim_kind IN ('g','w')");
+        else if (ctx.NormSrc == "ai")
+            clauses.Add("(li.source != 'none' OR li.is_tomato = 1 OR li.anim_kind IN ('g','w'))");
+        else if (ctx.NormSrc == "tomato")
+            clauses.Add("(li.source = 'none' AND li.is_tomato = 1)");
+        else if (ctx.NormSrc == "meta")
+            clauses.Add("li.source != 'none'");
+        else if (ctx.NormSrc != "all")
+        {
+            parms.Add(SqlBindParam.Str(ctx.NormSrc));
+            clauses.Add("li.source = ?" + parms.Count);
+        }
+
+        if (ctx.Origin == "ori") clauses.Add("li.origin_tag = 'ori'");
+        else if (ctx.Origin == "thumb") clauses.Add("li.origin_tag = 'thumb'");
+        else if (ctx.Origin == "other") clauses.Add("li.origin_tag = ''");
+
+        if (ctx.AccountFilterId.Length > 0)
+        {
+            parms.Add(SqlBindParam.Str(ctx.AccountFilterId));
+            clauses.Add($"EXISTS (SELECT 1 FROM library_image_member m WHERE m.library_image_id = li.id AND m.account_id = ?{parms.Count} COLLATE NOCASE)");
+        }
+
+        if (ctx.SubRoot != null)
+        {
+            if (ctx.Subdir == ".")
+            {
+                PrefixBounds(ctx.SubRoot, out string p, out string u);
+                parms.Add(SqlBindParam.Str(p)); int pi = parms.Count;
+                parms.Add(SqlBindParam.Str(u)); int ui = parms.Count;
+                clauses.Add($"li.rep_path >= ?{pi} AND li.rep_path < ?{ui}");
+            }
+            else if (ctx.Subdir.Length > 0)
+            {
+                string subFull = Path.Combine(ctx.SubRoot, ctx.Subdir);
+                PrefixBounds(subFull, out string p, out string u);
+                parms.Add(SqlBindParam.Str(p)); int pi = parms.Count;
+                parms.Add(SqlBindParam.Str(u)); int ui = parms.Count;
+                clauses.Add($"li.rep_path >= ?{pi} AND li.rep_path < ?{ui}");
+            }
+        }
+
+        if (ctx.Model.Length > 0)
+        {
+            if (ctx.Model == UnknownModelKey) clauses.Add("li.source != 'none' AND li.model = ''");
+            else { parms.Add(SqlBindParam.Str(ctx.Model)); clauses.Add($"li.model = ?{parms.Count} COLLATE NOCASE"); }
+        }
+
+        if (ctx.Family.Length > 0)
+        {
+            if (ctx.Family == UnknownModelKey) clauses.Add("li.source != 'none' AND li.model = ''");
+            else if (ctx.FamilyPrefix != null)
+            {
+                parms.Add(SqlBindParam.Str(ctx.FamilyPrefix)); int pi = parms.Count;
+                string upper = ctx.FamilyPrefix.Substring(0, ctx.FamilyPrefix.Length - 1) + (char)(ctx.FamilyPrefix[ctx.FamilyPrefix.Length - 1] + 1);
+                parms.Add(SqlBindParam.Str(upper)); int ui = parms.Count;
+                clauses.Add($"li.family >= ?{pi} AND li.family < ?{ui}");
+            }
+            else
+            {
+                parms.Add(SqlBindParam.Str(ctx.Family));
+                clauses.Add($"li.family = ?{parms.Count}");
+            }
+        }
+
+        if (ctx.FromTicks >= 0) { parms.Add(SqlBindParam.Num(ctx.FromTicks)); clauses.Add($"li.display_time >= ?{parms.Count}"); }
+        if (ctx.ToTicks >= 0) { parms.Add(SqlBindParam.Num(ctx.ToTicks)); clauses.Add($"li.display_time < ?{parms.Count}"); }
+
+        if (ctx.FavOnly && ctx.FavSet.Count == 0) { impossible = true; return ""; }
+        if (ctx.QqTargets.Count > 0 && ctx.QqTargets.Count <= 500 && !ctx.FavOnly)
+        {
+            var marks = new List<string>(ctx.QqTargets.Count);
+            foreach (string q in ctx.QqTargets)
+            {
+                parms.Add(SqlBindParam.Str(q));
+                marks.Add("?" + parms.Count + " COLLATE NOCASE");
+            }
+            clauses.Add("li.sender_qq IN (" + string.Join(",", marks) + ")");
+        }
+
+        if (ctx.HasGroupFilter)
+        {
+            if (ctx.GroupFilter != -1)
+            {
+                if (ctx.GroupMd5s == null || ctx.GroupMd5s.Count == 0) { impossible = true; return ""; }
+                clauses.Add("li.qq_media_key != ''");
+            }
+        }
+
+        if (ctx.NeedStarFilter)
+        {
+            if (ctx.Stars.Count == 0 && (ctx.KeepIds == null || ctx.KeepIds.Count == 0))
+            {
+                impossible = true;
+                return "";
+            }
+        }
+
+        if (ctx.HasTextFilter)
+        {
+            if (ctx.PromptScope == "neg")
+                clauses.Add("fp.neg_start >= 0");
+            else if (!ctx.ModelCounts)
+                clauses.Add("fp.prompt_lower != ''");
+            else
+                clauses.Add("(fp.prompt_lower != '' OR li.model != '')");
+
+            foreach (string inc in ctx.Includes)
+            {
+                parms.Add(SqlBindParam.Str(inc)); int pi = parms.Count;
+                if (!ctx.ModelCounts)
+                    clauses.Add($"instr(fp.prompt_lower, ?{pi}) > 0");
+                else if (HasNonAscii(inc))
+                    clauses.Add($"(instr(fp.prompt_lower, ?{pi}) > 0 OR li.model != '')");
+                else
+                    clauses.Add($"(instr(fp.prompt_lower, ?{pi}) > 0 OR instr(lower(li.model), ?{pi}) > 0)");
+            }
+            foreach (string tag in ctx.ExactInc)
+            {
+                string tSpace = tag.IndexOf('_') >= 0 ? tag.Replace('_', ' ') : tag;
+                string tUnder = tag.IndexOf(' ') >= 0 ? tag.Replace(' ', '_') : tag;
+                var orParts = new List<string>();
+                parms.Add(SqlBindParam.Str(tSpace));
+                orParts.Add($"instr(fp.prompt_lower, ?{parms.Count}) > 0");
+                if (tUnder != tSpace)
+                {
+                    parms.Add(SqlBindParam.Str(tUnder));
+                    orParts.Add($"instr(fp.prompt_lower, ?{parms.Count}) > 0");
+                }
+                if (ctx.ModelCounts)
+                {
+                    parms.Add(SqlBindParam.Str(tag));
+                    orParts.Add(HasNonAscii(tag) ? "li.model != ''" : $"lower(li.model) = ?{parms.Count}");
+                }
+                clauses.Add("(" + string.Join(" OR ", orParts) + ")");
+            }
+        }
+
+        return string.Join(" AND ", clauses);
+    }
+
+    private static string BuildOrderByClause(string sort)
+    {
+        return (sort ?? "new") switch
+        {
+            "old" => "ORDER BY li.display_time ASC, li.id DESC",
+            "size_desc" => "ORDER BY li.rep_size DESC, li.display_time DESC, li.id DESC",
+            "size_asc" => "ORDER BY li.rep_size ASC, li.display_time DESC, li.id DESC",
+            _ => "ORDER BY li.display_time DESC, li.id DESC",
+        };
+    }
+
+    private static void BindParams(IntPtr stmt, List<SqlBindParam> parms)
+    {
+        for (int i = 0; i < parms.Count; i++)
+        {
+            var p = parms[i];
+            if (p.IsInt) SqliteNative.BindInt64(stmt, i + 1, p.IntVal);
+            else SqliteNative.BindText(stmt, i + 1, p.Text);
+        }
+    }
+
+    private static bool VerifyCandidateRow(
+        PreparedQueryContext ctx, int id, string repPath, string qqMediaKey, string senderQq,
+        string family, string modelLower, string promptLower, int negStart)
+    {
+        if (ctx.OnlyIds != null && !ctx.OnlyIds.Contains(id)) return false;
+        if (ctx.SubRoot != null && ctx.Subdir == "." && !InSubdir(repPath, ctx.SubRoot, ".")) return false;
+        if (ctx.FamilyPrefix != null && !FamilyInGroup(family, ctx.FamilyPrefix)) return false;
+        if (ctx.FavOnly && (string.IsNullOrEmpty(senderQq) || !ctx.FavSet.Contains(senderQq))) return false;
+        if (ctx.QqTargets.Count > 0 && (string.IsNullOrEmpty(senderQq) || !ctx.QqTargets.Contains(senderQq))) return false;
+        if (ctx.HasGroupFilter)
+        {
+            if (ctx.GroupFilter == -1)
+            {
+                if (!string.IsNullOrEmpty(qqMediaKey))
+                {
+                    lock (_srcLock) { if (_srcByMd5 != null && _srcByMd5.TryGetValue(qqMediaKey, out var sl) && sl.Count > 0) return false; }
+                }
+            }
+            else if (string.IsNullOrEmpty(qqMediaKey) || !ctx.GroupMd5s.Contains(qqMediaKey))
+                return false;
+        }
+        if (ctx.NeedStarFilter)
+        {
+            string starKey = !string.IsNullOrEmpty(qqMediaKey) ? qqMediaKey : ("path:" + PathKey(repPath));
+            if (!ctx.Stars.Contains(starKey) && (ctx.KeepIds == null || !ctx.KeepIds.Contains(id))) return false;
+        }
+        if (ctx.HasTextFilter)
+        {
+            var r = new ImageRecord
+            {
+                model_lower = modelLower,
+                prompt_lower = promptLower ?? "",
+                neg_start = negStart
+            };
+            bool hasText = PromptRange(r, ctx.PromptScope, out int from, out int to);
+            bool hasModel = ctx.ModelCounts && !string.IsNullOrEmpty(modelLower);
+            if (!hasText && !hasModel) return false;
+            foreach (string tag in ctx.ExactInc) if (!MatchesExactTag(r, tag, hasText, from, to, hasModel)) return false;
+            foreach (string tag in ctx.ExactExc) if (MatchesExactTag(r, tag, hasText, from, to, hasModel)) return false;
+            foreach (string inc in ctx.Includes)
+            {
+                bool inP = hasText && ContainsIn(r.prompt_lower, inc, from, to);
+                bool inM = hasModel && modelLower.IndexOf(inc, StringComparison.Ordinal) >= 0;
+                if (!inP && !inM) return false;
+            }
+            foreach (string exc in ctx.Excludes)
+            {
+                bool inP = hasText && ContainsIn(r.prompt_lower, exc, from, to);
+                bool inM = hasModel && modelLower.IndexOf(exc, StringComparison.Ordinal) >= 0;
+                if (inP || inM) return false;
+            }
+        }
+        return true;
+    }
+
+    private static List<ImageRecord> FetchHydratedPageByIdsLocked(
+        IntPtr db, string libKey, IReadOnlyList<int> pageIds,
+        Dictionary<int, (string Preview, int PromptLen)> outPreviews)
+    {
+        var byId = new Dictionary<int, ImageRecord>(pageIds.Count);
+        if (pageIds.Count == 0) return new List<ImageRecord>();
+
+        var idMarks = new List<string>(pageIds.Count);
+        for (int i = 0; i < pageIds.Count; i++) idMarks.Add("?" + (i + 2));
+        string sql = $@"
+            SELECT li.id, li.rep_file_id, li.rep_path, li.rep_mtime, li.rep_size, li.display_time, li.rep_chat_time,
+                   li.source, li.model, li.family, li.origin_tag, li.sender_qq, li.qq_media_key,
+                   li.is_tomato, li.anim_kind, li.accounts_csv,
+                   substr(COALESCE(fp.prompt, ''), 1, 241), length(COALESCE(fp.prompt, ''))
+            FROM library_image li
+            LEFT JOIN file_payload fp ON fp.file_id = li.rep_file_id
+            WHERE li.library_key = ?1 AND li.id IN ({string.Join(",", idMarks)});";
+        using (var stmt = new SqliteStmtScope(db, sql))
+        {
+            SqliteNative.BindText(stmt.Stmt, 1, libKey);
+            for (int i = 0; i < pageIds.Count; i++) SqliteNative.BindInt(stmt.Stmt, i + 2, pageIds[i]);
+            while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+            {
+                var rec = HydrateRecordFromLibRow(stmt.Stmt, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+                if (outPreviews != null)
+                {
+                    string pv = SqliteNative.ColText(stmt.Stmt, 16);
+                    int plen = SqliteNative.ColumnInt(stmt.Stmt, 17);
+                    outPreviews[rec.id] = (PromptPreview(pv), plen);
+                }
+                byId[rec.id] = rec;
+            }
+        }
+        var result = new List<ImageRecord>(pageIds.Count);
+        foreach (int id in pageIds) if (byId.TryGetValue(id, out var r)) result.Add(r);
+        return result;
+    }
+
+    private static List<ImageRecord> FilterTransientRecords(FilterSpec spec)
+    {
+        List<ImageRecord> trans;
+        lock (_stateLock) { trans = new List<ImageRecord>(_macTransientRecords); }
+        if (trans.Count == 0) return trans;
+        // Apply standard in-memory filter on transient records (rare <= few items)
+        return FilterRecordList(trans, spec);
+    }
+
+    private static Dictionary<string, object> QueryRecordsMac(FilterSpec spec, int page, int pageSize, string jumpDate, int jumpId)
+    {
+        pageSize = ClampPageSize(pageSize);
+        if (spec.similar_to > 0)
+            return QuerySimilarRecordsMac(spec, page, pageSize);
+
+        var ctx = PrepareQueryContextMac(spec);
+        var transMatches = FilterTransientRecords(spec);
+        var previews = new Dictionary<int, (string Preview, int PromptLen)>();
+
+        if (string.IsNullOrEmpty(ctx.LibraryKey))
+            return new Dictionary<string, object> { { "total", 0 }, { "page", 1 }, { "pages", 1 }, { "page_size", pageSize }, { "run_id", RunId }, { "items", new List<Dictionary<string, object>>() } };
+
+        var parms = new List<SqlBindParam>();
+        string whereSql = BuildWhereClause(ctx, parms, out bool impossible);
+        string orderSql = BuildOrderByClause(ctx.Sort);
+
+        int total = 0;
+        int jumpedIndex = -1;
+        List<ImageRecord> pageRecords = new();
+
+        if (!impossible)
+        {
+            lock (_cacheFileLock)
+            {
+                IntPtr db = EnsureCacheDbOpenedLocked();
+                bool canFastPage = !ctx.NeedCSharpVerify && string.IsNullOrEmpty(jumpDate) && jumpId <= 0 && transMatches.Count == 0;
+
+                if (canFastPage)
+                {
+                    using (var cntStmt = new SqliteStmtScope(db, $"SELECT COUNT(*) FROM library_image li WHERE {whereSql};"))
+                    {
+                        BindParams(cntStmt.Stmt, parms);
+                        if (SqliteNative.Step(cntStmt.Stmt) == SqliteNative.Row)
+                            total = SqliteNative.ColumnInt(cntStmt.Stmt, 0);
+                    }
+                    int pagesFast = Math.Max(1, (total + pageSize - 1) / pageSize);
+                    page = Math.Max(1, Math.Min(page, pagesFast));
+                    int startFast = Math.Max(0, (page - 1) * pageSize);
+
+                    string pageSql = $@"
+                        SELECT li.id, li.rep_file_id, li.rep_path, li.rep_mtime, li.rep_size, li.display_time, li.rep_chat_time,
+                               li.source, li.model, li.family, li.origin_tag, li.sender_qq, li.qq_media_key,
+                               li.is_tomato, li.anim_kind, li.accounts_csv,
+                               substr(COALESCE(fp.prompt, ''), 1, 241), length(COALESCE(fp.prompt, ''))
+                        FROM library_image li
+                        LEFT JOIN file_payload fp ON fp.file_id = li.rep_file_id
+                        WHERE {whereSql}
+                        {orderSql}
+                        LIMIT {pageSize} OFFSET {startFast};";
+                    using (var stmt = new SqliteStmtScope(db, pageSql))
+                    {
+                        BindParams(stmt.Stmt, parms);
+                        while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                        {
+                            var rec = HydrateRecordFromLibRow(stmt.Stmt, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+                            string pv = SqliteNative.ColText(stmt.Stmt, 16);
+                            int plen = SqliteNative.ColumnInt(stmt.Stmt, 17);
+                            previews[rec.id] = (PromptPreview(pv), plen);
+                            pageRecords.Add(rec);
+                        }
+                    }
+                }
+                else
+                {
+                    var matchedIds = new List<(int Id, long DisplayTime, long Size, string StarKey)>();
+                    string joinSql = ctx.NeedPayloadJoin ? "LEFT JOIN file_payload fp ON fp.file_id = li.rep_file_id" : "";
+                    string selectCols = ctx.NeedCSharpVerify
+                        ? "li.id, li.display_time, li.rep_size, li.rep_path, li.qq_media_key, li.sender_qq, li.family, li.model"
+                          + (ctx.NeedPayloadJoin ? ", COALESCE(fp.prompt_lower, ''), COALESCE(fp.neg_start, -1)" : "")
+                        : "li.id, li.display_time, li.rep_size";
+
+                    using (var stmt = new SqliteStmtScope(db, $"SELECT {selectCols} FROM library_image li {joinSql} WHERE {whereSql} {orderSql};"))
+                    {
+                        BindParams(stmt.Stmt, parms);
+                        while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                        {
+                            int id = SqliteNative.ColumnInt(stmt.Stmt, 0);
+                            long dt = SqliteNative.ColumnInt64(stmt.Stmt, 1);
+                            long sz = SqliteNative.ColumnInt64(stmt.Stmt, 2);
+                            if (ctx.NeedCSharpVerify)
+                            {
+                                string rPath = SqliteNative.ColText(stmt.Stmt, 3);
+                                string qqmk = SqliteNative.ColText(stmt.Stmt, 4);
+                                string sqq = SqliteNative.ColText(stmt.Stmt, 5);
+                                string fam = SqliteNative.ColText(stmt.Stmt, 6);
+                                string mdl = SqliteNative.ColText(stmt.Stmt, 7);
+                                string prLow = ctx.NeedPayloadJoin ? SqliteNative.ColText(stmt.Stmt, 8) : "";
+                                int negStart = ctx.NeedPayloadJoin ? SqliteNative.ColumnInt(stmt.Stmt, 9) : -1;
+                                if (!VerifyCandidateRow(ctx, id, rPath, qqmk, sqq, fam, LowerShared(mdl), prLow, negStart))
+                                    continue;
+                                string sk = !string.IsNullOrEmpty(qqmk) ? qqmk : ("path:" + PathKey(rPath));
+                                matchedIds.Add((id, dt, sz, sk));
+                            }
+                            else
+                            {
+                                matchedIds.Add((id, dt, sz, ""));
+                            }
+                        }
+                    }
+
+                    // Merge transient records if any
+                    if (transMatches.Count > 0)
+                    {
+                        foreach (var tr in transMatches)
+                            matchedIds.Add((tr.id, DisplayTimeOf(tr), tr.size, StarKeyOf(tr)));
+                        // Re-sort combined list when transient records exist
+                        if (ctx.Sort == "old") matchedIds.Sort((a, b) => { int c = a.DisplayTime.CompareTo(b.DisplayTime); return c != 0 ? c : b.Id.CompareTo(a.Id); });
+                        else if (ctx.Sort == "size_desc") matchedIds.Sort((a, b) => { int c = b.Size.CompareTo(a.Size); if (c != 0) return c; c = b.DisplayTime.CompareTo(a.DisplayTime); return c != 0 ? c : b.Id.CompareTo(a.Id); });
+                        else if (ctx.Sort == "size_asc") matchedIds.Sort((a, b) => { int c = a.Size.CompareTo(b.Size); if (c != 0) return c; c = b.DisplayTime.CompareTo(a.DisplayTime); return c != 0 ? c : b.Id.CompareTo(a.Id); });
+                        else if (!ctx.NeedStarSort) matchedIds.Sort((a, b) => { int c = b.DisplayTime.CompareTo(a.DisplayTime); return c != 0 ? c : b.Id.CompareTo(a.Id); });
+                    }
+
+                    if (ctx.NeedStarSort && matchedIds.Count > 0)
+                    {
+                        var starTimes = GetStarTimesSnapshot(true);
+                        long StarTimeOf(string k) => starTimes.TryGetValue(k, out long v) ? v : long.MinValue;
+                        if (ctx.Sort == "star_new")
+                        {
+                            matchedIds.Sort((a, b) =>
+                            {
+                                int c = StarTimeOf(b.StarKey).CompareTo(StarTimeOf(a.StarKey));
+                                if (c != 0) return c;
+                                c = b.DisplayTime.CompareTo(a.DisplayTime);
+                                return c != 0 ? c : b.Id.CompareTo(a.Id);
+                            });
+                        }
+                        else
+                        {
+                            matchedIds.Sort((a, b) =>
+                            {
+                                long ta = StarTimeOf(a.StarKey), tb = StarTimeOf(b.StarKey);
+                                int ua = ta == long.MinValue ? 1 : 0, ub = tb == long.MinValue ? 1 : 0;
+                                int c = ua.CompareTo(ub);
+                                if (c != 0) return c;
+                                c = ta.CompareTo(tb);
+                                if (c != 0) return c;
+                                c = b.DisplayTime.CompareTo(a.DisplayTime);
+                                return c != 0 ? c : b.Id.CompareTo(a.Id);
+                            });
+                        }
+                    }
+
+                    total = matchedIds.Count;
+                    if (!string.IsNullOrEmpty(jumpDate) && (ctx.Sort == "new" || ctx.Sort == "old" || string.IsNullOrEmpty(ctx.Sort)) && total > 0)
+                    {
+                        bool newFirst = ctx.Sort != "old";
+                        long dayStart = LocalDateToUtcTicks(jumpDate, false), dayEnd = LocalDateToUtcTicks(jumpDate, true);
+                        if (dayStart >= 0)
+                        {
+                            for (int i = 0; i < total; i++)
+                            {
+                                long dt = matchedIds[i].DisplayTime;
+                                if (newFirst ? dt < dayEnd : dt >= dayStart) { jumpedIndex = i; break; }
+                            }
+                            if (jumpedIndex < 0) jumpedIndex = total - 1;
+                        }
+                    }
+                    if (jumpId > 0)
+                    {
+                        for (int i = 0; i < total; i++)
+                            if (matchedIds[i].Id == jumpId) { jumpedIndex = i; break; }
+                    }
+                    if (jumpedIndex >= 0) page = jumpedIndex / pageSize + 1;
+
+                    int pages = Math.Max(1, (total + pageSize - 1) / pageSize);
+                    page = Math.Max(1, Math.Min(page, pages));
+                    int start = Math.Max(0, (page - 1) * pageSize);
+                    int end = Math.Min(total, start + pageSize);
+                    var sliceIds = new List<int>(end - start);
+                    for (int i = start; i < end; i++) sliceIds.Add(matchedIds[i].Id);
+
+                    var dbRecs = FetchHydratedPageByIdsLocked(db, ctx.LibraryKey, sliceIds, previews);
+                    var dbById = dbRecs.ToDictionary(r => r.id);
+                    var transById = transMatches.ToDictionary(r => r.id);
+                    foreach (int id in sliceIds)
+                    {
+                        if (dbById.TryGetValue(id, out var dr)) pageRecords.Add(dr);
+                        else if (transById.TryGetValue(id, out var tr))
+                        {
+                            previews[tr.id] = (PromptPreview(tr.prompt), (tr.prompt ?? "").Length);
+                            pageRecords.Add(tr);
+                        }
+                    }
+                }
+            }
+        }
+        else if (transMatches.Count > 0)
+        {
+            total = transMatches.Count;
+            int pagesT = Math.Max(1, (total + pageSize - 1) / pageSize);
+            page = Math.Max(1, Math.Min(page, pagesT));
+            int startT = Math.Max(0, (page - 1) * pageSize);
+            int endT = Math.Min(total, startT + pageSize);
+            pageRecords = transMatches.GetRange(startT, endT - startT);
+            foreach (var tr in pageRecords) previews[tr.id] = (PromptPreview(tr.prompt), (tr.prompt ?? "").Length);
+        }
+
+        int finalPages = Math.Max(1, (total + pageSize - 1) / pageSize);
+        page = Math.Max(1, Math.Min(page, finalPages));
+
+        var starSnap = GetStarKeysSnapshot();
+        var starTimesSnap = ctx.NeedStarSort ? GetStarTimesSnapshot(true) : null;
+        var epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        Dictionary<string, string> acctLabels;
+        lock (_stateLock)
+        {
+            acctLabels = new Dictionary<string, string>(_currentAccounts.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (var a in _currentAccounts) if (!string.IsNullOrEmpty(a.Id) && !acctLabels.ContainsKey(a.Id)) acctLabels[a.Id] = a.Label;
+        }
+
+        var pageMd5s = new List<string>(pageRecords.Count);
+        foreach (var r in pageRecords) if (!string.IsNullOrEmpty(r.md5) && r.md5.Length == 32) pageMd5s.Add(r.md5);
+
+        var items = new List<Dictionary<string, object>>(pageRecords.Count);
+        int gen = Volatile.Read(ref _macProjCacheGen);
+        lock (_srcLock)
+        {
+            EnsureSourcesForMd5sLocked(pageMd5s, false);
+            foreach (var r in pageRecords)
+            {
+                HydrateSourceDisplayFieldsLocked(r);
+                _macRecordLru.Set(((long)gen << 32) | (uint)r.id, r);
+                var item = ItemJsonWithPreviewLocked(r, starSnap, acctLabels,
+                    previews.TryGetValue(r.id, out var pv) ? pv.Preview : PromptPreview(r.prompt),
+                    previews.TryGetValue(r.id, out pv) ? pv.PromptLen : (r.prompt ?? "").Length);
+                if (starTimesSnap != null && starTimesSnap.TryGetValue(StarKeyOf(r), out long stMs) && stMs > 0)
+                    item["starred_at"] = epoch.AddMilliseconds(stMs).ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+                items.Add(item);
+            }
+        }
+
+        QueueTomatoChecks(pageRecords);
+        var res = new Dictionary<string, object>
+        {
+            { "total", total }, { "page", page }, { "pages", finalPages },
+            { "page_size", pageSize }, { "run_id", RunId }, { "items", items }
+        };
+        if (jumpedIndex >= 0 && pageRecords.Count > 0)
+        {
+            int relIdx = jumpedIndex - Math.Max(0, (page - 1) * pageSize);
+            if (relIdx >= 0 && relIdx < pageRecords.Count) res["jump_id"] = pageRecords[relIdx].id;
+        }
+        return res;
+    }
+
+    private static Dictionary<string, object> ItemJsonWithPreviewLocked(
+        ImageRecord r, HashSet<string> starSnap, Dictionary<string, string> acctLabels,
+        string promptPreview, int promptLen)
+    {
+        long displayTicks = DisplayTimeOf(r);
+        long safeDisplayTicks = ClampUtcTicks(displayTicks);
+        var accts = RecordAccountIds(r);
+        var labels = new List<string>(accts.Count);
+        foreach (string aid in accts)
+        {
+            if (acctLabels != null && acctLabels.TryGetValue(aid, out string lbl) && !string.IsNullOrEmpty(lbl)) labels.Add(lbl);
+            else labels.Add(aid);
+        }
+        string primaryLabel = labels.Count > 0 ? labels[0] : "";
+        var d = new Dictionary<string, object>
+        {
+            { "id", r.id }, { "name", r.name }, { "path", r.path },
+            { "source", r.source }, { "model", r.model }, { "family", ModelFamilyOf(r) }, { "sender_qq", r.sender_qq },
+            { "sender_name", r.sender_name ?? "" }, { "source_kind", r.source_kind ?? "" },
+            { "group_name", r.group_id != -1 ? GroupNameLocked(r.group_id) : "" },
+            { "account", r.account ?? "" }, { "account_label", primaryLabel },
+            { "accounts", accts }, { "account_labels", labels },
+            { "origin_tag", r.origin_tag }, { "prompt", promptPreview ?? "" }, { "prompt_len", promptLen },
+            { "mtime", r.mtime.ToString() }, { "file_mtime", r.mtime.ToString() }, { "display_time", displayTicks.ToString() }, { "size", r.size },
+            { "date", new DateTime(safeDisplayTicks, DateTimeKind.Utc).ToLocalTime().ToString("yyyy-MM-dd HH:mm") },
+            { "starred", starSnap != null && starSnap.Contains(StarKeyOf(r)) }
+        };
+        if (r.source == "none" && IsTomatoRecord(r)) d["tomato"] = true;
+        if (IsAnimRecord(r)) d["anim"] = r.anim == 'w' ? "webp" : "gif";
+        return d;
+    }
+
+    private static Dictionary<string, object> QuerySimilarRecordsMac(FilterSpec spec, int page, int pageSize)
+    {
+        var simTarget = GetRecordById(spec.similar_to);
+        var found = FindSimilarHits(simTarget, spec.similar_threshold, spec.similar_rot, spec.similar_flip,
+            spec.similar_scope != "current", out int simHashed, out int simAll, out int simRemoved);
+        var matched = new List<ImageRecord>(found.Count);
+        var simDist = new Dictionary<int, int>(found.Count);
+        int simTargetId = -1;
+        foreach (var h in found)
+        {
+            if (simDist.ContainsKey(h.Rec.id)) continue;
+            matched.Add(h.Rec);
+            simDist[h.Rec.id] = h.Dp;
+            if (h.IsTarget) simTargetId = h.Rec.id;
+        }
+        int total = matched.Count;
+        int pages = Math.Max(1, (total + pageSize - 1) / pageSize);
+        page = Math.Max(1, Math.Min(page, pages));
+        int start = Math.Max(0, (page - 1) * pageSize);
+        int end = Math.Min(total, start + pageSize);
+        var slice = matched.GetRange(start, end - start);
+
+        var starSnap = GetStarKeysSnapshot();
+        Dictionary<string, string> acctLabels;
+        lock (_stateLock)
+        {
+            acctLabels = new Dictionary<string, string>(_currentAccounts.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (var a in _currentAccounts) if (!string.IsNullOrEmpty(a.Id) && !acctLabels.ContainsKey(a.Id)) acctLabels[a.Id] = a.Label;
+        }
+        var md5s = slice.Where(r => !string.IsNullOrEmpty(r.md5) && r.md5.Length == 32).Select(r => r.md5).ToList();
+        var items = new List<Dictionary<string, object>>(slice.Count);
+        lock (_srcLock)
+        {
+            EnsureSourcesForMd5sLocked(md5s, false);
+            foreach (var r in slice)
+            {
+                if (r.origin_tag != "drop" && ForeignLibName(r.id) == null)
+                    HydrateSourceDisplayFieldsLocked(r);
+                EnsureRecordPayloadLoadedMac(r);
+                var item = ItemJsonLocked(r, starSnap, acctLabels);
+                if (simDist.TryGetValue(r.id, out int sd))
+                {
+                    item["sim"] = (int)Math.Round((64 - sd) * 100.0 / 64);
+                    if (r.id == simTargetId) item["is_target"] = true;
+                    string lib = ForeignLibName(r.id);
+                    if (lib != null) item["lib"] = lib;
+                }
+                items.Add(item);
+            }
+        }
+        QueueTomatoChecks(slice);
+        return new Dictionary<string, object>
+        {
+            { "total", total }, { "page", page }, { "pages", pages }, { "page_size", pageSize }, { "run_id", RunId }, { "items", items },
+            { "similar", new Dictionary<string, object>
+                {
+                    { "target_id", spec.similar_to }, { "target_name", simTarget != null ? simTarget.name : "" }, { "scope", spec.similar_scope },
+                    { "ok", simTarget != null && simTarget.simHashed }, { "threshold", spec.similar_threshold }, { "rot", spec.similar_rot }, { "flip", spec.similar_flip }, { "removed", simRemoved },
+                    { "done", simHashed }, { "total", simAll }, { "running", _simRunning }, { "enabled", _config.sim_index }
+                }
+            }
+        };
+    }
+
+    private static List<ImageRecord> ResolveTargetRecordsMac(FilterSpec spec, List<int> ids)
+    {
+        var ctx = PrepareQueryContextMac(spec);
+        var transMatches = FilterTransientRecords(spec);
+        var matchedIds = new List<(int Id, long DisplayTime, long Size, string StarKey)>();
+        var parms = new List<SqlBindParam>();
+        string whereSql = BuildWhereClause(ctx, parms, out bool impossible);
+        string orderSql = BuildOrderByClause(ctx.Sort);
+
+        if (!impossible && !string.IsNullOrEmpty(ctx.LibraryKey))
+        {
+            lock (_cacheFileLock)
+            {
+                IntPtr db = EnsureCacheDbOpenedLocked();
+                string joinSql = ctx.NeedPayloadJoin ? "LEFT JOIN file_payload fp ON fp.file_id = li.rep_file_id" : "";
+                string selectCols = ctx.NeedCSharpVerify
+                    ? "li.id, li.display_time, li.rep_size, li.rep_path, li.qq_media_key, li.sender_qq, li.family, li.model"
+                      + (ctx.NeedPayloadJoin ? ", COALESCE(fp.prompt_lower, ''), COALESCE(fp.neg_start, -1)" : "")
+                    : "li.id, li.display_time, li.rep_size";
+
+                using (var stmt = new SqliteStmtScope(db, $"SELECT {selectCols} FROM library_image li {joinSql} WHERE {whereSql} {orderSql};"))
+                {
+                    BindParams(stmt.Stmt, parms);
+                    while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                    {
+                        int id = SqliteNative.ColumnInt(stmt.Stmt, 0);
+                        long dt = SqliteNative.ColumnInt64(stmt.Stmt, 1);
+                        long sz = SqliteNative.ColumnInt64(stmt.Stmt, 2);
+                        if (ctx.NeedCSharpVerify)
+                        {
+                            string rPath = SqliteNative.ColText(stmt.Stmt, 3);
+                            string qqmk = SqliteNative.ColText(stmt.Stmt, 4);
+                            string sqq = SqliteNative.ColText(stmt.Stmt, 5);
+                            string fam = SqliteNative.ColText(stmt.Stmt, 6);
+                            string mdl = SqliteNative.ColText(stmt.Stmt, 7);
+                            string prLow = ctx.NeedPayloadJoin ? SqliteNative.ColText(stmt.Stmt, 8) : "";
+                            int negStart = ctx.NeedPayloadJoin ? SqliteNative.ColumnInt(stmt.Stmt, 9) : -1;
+                            if (!VerifyCandidateRow(ctx, id, rPath, qqmk, sqq, fam, LowerShared(mdl), prLow, negStart))
+                                continue;
+                            matchedIds.Add((id, dt, sz, !string.IsNullOrEmpty(qqmk) ? qqmk : ("path:" + PathKey(rPath))));
+                        }
+                        else matchedIds.Add((id, dt, sz, ""));
+                    }
+                }
+            }
+        }
+        foreach (var tr in transMatches) matchedIds.Add((tr.id, DisplayTimeOf(tr), tr.size, StarKeyOf(tr)));
+
+        if (ids == null || ids.Count == 0)
+        {
+            var idList = matchedIds.Select(x => x.Id).ToList();
+            return LoadRecordsByOrderedIdsMac(ctx.LibraryKey, idList, transMatches);
+        }
+
+        var want = new HashSet<int>(ids);
+        var orderedSelected = new List<int>(ids.Count);
+        foreach (var m in matchedIds)
+            if (want.Remove(m.Id)) orderedSelected.Add(m.Id);
+        if (want.Count > 0)
+        {
+            var extra = LoadRecordsByOrderedIdsMac(ctx.LibraryKey, want.ToList(), transMatches);
+            extra = SortRecords(extra, spec.sort);
+            var primary = LoadRecordsByOrderedIdsMac(ctx.LibraryKey, orderedSelected, transMatches);
+            primary.AddRange(extra);
+            return primary;
+        }
+        return LoadRecordsByOrderedIdsMac(ctx.LibraryKey, orderedSelected, transMatches);
+    }
+
+    private static List<ImageRecord> LoadRecordsByOrderedIdsMac(string libKey, List<int> orderedIds, List<ImageRecord> transMatches)
+    {
+        if (orderedIds.Count == 0) return new List<ImageRecord>();
+        var byId = new Dictionary<int, ImageRecord>(orderedIds.Count);
+        foreach (var tr in transMatches) byId[tr.id] = tr;
+
+        var missingIds = new List<int>();
+        foreach (int id in orderedIds) if (!byId.ContainsKey(id)) missingIds.Add(id);
+        if (missingIds.Count > 0 && !string.IsNullOrEmpty(libKey))
+        {
+            lock (_cacheFileLock)
+            {
+                IntPtr db = EnsureCacheDbOpenedLocked();
+                const int chunk = 500;
+                for (int off = 0; off < missingIds.Count; off += chunk)
+                {
+                    var slice = missingIds.GetRange(off, Math.Min(chunk, missingIds.Count - off));
+                    foreach (var rec in FetchHydratedPageByIdsLocked(db, libKey, slice, null))
+                        byId[rec.id] = rec;
+                }
+            }
+        }
+        var res = new List<ImageRecord>(orderedIds.Count);
+        foreach (int id in orderedIds) if (byId.TryGetValue(id, out var r)) res.Add(r);
+        return res;
+    }
+
+    // ---------- Facets ----------
+    private static void EnsureLibrarySourcesLoadedMac()
+    {
+        string libKey = _currentLibraryKey;
+        if (string.IsNullOrEmpty(libKey)) return;
+        var md5s = new List<string>();
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            using (var stmt = new SqliteStmtScope(db,
+                "SELECT DISTINCT qq_media_key FROM library_image WHERE library_key = ?1 AND qq_media_key != '';"))
+            {
+                SqliteNative.BindText(stmt.Stmt, 1, libKey);
+                while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                    md5s.Add(SqliteNative.ColText(stmt.Stmt, 0));
+            }
+        }
+        if (md5s.Count > 0)
+            lock (_srcLock) { EnsureSourcesForMd5sLocked(md5s, false); }
+    }
+
+    private static Dictionary<string, object> GetFacetsMac()
+    {
+        string libKey = _currentLibraryKey;
+        if (string.IsNullOrEmpty(libKey))
+            return new Dictionary<string, object>
+            {
+                { "models", new List<object>() }, { "families", new List<object>() }, { "unknown_model", 0 },
+                { "starred", 0 }, { "groups", new Dictionary<string, object> { { "items", new List<object>() }, { "unknown", 0 } } },
+                { "accounts", new Dictionary<string, object> { { "items", new List<object>() } } },
+                { "subdirs", null },
+                { "origins", new Dictionary<string, object> { { "ori", 0 }, { "thumb", 0 }, { "other", 0 } } }
+            };
+
+        var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var display = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var srcCounts = new Dictionary<string, Dictionary<string, int>>(StringComparer.OrdinalIgnoreCase);
+        var famCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        int unknown = 0, ori = 0, thumb = 0, other = 0, starred = 0;
+
+        var starSnap = GetStarKeysSnapshot();
+        var acctCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var md5Keys = new List<string>();
+        var repPaths = new List<string>();
+        bool wantSubdirs;
+        string curFolder;
+        List<AccountDescriptor> acctSnap;
+        lock (_stateLock)
+        {
+            curFolder = _currentFolder ?? "";
+            wantSubdirs = !_isQqLibrary && _currentRoots.Count <= 1 && curFolder.Length > 0 && Path.IsPathRooted(curFolder);
+            acctSnap = new List<AccountDescriptor>(_currentAccounts);
+        }
+
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            using (var stmt = new SqliteStmtScope(db,
+                "SELECT origin_tag, COUNT(*) FROM library_image WHERE library_key = ?1 GROUP BY origin_tag;"))
+            {
+                SqliteNative.BindText(stmt.Stmt, 1, libKey);
+                while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                {
+                    string ot = SqliteNative.ColText(stmt.Stmt, 0);
+                    int cnt = SqliteNative.ColumnInt(stmt.Stmt, 1);
+                    if (ot == "ori") ori += cnt;
+                    else if (ot == "thumb") thumb += cnt;
+                    else other += cnt;
+                }
+            }
+
+            using (var stmt = new SqliteStmtScope(db,
+                "SELECT source, model, family, COUNT(*) FROM library_image WHERE library_key = ?1 AND source != 'none' GROUP BY source, model, family;"))
+            {
+                SqliteNative.BindText(stmt.Stmt, 1, libKey);
+                while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                {
+                    string src = SqliteNative.ColText(stmt.Stmt, 0);
+                    string mdl = SqliteNative.ColText(stmt.Stmt, 1);
+                    string fam = SqliteNative.ColText(stmt.Stmt, 2);
+                    int cnt = SqliteNative.ColumnInt(stmt.Stmt, 3);
+                    if (fam.Length == 0 && mdl.Length > 0) fam = ComputeFamilyMac(src, mdl);
+                    string famKey = src + "\n" + (string.IsNullOrEmpty(mdl) ? UnknownModelKey : fam);
+                    famCounts.TryGetValue(famKey, out int fc);
+                    famCounts[famKey] = fc + cnt;
+                    if (string.IsNullOrEmpty(mdl)) { unknown += cnt; continue; }
+                    if (counts.TryGetValue(mdl, out int c)) counts[mdl] = c + cnt;
+                    else { counts[mdl] = cnt; display[mdl] = mdl; srcCounts[mdl] = new Dictionary<string, int>(); }
+                    srcCounts[mdl].TryGetValue(src, out int scCur);
+                    srcCounts[mdl][src] = scCur + cnt;
+                }
+            }
+
+            using (var stmt = new SqliteStmtScope(db, @"
+                SELECT m.account_id, COUNT(DISTINCT m.library_image_id)
+                FROM library_image_member m
+                JOIN library_image li ON li.id = m.library_image_id
+                WHERE li.library_key = ?1 AND m.account_id != ''
+                GROUP BY m.account_id;"))
+            {
+                SqliteNative.BindText(stmt.Stmt, 1, libKey);
+                while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                {
+                    string aid = SqliteNative.ColText(stmt.Stmt, 0);
+                    int cnt = SqliteNative.ColumnInt(stmt.Stmt, 1);
+                    if (!string.IsNullOrEmpty(aid))
+                    {
+                        acctCounts.TryGetValue(aid, out int cur);
+                        acctCounts[aid] = cur + cnt;
+                    }
+                }
+            }
+
+            if (starSnap.Count > 0 || wantSubdirs)
+            {
+                string sql = wantSubdirs
+                    ? "SELECT qq_media_key, rep_path FROM library_image WHERE library_key = ?1;"
+                    : "SELECT qq_media_key, rep_path FROM library_image WHERE library_key = ?1;";
+                using var stmt = new SqliteStmtScope(db, sql);
+                SqliteNative.BindText(stmt.Stmt, 1, libKey);
+                while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                {
+                    string m = SqliteNative.ColText(stmt.Stmt, 0);
+                    string p = SqliteNative.ColText(stmt.Stmt, 1);
+                    md5Keys.Add(m);
+                    if (wantSubdirs) repPaths.Add(p);
+                    if (starSnap.Count > 0)
+                    {
+                        string sk = !string.IsNullOrEmpty(m) ? m : ("path:" + PathKey(p));
+                        if (starSnap.Contains(sk)) starred++;
+                    }
+                }
+            }
+            else
+            {
+                using var stmt = new SqliteStmtScope(db, "SELECT qq_media_key FROM library_image WHERE library_key = ?1;");
+                SqliteNative.BindText(stmt.Stmt, 1, libKey);
+                while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                    md5Keys.Add(SqliteNative.ColText(stmt.Stmt, 0));
+            }
+        }
+
+        // Groups facet
+        var groupCounts = new Dictionary<long, int>();
+        int groupUnknown = 0;
+        var distinctMd5s = md5Keys.Where(m => m.Length == 32).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        List<object> groupItems;
+        lock (_srcLock)
+        {
+            EnsureSourcesForMd5sLocked(distinctMd5s, false);
+            var seen = new HashSet<long>();
+            foreach (string m in md5Keys)
+            {
+                if (string.IsNullOrEmpty(m) || !_srcByMd5.TryGetValue(m, out var sl) || sl.Count == 0) { groupUnknown++; continue; }
+                seen.Clear();
+                foreach (var s in sl) if (seen.Add(s.Group)) { groupCounts.TryGetValue(s.Group, out int gc); groupCounts[s.Group] = gc + 1; }
+            }
+            groupItems = groupCounts.OrderByDescending(kv => kv.Value)
+                .Select(kv => (object)new Dictionary<string, object> { { "id", kv.Key.ToString(CultureInfo.InvariantCulture) }, { "name", GroupNameLocked(kv.Key) }, { "count", kv.Value } }).ToList();
+        }
+
+        // Accounts facet
+        var order = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var labels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var roots = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < acctSnap.Count; i++)
+        {
+            var a = acctSnap[i];
+            if (a == null || string.IsNullOrEmpty(a.Id) || order.ContainsKey(a.Id)) continue;
+            order[a.Id] = i;
+            if (!acctCounts.ContainsKey(a.Id)) acctCounts[a.Id] = 0;
+            labels[a.Id] = string.IsNullOrEmpty(a.Label) ? a.Id : a.Label;
+            roots[a.Id] = a.Root ?? "";
+        }
+        foreach (string k in acctCounts.Keys.ToList())
+        {
+            if (!labels.ContainsKey(k))
+            {
+                order[k] = order.Count;
+                labels[k] = k;
+                roots[k] = "";
+            }
+        }
+        var acctItems = acctCounts.Keys
+            .OrderByDescending(k => acctCounts[k])
+            .ThenBy(k => order[k])
+            .Select(k => (object)new Dictionary<string, object>
+            {
+                { "id", k }, { "label", labels[k] }, { "root", roots[k] }, { "count", acctCounts[k] }
+            }).ToList();
+
+        // Subdir facet
+        Dictionary<string, object> subdirsFacet = null;
+        if (wantSubdirs)
+        {
+            string rootPrefix = DirectoryPrefix(curFolder);
+            var direct = new Dictionary<string, int>(PathComparer);
+            int rootCount = 0, total = 0;
+            foreach (string p in repPaths)
+            {
+                string rel = RelDirOf(p, rootPrefix);
+                if (rel == null) continue;
+                total++;
+                if (rel.Length == 0) { rootCount++; continue; }
+                direct.TryGetValue(rel, out int c);
+                direct[rel] = c + 1;
+            }
+            var all = new Dictionary<string, int>(PathComparer);
+            foreach (var kv in direct)
+            {
+                string d = kv.Key;
+                while (d.Length > 0)
+                {
+                    all.TryGetValue(d, out int c);
+                    all[d] = c + kv.Value;
+                    int s = d.LastIndexOf(Path.DirectorySeparatorChar);
+                    d = s > 0 ? d.Substring(0, s) : "";
+                }
+            }
+            var keys = all.Keys.ToList();
+            keys.Sort((x, y) =>
+            {
+                string[] xa = x.Split(Path.DirectorySeparatorChar), ya = y.Split(Path.DirectorySeparatorChar);
+                for (int i = 0; i < Math.Min(xa.Length, ya.Length); i++) { int c = string.Compare(xa[i], ya[i], StringComparison.OrdinalIgnoreCase); if (c != 0) return c; }
+                return xa.Length.CompareTo(ya.Length);
+            });
+            int maxDepth = int.MaxValue;
+            while (keys.Count(k => k.Count(ch => ch == Path.DirectorySeparatorChar) < maxDepth) > 400 && maxDepth > 1) maxDepth = maxDepth == int.MaxValue ? 4 : maxDepth - 1;
+            var list = new List<object>();
+            foreach (string k in keys)
+            {
+                int depth = k.Count(ch => ch == Path.DirectorySeparatorChar);
+                if (depth >= maxDepth) continue;
+                if (list.Count >= 400) break;
+                int s = k.LastIndexOf(Path.DirectorySeparatorChar);
+                list.Add(new Dictionary<string, object> { { "path", k }, { "name", s >= 0 ? k.Substring(s + 1) : k }, { "depth", depth }, { "count", all[k] } });
+            }
+            subdirsFacet = new Dictionary<string, object> { { "items", list }, { "root", rootCount }, { "total", total }, { "truncated", list.Count < keys.Count } };
+        }
+
+        var srcOf = srcCounts.ToDictionary(kv => kv.Key, kv => kv.Value.OrderByDescending(x => x.Value).First().Key, StringComparer.OrdinalIgnoreCase);
+        var models = counts.OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(kv => (object)new Dictionary<string, object> { { "model", display[kv.Key] }, { "source", srcOf[kv.Key] }, { "count", kv.Value } }).ToList();
+        var families = famCounts.Select(kv =>
+        {
+            int nl = kv.Key.IndexOf('\n');
+            string fam = kv.Key.Substring(nl + 1);
+            return (object)new Dictionary<string, object>
+            {
+                { "source", kv.Key.Substring(0, nl) }, { "family", fam }, { "count", kv.Value },
+                { "rank", fam == UnknownModelKey ? 100000 : FamilyRank(fam) }
+            };
+        }).ToList();
+
+        return new Dictionary<string, object>
+        {
+            { "models", models }, { "families", families }, { "unknown_model", unknown }, { "starred", starred },
+            { "groups", new Dictionary<string, object> { { "items", groupItems }, { "unknown", groupUnknown } } },
+            { "accounts", new Dictionary<string, object> { { "items", acctItems } } },
+            { "subdirs", subdirsFacet },
+            { "origins", new Dictionary<string, object> { { "ori", ori }, { "thumb", thumb }, { "other", other } } }
+        };
+    }
+
+    // ---------- Incremental Reprojection, Watcher, Moves, Source/QqMap Refresh ----------
+    private static void ReprojectLogicalKeysLocked(
+        IntPtr db, string libraryKey, IReadOnlyList<string> roots, IReadOnlyList<AccountDescriptor> accounts,
+        bool recursive, bool dedupe, IEnumerable<string> affectedLogicalKeys)
+    {
+        var keys = new HashSet<string>(affectedLogicalKeys ?? Array.Empty<string>(), StringComparer.Ordinal);
+        if (keys.Count == 0 || string.IsNullOrEmpty(libraryKey)) return;
+
+        var normRoots = NormalizeDistinctRoots(roots);
+        var bounds = new List<(string Prefix, string Upper)>(normRoots.Count);
+        foreach (string r in normRoots) { PrefixBounds(r, out string p, out string u); bounds.Add((p, u)); }
+
+        var md5Keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var fileIds = new HashSet<long>();
+        foreach (string lk in keys)
+        {
+            if (lk.StartsWith("m:", StringComparison.Ordinal)) md5Keys.Add(lk.Substring(2));
+            else if (lk.StartsWith("f:", StringComparison.Ordinal) && long.TryParse(lk.Substring(2), out long fid)) fileIds.Add(fid);
+        }
+
+        var rows = new List<FileProjRow>();
+        var seenFid = new HashSet<long>();
+        const string selectCols = @"
+            SELECT f.file_id, f.path, f.account_id, f.mtime, f.size, f.source, f.model, f.family,
+                   f.display_hint, f.origin_tag, f.qq_media_key, f.content_md5, f.sender_qq, f.chat_time,
+                   EXISTS(SELECT 1 FROM file_payload fp WHERE fp.file_id = f.file_id AND fp.prompt != ''),
+                   COALESCE(fa.anim_kind, ''), COALESCE(fa.tomato_state, -1), COALESCE(fa.tomato_dir, 0), COALESCE(fa.tomato_src_path, '')
+            FROM file f
+            LEFT JOIN file_analysis fa ON fa.file_id = f.file_id AND fa.mtime = f.mtime AND fa.size = f.size ";
+
+        void ReadMatchingRows(IntPtr stmt)
+        {
+            while (SqliteNative.Step(stmt) == SqliteNative.Row)
+            {
+                long fid = SqliteNative.ColumnInt64(stmt, 0);
+                string p = SqliteNative.ColText(stmt, 1);
+                bool under = false;
+                for (int i = 0; i < bounds.Count; i++)
+                {
+                    if (p.StartsWith(bounds[i].Prefix, PathComparison) && (recursive || IsDirectChild(p, bounds[i].Prefix)))
+                    {
+                        under = true; break;
+                    }
+                }
+                if (!under || !seenFid.Add(fid)) continue;
+                string src = SqliteNative.ColText(stmt, 5);
+                if (string.IsNullOrEmpty(src)) src = "none";
+                string mdl = SqliteNative.ColText(stmt, 6);
+                string fam = SqliteNative.ColText(stmt, 7);
+                if (fam.Length == 0 && src != "none" && mdl.Length > 0) fam = ComputeFamilyMac(src, mdl);
+                string acct = ResolveAccountIdForPath(p, accounts);
+                if (string.IsNullOrEmpty(acct)) acct = SqliteNative.ColText(stmt, 2);
+                rows.Add(new FileProjRow
+                {
+                    FileId = fid, Path = p, AccountId = acct.Length == 0 ? "" : string.Intern(acct),
+                    Mtime = SqliteNative.ColumnInt64(stmt, 3), Size = SqliteNative.ColumnInt64(stmt, 4),
+                    Source = string.Intern(src), Model = mdl.Length == 0 ? "" : string.Intern(mdl),
+                    Family = fam.Length == 0 ? "" : string.Intern(fam),
+                    DisplayHint = SqliteNative.ColumnInt64(stmt, 8), OriginTag = string.Intern(SqliteNative.ColText(stmt, 9)),
+                    QqMediaKey = SqliteNative.ColText(stmt, 10), ContentMd5 = SqliteNative.ColText(stmt, 11),
+                    SenderQq = SqliteNative.ColText(stmt, 12), ChatTime = SqliteNative.ColumnInt64(stmt, 13),
+                    HasPrompt = SqliteNative.ColumnInt(stmt, 14) != 0,
+                    AnimKind = SqliteNative.ColText(stmt, 15), TomatoState = SqliteNative.ColumnInt(stmt, 16),
+                    TomatoDir = SqliteNative.ColumnInt(stmt, 17), TomatoSrcPath = SqliteNative.ColText(stmt, 18)
+                });
+            }
+        }
+
+        if (md5Keys.Count > 0)
+        {
+            using var stmt = new SqliteStmtScope(db, selectCols + "WHERE f.qq_media_key = ?1;");
+            foreach (string m in md5Keys)
+            {
+                SqliteNative.Reset(stmt.Stmt);
+                SqliteNative.ClearBindings(stmt.Stmt);
+                SqliteNative.BindText(stmt.Stmt, 1, m);
+                ReadMatchingRows(stmt.Stmt);
+            }
+        }
+        if (fileIds.Count > 0)
+        {
+            using var stmt = new SqliteStmtScope(db, selectCols + "WHERE f.file_id = ?1;");
+            foreach (long fid in fileIds)
+            {
+                SqliteNative.Reset(stmt.Stmt);
+                SqliteNative.ClearBindings(stmt.Stmt);
+                SqliteNative.BindInt64(stmt.Stmt, 1, fid);
+                ReadMatchingRows(stmt.Stmt);
+            }
+        }
+
+        var items = BuildLogicalProjectionItems(rows, normRoots, dedupe, out _);
+        var projByKey = items.ToDictionary(it => it.LogicalKey, StringComparer.Ordinal);
+        long projGen = BumpMetaCounterLocked(db, "proj_gen");
+
+        using var upStmt = new SqliteStmtScope(db, @"
+            INSERT INTO library_image(
+                library_key, logical_key, rep_file_id, rep_path, rep_mtime, rep_size,
+                display_time, rep_chat_time, source, model, family, origin_tag,
+                sender_qq, qq_media_key, content_md5, is_tomato, anim_kind, accounts_csv, proj_gen
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+            ON CONFLICT(library_key, logical_key) DO UPDATE SET
+                rep_file_id = excluded.rep_file_id, rep_path = excluded.rep_path,
+                rep_mtime = excluded.rep_mtime, rep_size = excluded.rep_size,
+                display_time = excluded.display_time, rep_chat_time = excluded.rep_chat_time,
+                source = excluded.source, model = excluded.model, family = excluded.family,
+                origin_tag = excluded.origin_tag, sender_qq = excluded.sender_qq,
+                qq_media_key = excluded.qq_media_key, content_md5 = excluded.content_md5,
+                is_tomato = excluded.is_tomato, anim_kind = excluded.anim_kind,
+                accounts_csv = excluded.accounts_csv, proj_gen = excluded.proj_gen
+            RETURNING id;");
+        using var delLibStmt = new SqliteStmtScope(db, "DELETE FROM library_image WHERE library_key = ?1 AND logical_key = ?2;");
+        using var delMemStmt = new SqliteStmtScope(db, "DELETE FROM library_image_member WHERE library_image_id = ?1;");
+        using var insMemStmt = new SqliteStmtScope(db, "INSERT OR IGNORE INTO library_image_member(library_image_id, file_id, account_id) VALUES (?1, ?2, ?3);");
+
+        foreach (string lk in keys)
+        {
+            if (projByKey.TryGetValue(lk, out var it))
+            {
+                long id = UpsertLibraryImageRowLocked(db, upStmt.Stmt, libraryKey, it, projGen);
+                SqliteNative.Reset(delMemStmt.Stmt);
+                SqliteNative.ClearBindings(delMemStmt.Stmt);
+                SqliteNative.BindInt64(delMemStmt.Stmt, 1, id);
+                SqliteNative.StepDoneOrThrow(db, delMemStmt.Stmt);
+
+                foreach (var m in it.Members)
+                {
+                    SqliteNative.Reset(insMemStmt.Stmt);
+                    SqliteNative.ClearBindings(insMemStmt.Stmt);
+                    SqliteNative.BindInt64(insMemStmt.Stmt, 1, id);
+                    SqliteNative.BindInt64(insMemStmt.Stmt, 2, m.FileId);
+                    SqliteNative.BindText(insMemStmt.Stmt, 3, m.AccountId);
+                    SqliteNative.StepDoneOrThrow(db, insMemStmt.Stmt);
+                }
+            }
+            else
+            {
+                SqliteNative.Reset(delLibStmt.Stmt);
+                SqliteNative.ClearBindings(delLibStmt.Stmt);
+                SqliteNative.BindText(delLibStmt.Stmt, 1, libraryKey);
+                SqliteNative.BindText(delLibStmt.Stmt, 2, lk);
+                SqliteNative.StepDoneOrThrow(db, delLibStmt.Stmt);
+            }
+        }
+        SetMetaTextLocked(db, "proj_sources_sig:" + libraryKey, GetExternalSourcesSigMac(normRoots));
+        SetMetaTextLocked(db, "proj_file_ver:" + libraryKey, GetMetaTextLocked(db, "proj_file_ver"));
+    }
+
+    private static void SqliteApplyWatcherChangesMac(
+        List<CacheEntry> toUpsert, List<string> toDelete,
+        IReadOnlyList<string> roots, IReadOnlyList<AccountDescriptor> accounts,
+        bool recursive, bool dedupe,
+        out int addedCount, out int upgradedCount, out int removedCount)
+    {
+        addedCount = 0; upgradedCount = 0; removedCount = 0;
+        string libKey = _currentLibraryKey;
+        if (string.IsNullOrEmpty(libKey)) return;
+
+        var affectedLogicalKeys = new HashSet<string>(StringComparer.Ordinal);
+        var beforeSnapshots = new Dictionary<string, (long RepFileId, string RepPath, long Mtime, long Size, string Source, string Model, string SenderQq, string AcctsCsv)>(StringComparer.Ordinal);
+
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+            bool committed = false;
+            try
+            {
+                // 1) Collect affected logical keys for deletions and upserts BEFORE mutating file table
+                void CaptureExistingByPath(string p)
+                {
+                    using var qStmt = new SqliteStmtScope(db,
+                        "SELECT file_id, qq_media_key FROM file WHERE path = ?1 LIMIT 1;");
+                    SqliteNative.BindText(qStmt.Stmt, 1, p);
+                    if (SqliteNative.Step(qStmt.Stmt) == SqliteNative.Row)
+                    {
+                        long fid = SqliteNative.ColumnInt64(qStmt.Stmt, 0);
+                        string m = SqliteNative.ColText(qStmt.Stmt, 1);
+                        string lk = (dedupe && !string.IsNullOrEmpty(m)) ? ("m:" + m.ToLowerInvariant()) : ("f:" + fid.ToString(CultureInfo.InvariantCulture));
+                        affectedLogicalKeys.Add(lk);
+                    }
+                    else if (dedupe)
+                    {
+                        string m = ExtractNtqqMd5Key(p);
+                        if (!string.IsNullOrEmpty(m)) affectedLogicalKeys.Add("m:" + m.ToLowerInvariant());
+                    }
+                }
+
+                foreach (string p in toDelete) CaptureExistingByPath(p);
+                foreach (var ce in toUpsert) CaptureExistingByPath(ce.p);
+
+                // Capture before state of affected logical keys in library_image
+                using (var bStmt = new SqliteStmtScope(db,
+                    "SELECT rep_file_id, rep_path, rep_mtime, rep_size, source, model, sender_qq, accounts_csv FROM library_image WHERE library_key = ?1 AND logical_key = ?2 LIMIT 1;"))
+                {
+                    foreach (string lk in affectedLogicalKeys)
+                    {
+                        SqliteNative.Reset(bStmt.Stmt);
+                        SqliteNative.ClearBindings(bStmt.Stmt);
+                        SqliteNative.BindText(bStmt.Stmt, 1, libKey);
+                        SqliteNative.BindText(bStmt.Stmt, 2, lk);
+                        if (SqliteNative.Step(bStmt.Stmt) == SqliteNative.Row)
+                        {
+                            beforeSnapshots[lk] = (
+                                SqliteNative.ColumnInt64(bStmt.Stmt, 0),
+                                SqliteNative.ColText(bStmt.Stmt, 1),
+                                SqliteNative.ColumnInt64(bStmt.Stmt, 2),
+                                SqliteNative.ColumnInt64(bStmt.Stmt, 3),
+                                SqliteNative.ColText(bStmt.Stmt, 4),
+                                SqliteNative.ColText(bStmt.Stmt, 5),
+                                SqliteNative.ColText(bStmt.Stmt, 6),
+                                SqliteNative.ColText(bStmt.Stmt, 7)
+                            );
+                        }
+                    }
+                }
+
+                // 2) Delete removed files
+                if (toDelete.Count > 0)
+                {
+                    using var delStmt = new SqliteStmtScope(db, "DELETE FROM file WHERE path = ?1;");
+                    foreach (string p in toDelete)
+                    {
+                        SqliteNative.Reset(delStmt.Stmt);
+                        SqliteNative.ClearBindings(delStmt.Stmt);
+                        SqliteNative.BindText(delStmt.Stmt, 1, p);
+                        SqliteNative.StepDoneOrThrow(db, delStmt.Stmt);
+                    }
+                }
+
+                // 3) Upsert new/modified files
+                if (toUpsert.Count > 0)
+                {
+                    IntPtr fileStmt = PrepareUpsertFileLocked(db);
+                    IntPtr payloadStmt = PrepareUpsertFilePayloadLocked(db);
+                    IntPtr staleStmt = PrepareDeleteStaleAnalysisLocked(db);
+                    try
+                    {
+                        foreach (var ce in toUpsert)
+                        {
+                            long fid = UpsertFileAndPayloadLocked(db, fileStmt, payloadStmt, staleStmt,
+                                ce.p, ce.t, ce.s, ce.v, ce.mv, ce.src, ce.mdl, ce.pr, ce.qq, null, accounts);
+                            string m = ExtractNtqqMd5Key(ce.p);
+                            string lk = (dedupe && !string.IsNullOrEmpty(m)) ? ("m:" + m.ToLowerInvariant()) : ("f:" + fid.ToString(CultureInfo.InvariantCulture));
+                            affectedLogicalKeys.Add(lk);
+                        }
+                    }
+                    finally
+                    {
+                        SqliteNative.Finalize(fileStmt);
+                        SqliteNative.Finalize(payloadStmt);
+                        SqliteNative.Finalize(staleStmt);
+                    }
+                }
+
+                // 4) Reproject affected logical keys (preserving library_image.id!)
+                ReprojectLogicalKeysLocked(db, libKey, roots, accounts, recursive, dedupe, affectedLogicalKeys);
+
+                // 5) Compute added/upgraded/removed counts by comparing before/after snapshots
+                using (var aStmt = new SqliteStmtScope(db,
+                    "SELECT rep_file_id, rep_path, rep_mtime, rep_size, source, model, sender_qq, accounts_csv FROM library_image WHERE library_key = ?1 AND logical_key = ?2 LIMIT 1;"))
+                {
+                    foreach (string lk in affectedLogicalKeys)
+                    {
+                        bool had = beforeSnapshots.TryGetValue(lk, out var bef);
+                        SqliteNative.Reset(aStmt.Stmt);
+                        SqliteNative.ClearBindings(aStmt.Stmt);
+                        SqliteNative.BindText(aStmt.Stmt, 1, libKey);
+                        SqliteNative.BindText(aStmt.Stmt, 2, lk);
+                        bool hasNow = SqliteNative.Step(aStmt.Stmt) == SqliteNative.Row;
+                        if (!had && hasNow) addedCount++;
+                        else if (had && !hasNow) removedCount++;
+                        else if (had && hasNow)
+                        {
+                            long rFid = SqliteNative.ColumnInt64(aStmt.Stmt, 0);
+                            string rPath = SqliteNative.ColText(aStmt.Stmt, 1);
+                            long rMtime = SqliteNative.ColumnInt64(aStmt.Stmt, 2);
+                            long rSize = SqliteNative.ColumnInt64(aStmt.Stmt, 3);
+                            string rSrc = SqliteNative.ColText(aStmt.Stmt, 4);
+                            string rMdl = SqliteNative.ColText(aStmt.Stmt, 5);
+                            string rSqq = SqliteNative.ColText(aStmt.Stmt, 6);
+                            string rAccts = SqliteNative.ColText(aStmt.Stmt, 7);
+                            if (bef.RepFileId != rFid || !string.Equals(bef.RepPath, rPath, PathComparison) ||
+                                bef.Mtime != rMtime || bef.Size != rSize || bef.Source != rSrc ||
+                                bef.Model != rMdl || bef.SenderQq != rSqq || bef.AcctsCsv != rAccts)
+                            {
+                                upgradedCount++;
+                            }
+                        }
+                    }
+                }
+
+                // Recompute deduped count
+                int totalFileCount = 0, totalLogicalCount = 0;
+                if (dedupe)
+                {
+                    using (var c1 = new SqliteStmtScope(db, "SELECT COUNT(*) FROM library_image WHERE library_key = ?1;"))
+                    {
+                        SqliteNative.BindText(c1.Stmt, 1, libKey);
+                        if (SqliteNative.Step(c1.Stmt) == SqliteNative.Row) totalLogicalCount = SqliteNative.ColumnInt(c1.Stmt, 0);
+                    }
+                    using (var c2 = new SqliteStmtScope(db, "SELECT COUNT(*) FROM library_image_member m JOIN library_image li ON li.id = m.library_image_id WHERE li.library_key = ?1;"))
+                    {
+                        SqliteNative.BindText(c2.Stmt, 1, libKey);
+                        if (SqliteNative.Step(c2.Stmt) == SqliteNative.Row) totalFileCount = SqliteNative.ColumnInt(c2.Stmt, 0);
+                    }
+                }
+                int dedupedCount = dedupe ? Math.Max(0, totalFileCount - totalLogicalCount) : 0;
+                SetMetaTextLocked(db, "proj_deduped:" + libKey, dedupedCount.ToString(CultureInfo.InvariantCulture));
+                BumpMetaCounterLocked(db, "proj_file_ver");
+                SetMetaTextLocked(db, "proj_file_ver:" + libKey, GetMetaTextLocked(db, "proj_file_ver"));
+
+                SqliteNative.ExecOrThrow(db, "COMMIT;");
+                committed = true;
+                InvalidateMacRecordCache();
+                RefreshLibraryStatsFromSqliteLocked(db, libKey, roots, dedupedCount);
+            }
+            finally
+            {
+                if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
+            }
+        }
+    }
+
+    private static void SqliteApplyMovedRecordsMac(List<KeyValuePair<ImageRecord, string>> moves)
+    {
+        if (moves == null || moves.Count == 0) return;
+        string libKey = _currentLibraryKey;
+        List<string> roots; List<AccountDescriptor> accounts; bool recursive, dedupe;
+        lock (_stateLock)
+        {
+            roots = _currentRoots.Count > 0 ? new List<string>(_currentRoots) : (string.IsNullOrEmpty(_currentFolder) ? new List<string>() : new List<string> { _currentFolder });
+            accounts = new List<AccountDescriptor>(_currentAccounts);
+            recursive = _currentRecursive;
+            dedupe = _currentDedupe;
+        }
+        var prefixes = roots.Where(p => !string.IsNullOrEmpty(p) && Path.IsPathRooted(p)).Select(DirectoryPrefix).ToList();
+        var affectedKeys = new HashSet<string>(StringComparer.Ordinal);
+
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+            bool committed = false;
+            try
+            {
+                using var findStmt = new SqliteStmtScope(db, "SELECT file_id, qq_media_key FROM file WHERE path = ?1 LIMIT 1;");
+                using var delConfStmt = new SqliteStmtScope(db, "DELETE FROM file WHERE path = ?1 AND file_id != ?2;");
+                using var updStmt = new SqliteStmtScope(db, @"
+                    UPDATE file SET path = ?1, dir_path = ?2, root_kind = ?3, account_id = ?4, display_hint = ?5, origin_tag = ?6
+                    WHERE file_id = ?7;");
+                using var delOutStmt = new SqliteStmtScope(db, "DELETE FROM file WHERE file_id = ?1;");
+
+                foreach (var mv in moves)
+                {
+                    string src = mv.Key.path, dst = mv.Value;
+                    SqliteNative.Reset(findStmt.Stmt);
+                    SqliteNative.ClearBindings(findStmt.Stmt);
+                    SqliteNative.BindText(findStmt.Stmt, 1, src);
+                    if (SqliteNative.Step(findStmt.Stmt) != SqliteNative.Row) continue;
+                    long fid = SqliteNative.ColumnInt64(findStmt.Stmt, 0);
+                    string qqmk = SqliteNative.ColText(findStmt.Stmt, 1);
+                    string lk = (dedupe && !string.IsNullOrEmpty(qqmk)) ? ("m:" + qqmk.ToLowerInvariant()) : ("f:" + fid.ToString(CultureInfo.InvariantCulture));
+                    affectedKeys.Add(lk);
+
+                    bool inFolder = prefixes.Any(folder => folder.Length > 1 && dst.StartsWith(folder, PathComparison) && (recursive || string.Equals(DirectoryPrefix(Path.GetDirectoryName(dst)), folder, PathComparison)));
+                    // Keep file_id intact when updating path so library_image.id and file_analysis/file_payload stay preserved!
+                    SqliteNative.Reset(delConfStmt.Stmt);
+                    SqliteNative.ClearBindings(delConfStmt.Stmt);
+                    SqliteNative.BindText(delConfStmt.Stmt, 1, dst);
+                    SqliteNative.BindInt64(delConfStmt.Stmt, 2, fid);
+                    SqliteNative.StepDoneOrThrow(db, delConfStmt.Stmt);
+
+                    SqliteNative.Reset(updStmt.Stmt);
+                    SqliteNative.ClearBindings(updStmt.Stmt);
+                    SqliteNative.BindText(updStmt.Stmt, 1, dst);
+                    SqliteNative.BindText(updStmt.Stmt, 2, ComputeDirPathMac(dst));
+                    SqliteNative.BindText(updStmt.Stmt, 3, ComputeRootKindMac(dst));
+                    SqliteNative.BindText(updStmt.Stmt, 4, ResolveAccountIdForPath(dst, accounts));
+                    SqliteNative.BindInt64(updStmt.Stmt, 5, ComputeDisplayHintMac(dst, mv.Key.mtime));
+                    SqliteNative.BindText(updStmt.Stmt, 6, GetOriginTag(dst));
+                    SqliteNative.BindInt64(updStmt.Stmt, 7, fid);
+                    SqliteNative.StepDoneOrThrow(db, updStmt.Stmt);
+
+                    if (inFolder)
+                    {
+                        mv.Key.path = dst;
+                        mv.Key.name = Path.GetFileName(dst);
+                        mv.Key.origin_tag = string.Intern(GetOriginTag(dst));
+                        mv.Key.display_time = ResolveDisplayTime(mv.Key);
+                        InitRecordAccount(mv.Key, accounts);
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(libKey) && affectedKeys.Count > 0)
+                    ReprojectLogicalKeysLocked(db, libKey, roots, accounts, recursive, dedupe, affectedKeys);
+
+                int dedupedCount = 0;
+                if (dedupe && !string.IsNullOrEmpty(libKey))
+                {
+                    int totF = 0, totL = 0;
+                    using (var c1 = new SqliteStmtScope(db, "SELECT COUNT(*) FROM library_image WHERE library_key = ?1;"))
+                    { SqliteNative.BindText(c1.Stmt, 1, libKey); if (SqliteNative.Step(c1.Stmt) == SqliteNative.Row) totL = SqliteNative.ColumnInt(c1.Stmt, 0); }
+                    using (var c2 = new SqliteStmtScope(db, "SELECT COUNT(*) FROM library_image_member m JOIN library_image li ON li.id = m.library_image_id WHERE li.library_key = ?1;"))
+                    { SqliteNative.BindText(c2.Stmt, 1, libKey); if (SqliteNative.Step(c2.Stmt) == SqliteNative.Row) totF = SqliteNative.ColumnInt(c2.Stmt, 0); }
+                    dedupedCount = Math.Max(0, totF - totL);
+                    SetMetaTextLocked(db, "proj_deduped:" + libKey, dedupedCount.ToString(CultureInfo.InvariantCulture));
+                }
+                BumpMetaCounterLocked(db, "proj_file_ver");
+                if (!string.IsNullOrEmpty(libKey))
+                    SetMetaTextLocked(db, "proj_file_ver:" + libKey, GetMetaTextLocked(db, "proj_file_ver"));
+
+                SqliteNative.ExecOrThrow(db, "COMMIT;");
+                committed = true;
+                InvalidateMacRecordCache();
+                if (!string.IsNullOrEmpty(libKey))
+                    RefreshLibraryStatsFromSqliteLocked(db, libKey, roots, dedupedCount);
+                lock (_stateLock) { _dataVersion++; }
+            }
+            finally
+            {
+                if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
+            }
+        }
+    }
+
+    private static int SqliteRefreshSourceArchiveMac()
+    {
+        string libKey = _currentLibraryKey;
+        if (string.IsNullOrEmpty(libKey)) return 0;
+        List<string> roots;
+        lock (_stateLock)
+        {
+            roots = _currentRoots.Count > 0 ? new List<string>(_currentRoots) : (string.IsNullOrEmpty(_currentFolder) ? new List<string>() : new List<string> { _currentFolder });
+        }
+        int changed = 0;
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            var candidates = new List<(int Id, string Md5, string OldSender, long OldDisplay, long OldChat, long DisplayHint, long Mtime)>();
+            var md5s = new List<string>();
+            using (var stmt = new SqliteStmtScope(db, @"
+                SELECT li.id, li.qq_media_key, li.sender_qq, li.display_time, li.rep_chat_time, f.display_hint, li.rep_mtime
+                FROM library_image li
+                JOIN file f ON f.file_id = li.rep_file_id
+                WHERE li.library_key = ?1 AND li.qq_media_key != '';"))
+            {
+                SqliteNative.BindText(stmt.Stmt, 1, libKey);
+                while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                {
+                    string m = SqliteNative.ColText(stmt.Stmt, 1);
+                    if (m.Length == 32) md5s.Add(m);
+                    candidates.Add((
+                        SqliteNative.ColumnInt(stmt.Stmt, 0),
+                        m,
+                        SqliteNative.ColText(stmt.Stmt, 2),
+                        SqliteNative.ColumnInt64(stmt.Stmt, 3),
+                        SqliteNative.ColumnInt64(stmt.Stmt, 4),
+                        SqliteNative.ColumnInt64(stmt.Stmt, 5),
+                        SqliteNative.ColumnInt64(stmt.Stmt, 6)
+                    ));
+                }
+            }
+            var updates = new List<(int Id, string NewSender, long NewDisplay, long NewChat)>();
+            lock (_srcLock)
+            {
+                EnsureSourcesForMd5sLocked(md5s, true);
+                foreach (var c in candidates)
+                {
+                    if (!TryGetPrimarySourceLocked(c.Md5, out Sighting s)) continue;
+                    string newQq = s.Qq.ToString(CultureInfo.InvariantCulture);
+                    long newChat = TryGetEarliestChatTimeTicksLocked(c.Md5);
+                    long newDisplay = IsValidChatTimeTicks(newChat) ? newChat : (c.DisplayHint > 0 ? c.DisplayHint : c.Mtime);
+                    if (newQq != c.OldSender || newDisplay != c.OldDisplay || newChat != c.OldChat)
+                        updates.Add((c.Id, newQq, newDisplay, newChat));
+                }
+            }
+
+            if (updates.Count > 0)
+            {
+                SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+                bool committed = false;
+                try
+                {
+                    using var updStmt = new SqliteStmtScope(db,
+                        "UPDATE library_image SET sender_qq = ?1, display_time = ?2, rep_chat_time = ?3 WHERE id = ?4;");
+                    foreach (var u in updates)
+                    {
+                        SqliteNative.Reset(updStmt.Stmt);
+                        SqliteNative.ClearBindings(updStmt.Stmt);
+                        SqliteNative.BindText(updStmt.Stmt, 1, u.NewSender);
+                        SqliteNative.BindInt64(updStmt.Stmt, 2, u.NewDisplay);
+                        SqliteNative.BindInt64(updStmt.Stmt, 3, u.NewChat);
+                        SqliteNative.BindInt(updStmt.Stmt, 4, u.Id);
+                        SqliteNative.StepDoneOrThrow(db, updStmt.Stmt);
+                    }
+                    SetMetaTextLocked(db, "proj_sources_sig:" + libKey, GetExternalSourcesSigMac(roots));
+                    SqliteNative.ExecOrThrow(db, "COMMIT;");
+                    committed = true;
+                    changed = updates.Count;
+                    InvalidateMacRecordCache();
+                }
+                finally
+                {
+                    if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
+                }
+            }
+            else
+            {
+                SetMetaTextLocked(db, "proj_sources_sig:" + libKey, GetExternalSourcesSigMac(roots));
+            }
+            int.TryParse(GetMetaTextLocked(db, "proj_deduped:" + libKey), NumberStyles.Integer, CultureInfo.InvariantCulture, out int dedupedCount);
+            RefreshLibraryStatsFromSqliteLocked(db, libKey, roots, dedupedCount);
+        }
+        if (changed > 0) lock (_stateLock) { _dataVersion++; }
+        return changed;
+    }
+
+    private static int SqliteRefreshQqMapMac()
+    {
+        string libKey = _currentLibraryKey;
+        if (string.IsNullOrEmpty(libKey)) return 0;
+        List<string> roots;
+        lock (_stateLock)
+        {
+            roots = _currentRoots.Count > 0 ? new List<string>(_currentRoots) : (string.IsNullOrEmpty(_currentFolder) ? new List<string>() : new List<string> { _currentFolder });
+        }
+        var paths = new List<(int Id, long FileId, string Path, string OldQq, string Md5, List<string> MemberPaths)>();
+        var byId = new Dictionary<int, List<string>>();
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            using (var mStmt = new SqliteStmtScope(db, @"
+                SELECT m.library_image_id, f.path
+                FROM library_image_member m
+                JOIN library_image li ON li.id = m.library_image_id
+                JOIN file f ON f.file_id = m.file_id
+                WHERE li.library_key = ?1;"))
+            {
+                SqliteNative.BindText(mStmt.Stmt, 1, libKey);
+                while (SqliteNative.Step(mStmt.Stmt) == SqliteNative.Row)
+                {
+                    int lid = SqliteNative.ColumnInt(mStmt.Stmt, 0);
+                    if (!byId.TryGetValue(lid, out var ml)) byId[lid] = ml = new List<string>();
+                    ml.Add(SqliteNative.ColText(mStmt.Stmt, 1));
+                }
+            }
+            using var stmt = new SqliteStmtScope(db,
+                "SELECT id, rep_file_id, rep_path, sender_qq, qq_media_key FROM library_image WHERE library_key = ?1;");
+            SqliteNative.BindText(stmt.Stmt, 1, libKey);
+            while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+            {
+                int lid = SqliteNative.ColumnInt(stmt.Stmt, 0);
+                string repP = SqliteNative.ColText(stmt.Stmt, 2);
+                paths.Add((
+                    lid,
+                    SqliteNative.ColumnInt64(stmt.Stmt, 1),
+                    repP,
+                    SqliteNative.ColText(stmt.Stmt, 3),
+                    SqliteNative.ColText(stmt.Stmt, 4),
+                    byId.TryGetValue(lid, out var ml) ? ml : new List<string> { repP }
+                ));
+            }
+        }
+        if (paths.Count == 0) return 0;
+        var wantKeys = BuildWantKeysForPaths(paths.SelectMany(p => p.MemberPaths));
+        var qqMap = LoadQqMapForKeys(roots, wantKeys);
+        if (qqMap.Count == 0) return 0;
+
+        var emptyChunks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var updates = new List<(int Id, long FileId, string Qq)>();
+        lock (_srcLock)
+        {
+            EnsureDirectoriesLoadedLocked();
+            foreach (var item in paths)
+            {
+                if (!string.IsNullOrEmpty(item.Md5) && _srcByMd5.TryGetValue(item.Md5, out var sl) && sl.Count > 0) continue;
+                string mapped = ResolveSenderQq(item.Path, emptyChunks, qqMap);
+                if (string.IsNullOrEmpty(mapped))
+                {
+                    for (int i = 0; i < item.MemberPaths.Count; i++)
+                    {
+                        mapped = ResolveSenderQq(item.MemberPaths[i], emptyChunks, qqMap);
+                        if (!string.IsNullOrEmpty(mapped)) break;
+                    }
+                }
+                if (!string.IsNullOrEmpty(mapped) && mapped != item.OldQq)
+                    updates.Add((item.Id, item.FileId, mapped));
+            }
+        }
+        if (updates.Count == 0) return 0;
+
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+            bool committed = false;
+            try
+            {
+                using var fStmt = new SqliteStmtScope(db, "UPDATE file SET sender_qq = ?1 WHERE file_id = ?2;");
+                using var lStmt = new SqliteStmtScope(db, "UPDATE library_image SET sender_qq = ?1 WHERE id = ?2;");
+                foreach (var u in updates)
+                {
+                    SqliteNative.Reset(fStmt.Stmt); SqliteNative.ClearBindings(fStmt.Stmt);
+                    SqliteNative.BindText(fStmt.Stmt, 1, u.Qq); SqliteNative.BindInt64(fStmt.Stmt, 2, u.FileId);
+                    SqliteNative.StepDoneOrThrow(db, fStmt.Stmt);
+
+                    SqliteNative.Reset(lStmt.Stmt); SqliteNative.ClearBindings(lStmt.Stmt);
+                    SqliteNative.BindText(lStmt.Stmt, 1, u.Qq); SqliteNative.BindInt(lStmt.Stmt, 2, u.Id);
+                    SqliteNative.StepDoneOrThrow(db, lStmt.Stmt);
+                }
+                SetMetaTextLocked(db, "proj_sources_sig:" + libKey, GetExternalSourcesSigMac(roots));
+                SqliteNative.ExecOrThrow(db, "COMMIT;");
+                committed = true;
+                InvalidateMacRecordCache();
+                int.TryParse(GetMetaTextLocked(db, "proj_deduped:" + libKey), NumberStyles.Integer, CultureInfo.InvariantCulture, out int dedupedCount);
+                RefreshLibraryStatsFromSqliteLocked(db, libKey, roots, dedupedCount);
+            }
+            finally
+            {
+                if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
+            }
+        }
+        lock (_stateLock) { _dataVersion++; }
+        return updates.Count;
+    }
+
+    // ---------- Analysis Persistence (Tomato, Anim, Sim) ----------
+    private static int SqliteGetTomatoStateMac(ImageRecord r)
+    {
+        if (r == null || r.origin_tag == "drop" || string.IsNullOrEmpty(r.path)) return -1;
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            string sql = r._fileId > 0
+                ? "SELECT tomato_state, tomato_dir, tomato_src_path FROM file_analysis WHERE file_id = ?1 AND mtime = ?2 AND size = ?3 LIMIT 1;"
+                : "SELECT fa.tomato_state, fa.tomato_dir, fa.tomato_src_path FROM file_analysis fa JOIN file f ON f.file_id = fa.file_id WHERE f.path = ?1 AND fa.mtime = ?2 AND fa.size = ?3 LIMIT 1;";
+            using var stmt = new SqliteStmtScope(db, sql);
+            if (r._fileId > 0) SqliteNative.BindInt64(stmt.Stmt, 1, r._fileId);
+            else SqliteNative.BindText(stmt.Stmt, 1, r.path);
+            SqliteNative.BindInt64(stmt.Stmt, 2, r.mtime);
+            SqliteNative.BindInt64(stmt.Stmt, 3, r.size);
+            if (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+            {
+                int st = SqliteNative.ColumnInt(stmt.Stmt, 0);
+                if (st == 1)
+                {
+                    r._isTomato = true;
+                    r._tomatoDir = SqliteNative.ColumnInt(stmt.Stmt, 1);
+                    r._tomatoSrcPath = SqliteNative.ColText(stmt.Stmt, 2);
+                }
+                else r._isTomato = false;
+                return st;
+            }
+        }
+        return -1;
+    }
+
+    private static bool SqliteTryGetTomatoSrcMac(ImageRecord r, out int dir, out string srcPath)
+    {
+        dir = 0; srcPath = "";
+        if (r == null || string.IsNullOrEmpty(r.path)) return false;
+        if (r._tomatoDir == 1 || r._tomatoDir == 2)
+        {
+            dir = r._tomatoDir; srcPath = r._tomatoSrcPath ?? "";
+            return true;
+        }
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            string sql = r._fileId > 0
+                ? "SELECT tomato_state, tomato_dir, tomato_src_path FROM file_analysis WHERE file_id = ?1 AND mtime = ?2 AND size = ?3 LIMIT 1;"
+                : "SELECT fa.tomato_state, fa.tomato_dir, fa.tomato_src_path FROM file_analysis fa JOIN file f ON f.file_id = fa.file_id WHERE f.path = ?1 AND fa.mtime = ?2 AND fa.size = ?3 LIMIT 1;";
+            using var stmt = new SqliteStmtScope(db, sql);
+            if (r._fileId > 0) SqliteNative.BindInt64(stmt.Stmt, 1, r._fileId);
+            else SqliteNative.BindText(stmt.Stmt, 1, r.path);
+            SqliteNative.BindInt64(stmt.Stmt, 2, r.mtime);
+            SqliteNative.BindInt64(stmt.Stmt, 3, r.size);
+            if (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row && SqliteNative.ColumnInt(stmt.Stmt, 0) == 1)
+            {
+                int d = SqliteNative.ColumnInt(stmt.Stmt, 1);
+                if (d == 1 || d == 2)
+                {
+                    dir = d;
+                    srcPath = SqliteNative.ColText(stmt.Stmt, 2);
+                    r._tomatoDir = dir;
+                    r._tomatoSrcPath = srcPath;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void SqliteRecordTomatoResultMac(ImageRecord r, bool isTomato, int dir, string srcPath, bool stateChanged)
+    {
+        if (r == null || string.IsNullOrEmpty(r.path)) return;
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            long fileId = r._fileId;
+            if (fileId <= 0)
+            {
+                using var fStmt = new SqliteStmtScope(db, "SELECT file_id FROM file WHERE path = ?1 LIMIT 1;");
+                SqliteNative.BindText(fStmt.Stmt, 1, r.path);
+                if (SqliteNative.Step(fStmt.Stmt) == SqliteNative.Row) fileId = SqliteNative.ColumnInt64(fStmt.Stmt, 0);
+            }
+            if (fileId <= 0) return;
+
+            SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+            bool committed = false;
+            try
+            {
+                using (var upFa = new SqliteStmtScope(db, @"
+                    INSERT INTO file_analysis(file_id, mtime, size, tomato_state, tomato_dir, tomato_src_path)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                    ON CONFLICT(file_id) DO UPDATE SET
+                        mtime = excluded.mtime, size = excluded.size,
+                        tomato_state = excluded.tomato_state,
+                        tomato_dir = excluded.tomato_dir,
+                        tomato_src_path = excluded.tomato_src_path;"))
+                {
+                    SqliteNative.BindInt64(upFa.Stmt, 1, fileId);
+                    SqliteNative.BindInt64(upFa.Stmt, 2, r.mtime);
+                    SqliteNative.BindInt64(upFa.Stmt, 3, r.size);
+                    SqliteNative.BindInt(upFa.Stmt, 4, isTomato ? 1 : 0);
+                    SqliteNative.BindInt(upFa.Stmt, 5, isTomato ? dir : 0);
+                    SqliteNative.BindText(upFa.Stmt, 6, isTomato ? (srcPath ?? "") : "");
+                    SqliteNative.StepDoneOrThrow(db, upFa.Stmt);
+                }
+                using (var upLib = new SqliteStmtScope(db,
+                    "UPDATE library_image SET is_tomato = ?1 WHERE rep_file_id = ?2 AND rep_mtime = ?3 AND rep_size = ?4;"))
+                {
+                    SqliteNative.BindInt(upLib.Stmt, 1, isTomato ? 1 : 0);
+                    SqliteNative.BindInt64(upLib.Stmt, 2, fileId);
+                    SqliteNative.BindInt64(upLib.Stmt, 3, r.mtime);
+                    SqliteNative.BindInt64(upLib.Stmt, 4, r.size);
+                    SqliteNative.StepDoneOrThrow(db, upLib.Stmt);
+                }
+                BumpMetaCounterLocked(db, "proj_file_ver");
+                string libKey = _currentLibraryKey;
+                if (!string.IsNullOrEmpty(libKey))
+                    SetMetaTextLocked(db, "proj_file_ver:" + libKey, GetMetaTextLocked(db, "proj_file_ver"));
+
+                SqliteNative.ExecOrThrow(db, "COMMIT;");
+                committed = true;
+                r._isTomato = isTomato;
+                r._tomatoDir = isTomato ? dir : 0;
+                r._tomatoSrcPath = isTomato ? (srcPath ?? "") : "";
+                if (stateChanged) InvalidateMacRecordCache();
+            }
+            finally
+            {
+                if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
+            }
+            if (!string.IsNullOrEmpty(_currentLibraryKey))
+            {
+                int.TryParse(GetMetaTextLocked(db, "proj_deduped:" + _currentLibraryKey), NumberStyles.Integer, CultureInfo.InvariantCulture, out int deduped);
+                RefreshLibraryStatsFromSqliteLocked(db, _currentLibraryKey, _currentRoots, deduped);
+            }
+        }
+        if (stateChanged) lock (_stateLock) { _dataVersion++; }
+    }
+
+    private static List<ImageRecord> SqliteFetchUncheckedTomatoBatchMac(int limit, HashSet<long> transientSkips)
+    {
+        var list = new List<ImageRecord>();
+        string libKey = _currentLibraryKey;
+        if (string.IsNullOrEmpty(libKey)) return list;
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            using var stmt = new SqliteStmtScope(db, @"
+                SELECT li.id, li.rep_file_id, li.rep_path, li.rep_mtime, li.rep_size, li.display_time, li.rep_chat_time,
+                       li.source, li.model, li.family, li.origin_tag, li.sender_qq, li.qq_media_key,
+                       li.is_tomato, li.anim_kind, li.accounts_csv
+                FROM library_image li
+                LEFT JOIN file_analysis fa ON fa.file_id = li.rep_file_id AND fa.mtime = li.rep_mtime AND fa.size = li.rep_size
+                WHERE li.library_key = ?1
+                  AND li.source = 'none'
+                  AND li.rep_size >= ?2
+                  AND lower(li.rep_path) NOT LIKE '%.gif'
+                  AND COALESCE(fa.tomato_state, -1) = -1
+                ORDER BY li.display_time DESC, li.id DESC
+                LIMIT ?3;");
+            SqliteNative.BindText(stmt.Stmt, 1, libKey);
+            SqliteNative.BindInt64(stmt.Stmt, 2, 30 * 1024);
+            SqliteNative.BindInt(stmt.Stmt, 3, limit + (transientSkips?.Count ?? 0));
+            while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+            {
+                var rec = HydrateRecordFromLibRow(stmt.Stmt, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+                if (transientSkips != null && transientSkips.Contains(rec._fileId)) continue;
+                list.Add(rec);
+                if (list.Count >= limit) break;
+            }
+        }
+        return list;
+    }
+
+    private static List<ImageRecord> SqliteFetchUncheckedAnimBatchMac(int limit, HashSet<long> transientSkips, out int totalCount, out int doneCount, out int animCount)
+    {
+        totalCount = 0; doneCount = 0; animCount = 0;
+        var list = new List<ImageRecord>();
+        string libKey = _currentLibraryKey;
+        if (string.IsNullOrEmpty(libKey)) return list;
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            using (var cStmt = new SqliteStmtScope(db, @"
+                SELECT COUNT(*),
+                       SUM(CASE WHEN fa.anim_kind != '' THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN li.anim_kind IN ('g','w') THEN 1 ELSE 0 END)
+                FROM library_image li
+                LEFT JOIN file_analysis fa ON fa.file_id = li.rep_file_id AND fa.mtime = li.rep_mtime AND fa.size = li.rep_size
+                WHERE li.library_key = ?1;"))
+            {
+                SqliteNative.BindText(cStmt.Stmt, 1, libKey);
+                if (SqliteNative.Step(cStmt.Stmt) == SqliteNative.Row)
+                {
+                    totalCount = SqliteNative.ColumnInt(cStmt.Stmt, 0);
+                    doneCount = SqliteNative.ColumnInt(cStmt.Stmt, 1);
+                    animCount = SqliteNative.ColumnInt(cStmt.Stmt, 2);
+                }
+            }
+            using (var stmt = new SqliteStmtScope(db, @"
+                SELECT li.id, li.rep_file_id, li.rep_path, li.rep_mtime, li.rep_size, li.display_time, li.rep_chat_time,
+                       li.source, li.model, li.family, li.origin_tag, li.sender_qq, li.qq_media_key,
+                       li.is_tomato, li.anim_kind, li.accounts_csv
+                FROM library_image li
+                LEFT JOIN file_analysis fa ON fa.file_id = li.rep_file_id AND fa.mtime = li.rep_mtime AND fa.size = li.rep_size
+                WHERE li.library_key = ?1 AND COALESCE(fa.anim_kind, '') = ''
+                ORDER BY li.display_time DESC, li.id DESC
+                LIMIT ?2;"))
+            {
+                SqliteNative.BindText(stmt.Stmt, 1, libKey);
+                SqliteNative.BindInt(stmt.Stmt, 2, limit + (transientSkips?.Count ?? 0));
+                while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                {
+                    var rec = HydrateRecordFromLibRow(stmt.Stmt, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+                    if (transientSkips != null && transientSkips.Contains(rec._fileId)) continue;
+                    list.Add(rec);
+                    if (list.Count >= limit) break;
+                }
+            }
+        }
+        return list;
+    }
+
+    private static void SqliteBatchSaveAnimResultsMac(List<(long FileId, long Mtime, long Size, char Anim)> batch)
+    {
+        if (batch == null || batch.Count == 0) return;
+        bool anyAnimFound = false;
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+            bool committed = false;
+            try
+            {
+                using var faStmt = new SqliteStmtScope(db, @"
+                    INSERT INTO file_analysis(file_id, mtime, size, anim_kind)
+                    VALUES (?1, ?2, ?3, ?4)
+                    ON CONFLICT(file_id) DO UPDATE SET
+                        mtime = excluded.mtime, size = excluded.size, anim_kind = excluded.anim_kind;");
+                using var liStmt = new SqliteStmtScope(db,
+                    "UPDATE library_image SET anim_kind = ?1 WHERE rep_file_id = ?2 AND rep_mtime = ?3 AND rep_size = ?4;");
+                foreach (var it in batch)
+                {
+                    string animStr = it.Anim.ToString();
+                    string libAnimStr = (it.Anim == 'g' || it.Anim == 'w') ? animStr : "";
+                    if (libAnimStr.Length > 0) anyAnimFound = true;
+
+                    SqliteNative.Reset(faStmt.Stmt); SqliteNative.ClearBindings(faStmt.Stmt);
+                    SqliteNative.BindInt64(faStmt.Stmt, 1, it.FileId);
+                    SqliteNative.BindInt64(faStmt.Stmt, 2, it.Mtime);
+                    SqliteNative.BindInt64(faStmt.Stmt, 3, it.Size);
+                    SqliteNative.BindText(faStmt.Stmt, 4, animStr);
+                    SqliteNative.StepDoneOrThrow(db, faStmt.Stmt);
+
+                    SqliteNative.Reset(liStmt.Stmt); SqliteNative.ClearBindings(liStmt.Stmt);
+                    SqliteNative.BindText(liStmt.Stmt, 1, libAnimStr);
+                    SqliteNative.BindInt64(liStmt.Stmt, 2, it.FileId);
+                    SqliteNative.BindInt64(liStmt.Stmt, 3, it.Mtime);
+                    SqliteNative.BindInt64(liStmt.Stmt, 4, it.Size);
+                    SqliteNative.StepDoneOrThrow(db, liStmt.Stmt);
+                }
+                if (anyAnimFound)
+                {
+                    BumpMetaCounterLocked(db, "proj_file_ver");
+                    if (!string.IsNullOrEmpty(_currentLibraryKey))
+                        SetMetaTextLocked(db, "proj_file_ver:" + _currentLibraryKey, GetMetaTextLocked(db, "proj_file_ver"));
+                }
+                SqliteNative.ExecOrThrow(db, "COMMIT;");
+                committed = true;
+                if (anyAnimFound) InvalidateMacRecordCache();
+                if (anyAnimFound && !string.IsNullOrEmpty(_currentLibraryKey))
+                {
+                    int.TryParse(GetMetaTextLocked(db, "proj_deduped:" + _currentLibraryKey), NumberStyles.Integer, CultureInfo.InvariantCulture, out int deduped);
+                    RefreshLibraryStatsFromSqliteLocked(db, _currentLibraryKey, _currentRoots, deduped);
+                }
+            }
+            finally
+            {
+                if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
+            }
+        }
+        if (anyAnimFound) lock (_stateLock) { _dataVersion++; }
+    }
+
+    private static void SqliteRecordSimHashMac(long fileId, string path, long mtime, long size, string md5, bool ok, ulong p, ulong d)
+    {
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            if (fileId <= 0 && !string.IsNullOrEmpty(path))
+            {
+                using var fStmt = new SqliteStmtScope(db, "SELECT file_id FROM file WHERE path = ?1 LIMIT 1;");
+                SqliteNative.BindText(fStmt.Stmt, 1, path);
+                if (SqliteNative.Step(fStmt.Stmt) == SqliteNative.Row) fileId = SqliteNative.ColumnInt64(fStmt.Stmt, 0);
+            }
+            if (fileId <= 0) return;
+            SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+            bool committed = false;
+            try
+            {
+                using var faStmt = new SqliteStmtScope(db, @"
+                    INSERT INTO file_analysis(file_id, mtime, size, sim_state, sim_p, sim_d)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                    ON CONFLICT(file_id) DO UPDATE SET
+                        mtime = excluded.mtime, size = excluded.size,
+                        sim_state = excluded.sim_state, sim_p = excluded.sim_p, sim_d = excluded.sim_d;");
+                SqliteNative.BindInt64(faStmt.Stmt, 1, fileId);
+                SqliteNative.BindInt64(faStmt.Stmt, 2, mtime);
+                SqliteNative.BindInt64(faStmt.Stmt, 3, size);
+                SqliteNative.BindInt(faStmt.Stmt, 4, ok ? 1 : 0);
+                SqliteNative.BindInt64(faStmt.Stmt, 5, unchecked((long)p));
+                SqliteNative.BindInt64(faStmt.Stmt, 6, unchecked((long)d));
+                SqliteNative.StepDoneOrThrow(db, faStmt.Stmt);
+                SqliteNative.ExecOrThrow(db, "COMMIT;");
+                committed = true;
+            }
+            finally
+            {
+                if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
+            }
+        }
+    }
+
+    private static Dictionary<int, int> SqliteResolveCurrentLibIdsForFilesMac(List<(long FileId, string Md5)> candidates)
+    {
+        var resolved = new Dictionary<int, int>(); // index -> library_image.id
+        string libKey = _currentLibraryKey;
+        if (string.IsNullOrEmpty(libKey) || candidates == null || candidates.Count == 0) return resolved;
+
+        var byFileId = new Dictionary<long, int>();
+        var byMd5 = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            var fids = candidates.Where(c => c.FileId > 0).Select(c => c.FileId).Distinct().ToList();
+            const int chunk = 400;
+            for (int off = 0; off < fids.Count; off += chunk)
+            {
+                var slice = fids.GetRange(off, Math.Min(chunk, fids.Count - off));
+                var marks = new List<string>(slice.Count);
+                for (int i = 0; i < slice.Count; i++) marks.Add("?" + (i + 2));
+                using var stmt = new SqliteStmtScope(db, $@"
+                    SELECT m.file_id, li.id
+                    FROM library_image_member m
+                    JOIN library_image li ON li.id = m.library_image_id
+                    WHERE li.library_key = ?1 AND m.file_id IN ({string.Join(",", marks)});");
+                SqliteNative.BindText(stmt.Stmt, 1, libKey);
+                for (int i = 0; i < slice.Count; i++) SqliteNative.BindInt64(stmt.Stmt, i + 2, slice[i]);
+                while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                    byFileId[SqliteNative.ColumnInt64(stmt.Stmt, 0)] = SqliteNative.ColumnInt(stmt.Stmt, 1);
+            }
+
+            var md5s = candidates.Where(c => !string.IsNullOrEmpty(c.Md5)).Select(c => c.Md5.ToLowerInvariant()).Distinct().ToList();
+            for (int off = 0; off < md5s.Count; off += chunk)
+            {
+                var slice = md5s.GetRange(off, Math.Min(chunk, md5s.Count - off));
+                var marks = new List<string>(slice.Count);
+                for (int i = 0; i < slice.Count; i++) marks.Add("?" + (i + 2));
+                using var stmt = new SqliteStmtScope(db, $@"
+                    SELECT li.qq_media_key, li.id
+                    FROM library_image li
+                    WHERE li.library_key = ?1 AND li.qq_media_key IN ({string.Join(",", marks)});");
+                SqliteNative.BindText(stmt.Stmt, 1, libKey);
+                for (int i = 0; i < slice.Count; i++) SqliteNative.BindText(stmt.Stmt, i + 2, slice[i]);
+                while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                    byMd5[SqliteNative.ColText(stmt.Stmt, 0)] = SqliteNative.ColumnInt(stmt.Stmt, 1);
+            }
+        }
+
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            var c = candidates[i];
+            if (c.FileId > 0 && byFileId.TryGetValue(c.FileId, out int lid)) resolved[i] = lid;
+            else if (!string.IsNullOrEmpty(c.Md5) && byMd5.TryGetValue(c.Md5, out lid)) resolved[i] = lid;
+        }
+        return resolved;
+    }
+
+    private static List<ImageRecord> SqliteLoadCurrentLibrarySimItemsMac(out Dictionary<string, (int State, ulong P, ulong D)> byMd5Hash)
+    {
+        byMd5Hash = new Dictionary<string, (int State, ulong P, ulong D)>(StringComparer.OrdinalIgnoreCase);
+        var list = new List<ImageRecord>();
+        string libKey = _currentLibraryKey;
+        if (string.IsNullOrEmpty(libKey)) return list;
+
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            // Load any known md5 sim hashes from file_analysis across all files so Thumb/Ori share hash state
+            using (var mStmt = new SqliteStmtScope(db, @"
+                SELECT f.qq_media_key, fa.sim_state, fa.sim_p, fa.sim_d
+                FROM file_analysis fa
+                JOIN file f ON f.file_id = fa.file_id
+                WHERE f.qq_media_key != '' AND fa.sim_state >= 0 AND fa.mtime = f.mtime AND fa.size = f.size;"))
+            {
+                while (SqliteNative.Step(mStmt.Stmt) == SqliteNative.Row)
+                {
+                    string m = SqliteNative.ColText(mStmt.Stmt, 0);
+                    int st = SqliteNative.ColumnInt(mStmt.Stmt, 1);
+                    ulong p = unchecked((ulong)SqliteNative.ColumnInt64(mStmt.Stmt, 2));
+                    ulong d = unchecked((ulong)SqliteNative.ColumnInt64(mStmt.Stmt, 3));
+                    if (!byMd5Hash.TryGetValue(m, out var existing) || (st == 1 && existing.State != 1))
+                        byMd5Hash[m] = (st, p, d);
+                }
+            }
+
+            using (var stmt = new SqliteStmtScope(db, @"
+                SELECT li.id, li.rep_file_id, li.rep_path, li.rep_mtime, li.rep_size, li.display_time, li.rep_chat_time,
+                       li.source, li.model, li.family, li.origin_tag, li.sender_qq, li.qq_media_key,
+                       li.is_tomato, li.anim_kind, li.accounts_csv,
+                       COALESCE(fa.sim_state, -1), COALESCE(fa.sim_p, 0), COALESCE(fa.sim_d, 0)
+                FROM library_image li
+                LEFT JOIN file_analysis fa ON fa.file_id = li.rep_file_id AND fa.mtime = li.rep_mtime AND fa.size = li.rep_size
+                WHERE li.library_key = ?1;"))
+            {
+                SqliteNative.BindText(stmt.Stmt, 1, libKey);
+                while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                {
+                    var rec = HydrateRecordFromLibRow(stmt.Stmt, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+                    int simSt = SqliteNative.ColumnInt(stmt.Stmt, 16);
+                    ulong simP = unchecked((ulong)SqliteNative.ColumnInt64(stmt.Stmt, 17));
+                    ulong simD = unchecked((ulong)SqliteNative.ColumnInt64(stmt.Stmt, 18));
+                    if (simSt < 0 && !string.IsNullOrEmpty(rec.md5) && byMd5Hash.TryGetValue(rec.md5, out var mHash))
+                    {
+                        simSt = mHash.State; simP = mHash.P; simD = mHash.D;
+                    }
+                    if (simSt == 1) { rec.simP = simP; rec.simD = simD; rec.simHashed = true; }
+                    else if (simSt == 0) { rec.simFailed = true; }
+                    list.Add(rec);
+                }
+            }
+        }
+        return list;
+    }
+
+    private static List<ImageRecord> FilterRecordList(List<ImageRecord> sourceList, FilterSpec spec)
+    {
+        var matched = new List<ImageRecord>();
+        string normSrc = (spec.source ?? "all").Trim().ToLowerInvariant();
+        string origin = string.IsNullOrEmpty(spec.origin) ? "all" : spec.origin;
+        foreach (var r in sourceList)
+        {
+            if (r == null) continue;
+            if (spec.only_ids != null && spec.only_ids.Count > 0 && !spec.only_ids.Contains(r.id)) continue;
+            if (normSrc == "anim") { if (!IsAnimRecord(r)) continue; }
+            else if (normSrc == "ai") { if (r.source == "none" && !IsTomatoRecord(r) && !IsAnimRecord(r)) continue; }
+            else if (normSrc == "tomato") { if (!(r.source == "none" && IsTomatoRecord(r))) continue; }
+            else if (normSrc == "meta") { if (r.source == "none") continue; }
+            else if (normSrc != "all" && r.source != normSrc) continue;
+            if (origin == "ori" && r.origin_tag != "ori") continue;
+            if (origin == "thumb" && r.origin_tag != "thumb") continue;
+            if (origin == "other" && !string.IsNullOrEmpty(r.origin_tag)) continue;
+            matched.Add(r);
+        }
+        return SortRecords(matched, spec.sort);
+    }
+}
