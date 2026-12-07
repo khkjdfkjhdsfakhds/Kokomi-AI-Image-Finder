@@ -465,6 +465,7 @@ internal static partial class Program
             );
         ");
         EnsureSourceSightingColumnsLocked(db);
+        EnsureSchemaV2PlaceholderColumnsLocked(db);
     }
 
     private static void EnsureSourceSightingColumnsLocked(IntPtr db)
@@ -498,7 +499,6 @@ internal static partial class Program
             CREATE INDEX idx_source_sighting_grp ON source_sighting(grp);
             CREATE INDEX idx_source_sighting_qq_kind ON source_sighting(qq, kind, md5);
         ");
-        EnsureSchemaV2PlaceholderColumnsLocked(db);
     }
 
     private static void EnsureSchemaV2PlaceholderColumnsLocked(IntPtr db)

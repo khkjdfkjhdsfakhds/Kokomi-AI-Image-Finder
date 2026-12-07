@@ -13,6 +13,7 @@
 | `BUG-19` | QCE 桥接 | 群拉取分页仅 `250`（原生 `500`）且短连接重建，遇空洞大群偏慢 | ✅ 已解决 | `40c1643` + `54e96d1`（分页 `500` + HTTP/1.1 Keep-Alive + 窗口截断重洗，主号 18 批 `1,617,543` 条耗时 `1,325.24 s`） |
 | `BUG-20` | SQLite / 重洗 | 批量重洗期间轮询触发百万级 SQLite 全量重索引 | ✅ 已解决 | `40c1643`（`_macDeferSourceSqliteSync`，实机每 6 群批次严格仅 `1` 次 SQLite 重索引） |
 | `BUG-21` | QCE 桥接 | 好友私聊遇 `max_cnt` / `-2` 降级 HTTP 后停在 90 天空窗 | ⏭️ 已按决策放弃 | 用户决定放弃好友同步，双号保持 `include_friends: false` 仅跑群聊 |
+| `BUG-22` | SQLite 升级 | `v1.44` 升级后已有旧缓存库缺 `ph_ver`/`prm_state` 列导致查库 500 空白 | ✅ 已解决 | 把 `EnsureSchemaV2PlaceholderColumnsLocked` 移出早退分支并补旧库升级回归测试 |
 | `ENV-01` | macOS 系统 / 存储 | 重签掉 TCC 权限；外置稀疏镜像随机 I/O 拖慢扫图与拷贝 | ⚠️ TCC 机制 / ✅ 已迁原生 APFS | 需重开关 TCC；已迁移至 `disk7s2` 原生 APFS（`182k` 遍历 `3.34 s` / 读 `686.1 MB/s` / 启动对账 `2.3 s`） |
 | `ENV-02` | NapCat 运行时 | 原版 `napcat.mjs` 注册登录监听过晚导致卡死无快速登录 | ✅ 本机已热修 | 升级外部 QCE 包时需复查 `.bak-pre-racefix` |
 | `ENV-03` | QQ 服务端 | 含大量撤回空洞的 20–40 万级大群需逐页向腾讯补拉，网络往返受限 | ⚠️ QQ 底层限制 | 提至 `500`/页约快 2 倍，极端大群仍需分批 |
@@ -60,6 +61,11 @@
 ### `BUG-21` — QCE 桥接拉取好友私聊遇 `max_cnt is too large` 或空会话 `result: -2` 全线降级（⏭️ 已按决策放弃）
 - **原因**：好友私聊（C2C）走的是腾讯漫游分页与本地混合返回：请求 `count = 250` 时接口会返回 `result != 0`（提示 `max_cnt is too large`），或空好友返回 `result: -2` 且附带已读出的本地 `msgList`。旧代码见到非 `0` 状态码就直接抛错降级到标准 HTTP 导出，而标准 HTTP 碰到超 90 天未聊天的私聊会停止回溯并留下不完整状态。
 - **现状与处置**：用户于 2026-12-07 下午明确决定**放弃好友私聊同步**（双号配置保持仅同步群聊，`include_friends: false`、`friends: []`），故代码暂不做 C2C 特判适配，仅保留此诊断记录以备日后若重新需要好友记录时直接复用。
+
+### `BUG-22` — `v1.44` 合入后已有 SQLite v2 旧缓存库缺 `ph_ver` / `prm_state` 列致图库空白与 `/api/query` 500（✅ 已解决）
+- **原因**：`platform/macos/SqliteCache.cs` 把 `EnsureSchemaV2PlaceholderColumnsLocked(db)` 误放在 `EnsureSourceSightingColumnsLocked(db)` 末尾；凡是已升级过 `source_sighting` 新列（`msg_id` / `self_uin` / `elem_path`）的存量用户数据库，都会在提前 `return` 分支直接跳过 `ALTER TABLE file_analysis` / `ALTER TABLE library_image` 加列，致使启动加载与 `/api/facets`、`/api/query` 报 `no such column: library_image.ph_ver` / `fa.prm_state`。
+- **为什么之前没抓到**：合入 `v1.44` 后的自动化测试（`test_placeholder_filter`）均从空库新建表，直接建出了完整新列，没模拟存量旧库的 `ALTER TABLE` 路径。
+- **解决方案**：将 `EnsureSchemaV2PlaceholderColumnsLocked(db)` 移入 `EnsureSchemaV2TablesLocked(db)` 中紧接 `EnsureSourceSightingColumnsLocked(db)` 之后，确保任何存量 SQLite v2 库打开时无损补齐所有 `prm_*` / `ph_*` 列与索引；同时在 `tests/images.py` 新增先红后绿回归测试 `test_sqlite_v2_upgrade_adds_placeholder_columns` 验证预降级旧库无缝升级且无 `[ERROR]`。
 
 ---
 

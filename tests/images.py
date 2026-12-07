@@ -653,14 +653,155 @@ def test_placeholder_filter(binary):
         print("PASS placeholder filter SQLite persistence, RunPrmIndexMac, /api/ph_* endpoints, and not_placeholder exceptions")
 
 
+def test_sqlite_v2_upgrade_adds_placeholder_columns(binary):
+    import sqlite3
+    from PIL.PngImagePlugin import PngInfo
+
+    with tempfile.TemporaryDirectory(prefix="kokomi-sqlite-upgrade-") as temp:
+        home = Path(temp)
+        lib = home / "lib"
+        state = home / "state"
+        lib.mkdir()
+        state.mkdir()
+
+        info = PngInfo()
+        info.add_itxt("Software", "NovelAI")
+        info.add_itxt("Source", "NovelAI Diffusion V5")
+        info.add_itxt("Description", "1girl, blue sky, solo")
+        info.add_itxt("Comment", json.dumps({"prompt": "1girl, blue sky, solo", "steps": 28, "scale": 5, "seed": 77}))
+        picture().save(lib / "upgrade_sample.png", pnginfo=info)
+
+        # Phase 1: Seed a valid v2 SQLite DB via the app.
+        with backend(binary, home, state) as (_, url1, _):
+            records = scan(url1, lib, ai_only=False)
+            assert len(records) == 1, records
+            wait_for(
+                lambda: (st := request(url1, "/api/scan_status"))
+                and not st.get("scanning")
+                and not st.get("reconciling"),
+                seconds=15,
+            )
+
+        # Phase 2: Downgrade the DB schema to pre-v1.44 v2 (with source_sighting msg_id/self_uin/elem_path present,
+        # but file_analysis.prm_* and library_image.ph_* stripped) to simulate upgrading an existing user library.
+        db_path = state / "tiefsee_filter_cache.sqlite"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute("PRAGMA foreign_keys = OFF;")
+            scols = {r[1] for r in conn.execute("PRAGMA table_info(source_sighting);").fetchall()}
+            assert {"msg_id", "self_uin", "elem_path"}.issubset(scols), scols
+
+            conn.executescript("""
+                DROP INDEX IF EXISTS idx_libimg_key_ph;
+                DROP INDEX IF EXISTS idx_libimg_key_phver;
+
+                CREATE TABLE file_analysis_old (
+                    file_id INTEGER PRIMARY KEY REFERENCES file(file_id) ON DELETE CASCADE,
+                    mtime INTEGER NOT NULL,
+                    size INTEGER NOT NULL,
+                    anim_kind TEXT NOT NULL DEFAULT '',
+                    tomato_state INTEGER NOT NULL DEFAULT -1,
+                    tomato_dir INTEGER NOT NULL DEFAULT 0,
+                    tomato_src_path TEXT NOT NULL DEFAULT '',
+                    sim_state INTEGER NOT NULL DEFAULT -1,
+                    sim_p INTEGER NOT NULL DEFAULT 0,
+                    sim_d INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO file_analysis_old(file_id, mtime, size, anim_kind, tomato_state, tomato_dir, tomato_src_path, sim_state, sim_p, sim_d)
+                SELECT file_id, mtime, size, anim_kind, tomato_state, tomato_dir, tomato_src_path, sim_state, sim_p, sim_d FROM file_analysis;
+                DROP TABLE file_analysis;
+                ALTER TABLE file_analysis_old RENAME TO file_analysis;
+
+                CREATE TABLE library_image_old (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    library_key TEXT NOT NULL,
+                    logical_key TEXT NOT NULL,
+                    rep_file_id INTEGER NOT NULL,
+                    rep_path TEXT NOT NULL,
+                    rep_mtime INTEGER NOT NULL,
+                    rep_size INTEGER NOT NULL,
+                    display_time INTEGER NOT NULL,
+                    rep_chat_time INTEGER NOT NULL,
+                    source TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    family TEXT NOT NULL,
+                    origin_tag TEXT NOT NULL,
+                    sender_qq TEXT NOT NULL,
+                    qq_media_key TEXT NOT NULL,
+                    content_md5 TEXT NOT NULL,
+                    is_tomato INTEGER NOT NULL DEFAULT 0,
+                    anim_kind TEXT NOT NULL DEFAULT '',
+                    accounts_csv TEXT NOT NULL DEFAULT '',
+                    proj_gen INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(library_key, logical_key)
+                );
+                INSERT INTO library_image_old(id, library_key, logical_key, rep_file_id, rep_path, rep_mtime, rep_size, display_time, rep_chat_time, source, model, family, origin_tag, sender_qq, qq_media_key, content_md5, is_tomato, anim_kind, accounts_csv, proj_gen)
+                SELECT id, library_key, logical_key, rep_file_id, rep_path, rep_mtime, rep_size, display_time, rep_chat_time, source, model, family, origin_tag, sender_qq, qq_media_key, content_md5, is_tomato, anim_kind, accounts_csv, proj_gen FROM library_image;
+                DROP TABLE library_image;
+                ALTER TABLE library_image_old RENAME TO library_image;
+
+                CREATE INDEX IF NOT EXISTS idx_libimg_key_dt ON library_image(library_key, display_time DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_libimg_key_size ON library_image(library_key, rep_size DESC, display_time DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_libimg_key_rep ON library_image(library_key, rep_file_id);
+                CREATE INDEX IF NOT EXISTS idx_libimg_key_src ON library_image(library_key, source, is_tomato, anim_kind);
+                CREATE INDEX IF NOT EXISTS idx_libimg_key_qqmk ON library_image(library_key, qq_media_key) WHERE qq_media_key != '';
+                CREATE INDEX IF NOT EXISTS idx_libimg_key_cmd5 ON library_image(library_key, content_md5) WHERE content_md5 != '';
+            """)
+            conn.commit()
+        finally:
+            conn.close()
+
+        log_path = state / "运行日志.log"
+        base_log_len = len(log_path.read_text(encoding="utf-8-sig").splitlines()) if log_path.exists() else 0
+
+        # Phase 3: Launch against downgraded DB and verify non-destructive auto-upgrade & full query readiness.
+        with backend(binary, home, state) as (_, url2, runtime2):
+            wait_for(
+                lambda: (st := request(url2, "/api/scan_status"))
+                and st.get("folder")
+                and not st.get("scanning")
+                and not st.get("reconciling"),
+                seconds=15,
+            )
+            st2 = request(url2, "/api/scan_status")
+            assert st2["total"] >= 1 and st2["stats"]["all"] >= 1, st2
+
+            facets = request(url2, "/api/facets")
+            assert "models" in facets, facets
+
+            qres = request(url2, "/api/query", {"page": 1, "page_size": 10})
+            items = qres.get("items") or []
+            assert len(items) == 1 and items[0]["name"] == "upgrade_sample.png", qres
+
+            ph_rules = request(url2, "/api/ph_rules")
+            assert ph_rules.get("ok"), ph_rules
+
+            new_lines = (runtime2 / "运行日志.log").read_text(encoding="utf-8-sig").splitlines()[base_log_len:]
+            assert not any("[ERROR]" in l for l in new_lines), new_lines
+            assert not any("no such column" in l for l in new_lines), new_lines
+
+        conn2 = sqlite3.connect(str(db_path))
+        try:
+            fa_cols = {r[1] for r in conn2.execute("PRAGMA table_info(file_analysis);").fetchall()}
+            li_cols = {r[1] for r in conn2.execute("PRAGMA table_info(library_image);").fetchall()}
+            assert {"prm_state", "prm_w", "prm_h", "prm_aw", "prm_ah", "prm_steps", "prm_cfg", "prm_seed", "prm_sampler", "prm_software"}.issubset(fa_cols), fa_cols
+            assert {"ph_rule", "ph_exc_rule", "ph_ver"}.issubset(li_cols), li_cols
+        finally:
+            conn2.close()
+        print("PASS SQLite v2 pre-v1.44 upgrade migration adds file_analysis.prm_* and library_image.ph_* columns")
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     if sys.argv[2:] == ["--fix-sim"]:
         test_simglobal_multicopy_hashmtime_and_2500_candidate_attribution(binary)
     elif sys.argv[2:] == ["--png-seq"]:
         test_disguised_multi_idat_png_metadata(binary)
+    elif sys.argv[2:] == ["--sqlite-upgrade"]:
+        test_sqlite_v2_upgrade_adds_placeholder_columns(binary)
     else:
         test(binary)
         test_simglobal_multicopy_hashmtime_and_2500_candidate_attribution(binary)
         test_disguised_multi_idat_png_metadata(binary)
         test_placeholder_filter(binary)
+        test_sqlite_v2_upgrade_adds_placeholder_columns(binary)
