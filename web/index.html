@@ -2958,6 +2958,7 @@ async function runQuery(opts) {
     const pv = pendingViewRestore;
     currentPage = pv.page;
     opts = Object.assign({}, opts, {
+      keepScroll: false,
       resetAnchor: true,
       jumpId: pv.jumpId,
       anchor: pv.anchor,
