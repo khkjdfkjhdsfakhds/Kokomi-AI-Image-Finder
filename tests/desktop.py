@@ -1,4 +1,5 @@
 """Verify AppKit pasteboard representations, picker cancellation and browser image data."""
+import errno
 from pathlib import Path
 import json
 import os
@@ -6,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 from PIL import Image
@@ -14,9 +16,21 @@ from host import backend, request, wait_for
 from images import drop, picture, scan, scramble_square, stealth
 
 
+def _rmtree_with_retry(path):
+    for attempt in range(25):
+        try:
+            shutil.rmtree(path)
+            return
+        except OSError as exc:
+            # Launch Services (/api/reveal, /api/open_folder) can make Finder write .DS_Store asynchronously during teardown.
+            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.EBUSY) or attempt == 24:
+                raise
+            time.sleep(0.1)
+
+
 def test(binary):
-    with tempfile.TemporaryDirectory(prefix="kokomi-desktop-") as temp:
-        home = Path(temp)
+    home = Path(tempfile.mkdtemp(prefix="kokomi-desktop-"))
+    try:
         library = home / "图库"
         library.mkdir()
         image = picture()
@@ -113,6 +127,8 @@ def test(binary):
                 print("PASS macOS Reveal, Open Folder and default image Open accepted by Launch Services")
         finally:
             subprocess.run([str(readback), board, "--release"], timeout=5, check=True)
+    finally:
+        _rmtree_with_retry(home)
 
 
 if __name__ == "__main__":

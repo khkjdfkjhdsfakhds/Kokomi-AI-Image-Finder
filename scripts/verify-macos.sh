@@ -23,6 +23,10 @@ if [[ "${KOKOMI_SKIP_BROWSER:-0}" == "1" && "${KOKOMI_ALLOW_SKIP_BROWSER:-0}" !=
     echo "ERROR: KOKOMI_SKIP_BROWSER=1 requires explicit KOKOMI_ALLOW_SKIP_BROWSER=1." >&2
     exit 1
 fi
+if [[ "${KOKOMI_SKIP_KEYBOARD:-0}" == "1" && "${KOKOMI_ALLOW_SKIP_KEYBOARD:-0}" != "1" ]]; then
+    echo "ERROR: KOKOMI_SKIP_KEYBOARD=1 requires explicit KOKOMI_ALLOW_SKIP_KEYBOARD=1." >&2
+    exit 1
+fi
 if [[ -n "${KOKOMI_CHROME:-}" ]]; then
     if [[ ! -x "$KOKOMI_CHROME" ]]; then echo "KOKOMI_CHROME must point to an executable." >&2; exit 1; fi
 else
@@ -55,12 +59,12 @@ for test in host images library browser_library desktop viewer qq update contrac
     run "$test" "$backend"
 done
 run app "$app"
-if [[ "${KOKOMI_SKIP_KEYBOARD:-0}" != "1" ]]; then
+if [[ "${KOKOMI_ALLOW_SKIP_KEYBOARD:-0}" != "1" ]]; then
     echo "Running tests/app.py --keyboard"
     /usr/bin/time -p python3 -u tests/app.py "$app" --keyboard
     test_count=$((test_count + 1))
 else
-    echo "SKIP keyboard responder check (KOKOMI_SKIP_KEYBOARD=1)"
+    echo "SKIP keyboard responder check (KOKOMI_ALLOW_SKIP_KEYBOARD=1)"
 fi
 echo "Running tests/app-desktop.py signed WebKit integration"
 /usr/bin/time -p python3 -u tests/app-desktop.py "$app"

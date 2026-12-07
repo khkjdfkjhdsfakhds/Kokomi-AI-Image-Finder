@@ -1457,6 +1457,22 @@ def test_12digit_and_all_appearances_sender_fav_consistency(binary):
                 fav_res = request(url, "/api/query", {"fav_only": True, "source": "all"})
                 assert fav_res["total"] == exp_cnt, (q, fav_res)
 
+        # Cold restart: _srcByMd5 in memory is unpopulated; /api/count and /api/batch_export (ResolveTargetRecordsMac)
+        # MUST still match secondary 'd' (qq2) and forward 'f' (qq3) and fav_only cleanly!
+        export_dir = home / "cold_export"
+        export_dir.mkdir()
+        with backend(binary, home, data) as (_, url2, _):
+            wait_for(lambda: (st := request(url2, "/api/scan_status")) and not st["scanning"], seconds=15)
+            assert request(url2, "/api/save_favs", {"fav_qqs": [{"qq": qq2, "note": ""}]})["ok"]
+            cnt_qq2 = request(url2, "/api/count", {"qq": qq2, "source": "all"})["count"]
+            cnt_qq3 = request(url2, "/api/count", {"qq": qq3, "source": "all"})["count"]
+            cnt_fav = request(url2, "/api/count", {"fav_only": True, "source": "all"})["count"]
+            assert cnt_qq2 == 2, f"Cold /api/count qq2 mismatch: {cnt_qq2}"
+            assert cnt_qq3 == 2, f"Cold /api/count qq3 mismatch: {cnt_qq3}"
+            assert cnt_fav == 2, f"Cold /api/count fav_only mismatch: {cnt_fav}"
+            exp_res = request(url2, "/api/batch_export", {"mode": "copy", "target_dir": str(export_dir), "qq": qq3, "source": "all"})
+            assert exp_res.get("ok") and exp_res.get("ok_count") == 2, exp_res
+
         log_text = (data / "运行日志.log").read_text(encoding="utf-8-sig")
         assert grp12 not in log_text, "12-digit group ID leaked into log!"
         for q in (qq1, qq2, qq3, qq4, qq5, qq6):

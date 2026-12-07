@@ -229,8 +229,32 @@ def check_keyboard(host):
     assert host.control("key", key="q")
 
 
+def resolve_release_browser():
+    if os.environ.get("KOKOMI_SKIP_BROWSER") == "1":
+        if os.environ.get("KOKOMI_ALLOW_SKIP_BROWSER") != "1":
+            raise SystemExit("ERROR: KOKOMI_SKIP_BROWSER=1 requires explicit KOKOMI_ALLOW_SKIP_BROWSER=1 under --release")
+        return None
+    explicit = os.environ.get("KOKOMI_CHROME", "").strip()
+    if explicit:
+        if not (os.path.isfile(explicit) and os.access(explicit, os.X_OK)):
+            raise SystemExit(f"ERROR: KOKOMI_CHROME must point to an executable: {explicit}")
+        return explicit
+    for candidate in (
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    ):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    if os.environ.get("KOKOMI_ALLOW_SKIP_BROWSER") == "1":
+        print("SKIP Chrome release smoke (KOKOMI_ALLOW_SKIP_BROWSER=1; no Chromium executable found)")
+        return None
+    raise SystemExit("ERROR: No Chromium executable found for --release smoke (set KOKOMI_CHROME or pass KOKOMI_ALLOW_SKIP_BROWSER=1)")
+
+
 def test(app, *, window_only=False, release=False, keyboard=False):
     plist = verify_bundle(app)
+    release_browser = resolve_release_browser() if release else None
     with tempfile.TemporaryDirectory(prefix="kokomi-app-", dir="/tmp") as temp:
         home = Path(temp).resolve()
         app = isolated_bundle(app, home, plist)
@@ -269,9 +293,11 @@ def test(app, *, window_only=False, release=False, keyboard=False):
                     assert {"public.file-url", "public.png"} <= set(pb_info["types"].split(",")), pb_info
                     assert Image.open(out_png).convert("RGB").tobytes() == picture().tobytes()
 
-                    if os.environ.get("KOKOMI_SKIP_BROWSER") != "1":
+                    if release_browser is not None:
+                        browser_env = dict(os.environ)
+                        browser_env["KOKOMI_CHROME"] = release_browser
                         subprocess.run(["node", str(Path(__file__).with_name("app-browser.mjs")),
-                                        "--release", host.url, str(home), "6"], check=True, timeout=60)
+                                        "--release", host.url, str(home), "6"], check=True, timeout=60, env=browser_env)
 
                     signal_fixture(host.pid, host.executable, data, signal.SIGTERM)
                     host.exited(launcher)
