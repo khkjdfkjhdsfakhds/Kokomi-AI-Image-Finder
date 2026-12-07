@@ -1122,6 +1122,9 @@ namespace TiefseeFilterApp
                 int vanishedVisible = 0;
                 int parsedVisibleCount = 0;
 
+                if (toParse.Count >= 500)
+                    LogInfo(string.Format("后台对账开始解析 {0}：{1} 个待解析文件（枚举 {2} ms，SQLite 比对 {3} ms）", folder, toParse.Count, enumMs, sqliteDiffMs));
+
                 phaseSw.Restart();
                 if (toParse.Count > 0)
                 {

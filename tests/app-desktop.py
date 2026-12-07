@@ -222,6 +222,21 @@ def webkit_drop_in(host, library, records, nodes):
     print("PASS AppKit drop callbacks into real WKWebView, restored metadata and unchanged library")
 
 
+def wait_for_settled_library(host, min_anim=1, expect_tomato=True):
+    wait_for(lambda: (
+        (st := request(host.url, "/api/scan_status"))
+        and not st.get("scanning")
+        and not st.get("reconciling")
+        and st.get("anim_total", 0) >= min_anim
+        and st.get("anim_done") == st.get("anim_total")
+        and not st.get("anim_running")
+        and (not expect_tomato or st.get("tomato_total", 0) > 0)
+        and st.get("tomato_done") == st.get("tomato_total")
+        and not st.get("tomato_running")
+    ), seconds=20)
+    host.javascript("if (typeof bgSyncCheck === 'function') await bgSyncCheck(); return true;")
+
+
 def side_gesture(host):
     point = wait_for(lambda: host.javascript("""
         const img = document.querySelector('#sideImg');
@@ -260,7 +275,7 @@ def side_drag(host, library, records, nodes):
     wait_for(lambda: any(item["id"] == tomato_id and item.get("tomato") for item in
                          request(host.url, "/api/query", {})["items"]))
     # Wait for UI version poll or re-select so #sideImg reflects restored tomato state
-    host.javascript("if (typeof bgSyncCheck === 'function') bgSyncCheck(); return true;")
+    host.javascript("if (typeof bgSyncCheck === 'function') await bgSyncCheck(); return true;")
     wait_for(lambda: host.javascript(f"""
         const card = document.querySelector('#grid .card[data-id="{tomato_id}"]');
         if (!card) return false;
@@ -286,7 +301,7 @@ def side_drag_cancel_and_cleanup(host, library, records, nodes):
     tomato_id = records["混淆.png"]["id"]
     wait_for(lambda: any(item["id"] == tomato_id and item.get("tomato") for item in
                          request(host.url, "/api/query", {})["items"]))
-    host.javascript("if (typeof bgSyncCheck === 'function') bgSyncCheck(); return true;")
+    host.javascript("if (typeof bgSyncCheck === 'function') await bgSyncCheck(); return true;")
     wait_for(lambda: host.javascript(f"""
         const card = document.querySelector('#grid .card[data-id="{stealth_id}"]');
         if (!card) return false;
@@ -328,6 +343,7 @@ def side_drag_cancel_and_cleanup(host, library, records, nodes):
         """)
         wait_for(lambda: not host.control("dragStatus")["preparing"])
         wait_for(lambda: host.javascript("return !isScanning && currentItems.length === 1 && currentItems[0].name === 'other.png';"))
+        wait_for_settled_library(host, min_anim=1, expect_tomato=False)
         host.javascript("await new Promise(r => setTimeout(r, 550)); return true;")
         assert not host.control("draggedFiles")
         assert not list((host.data / "drag-cache").glob("*"))
@@ -417,6 +433,7 @@ def bridge_boundary(host, library, records, nodes):
         return true;
     """)
     wait_for(lambda: host.javascript("return !isScanning && currentItems.length === 1 && currentItems[0].name === 'pv_other.png';"))
+    wait_for_settled_library(host, min_anim=1, expect_tomato=False)
     other_id = host.javascript("return currentItems[0].id;")
     select(host, other_id)
     side_gesture(host)
@@ -525,6 +542,7 @@ def test(app, case):
         with packaged(app, home, home / "state", plist) as (host, launcher):
             wait_for_web_ui(host)
             records = scan(host.url, library, fast_alpha=False)
+            wait_for_settled_library(host, min_anim=1, expect_tomato=True)
             host.javascript("location.reload();")
             wait_for_web_ui(host)
             case(host, library, records, nodes)

@@ -192,7 +192,7 @@ internal static partial class Program
         width = height = 0;
         try
         {
-            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536, FileOptions.SequentialScan);
             using var stream = new SKManagedStream(fs, false);
             using var codec = SKCodec.Create(stream);
             if (codec == null) return false;
@@ -209,7 +209,7 @@ internal static partial class Program
         width = height = 0;
         size = 0;
         isAnimatedOrGif = false;
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536, FileOptions.SequentialScan);
         size = fs.Length;
         if (size <= 0) return false;
         using var stream = new SKManagedStream(fs, false);

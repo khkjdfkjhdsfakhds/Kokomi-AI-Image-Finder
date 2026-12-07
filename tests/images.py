@@ -11,6 +11,7 @@ import sys
 import tempfile
 from urllib.parse import quote
 from urllib.request import Request, urlopen
+import zlib
 
 from PIL import Image, ImageDraw, ImageOps
 
@@ -456,10 +457,93 @@ def test_simglobal_multicopy_hashmtime_and_2500_candidate_attribution(binary):
         print("PASS SimGlobal multi-copy HashMtime/HashSize persistence and >2500 candidate current-library attribution")
 
 
+def _make_png_chunk(ctype: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", zlib.crc32(ctype + payload) & 0xFFFFFFFF)
+
+
+def test_disguised_multi_idat_png_metadata(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-png-seq-") as tmp:
+        home = Path(tmp)
+        lib = home / "png_seq_lib"
+        lib.mkdir()
+
+        # (a) Valid 512x512 RGB PNG disguised as .jpg with 128 x ~32KB IDAT chunks and trailing NovelAI tEXt + zTXt
+        row = b"\x00" + bytes((i * 73) & 0xFF for i in range(512 * 3))
+        comp_512 = zlib.compress(row * 512, level=0)
+        pad_blocks = b"\x00\x00\x00\xff\xff" * 685000  # ~3.425 MB valid RFC1951 empty stored deflate blocks
+        zstream_a = comp_512[:2] + pad_blocks + comp_512[2:]
+        chunk_sz = len(zstream_a) // 128 + 1
+        idats_a = [_make_png_chunk(b"IDAT", zstream_a[i:i + chunk_sz]) for i in range(0, len(zstream_a), chunk_sz)]
+        assert len(idats_a) == 128, len(idats_a)
+        ihdr_a = struct.pack(">IIBBBBB", 512, 512, 8, 2, 0, 0, 0)
+        comment_json = json.dumps({"prompt": "1girl, moonlit garden", "uc": "blurry", "seed": 7}).encode("utf-8")
+        ztxt_payload = b"Comment\x00\x00" + zlib.compress(comment_json)
+        multi_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _make_png_chunk(b"IHDR", ihdr_a)
+            + b"".join(idats_a)
+            + _make_png_chunk(b"tEXt", b"Software\x00NovelAI")
+            + _make_png_chunk(b"zTXt", ztxt_payload)
+            + _make_png_chunk(b"IEND", b"")
+        )
+        assert len(multi_png) > 4 * 1024 * 1024
+        (lib / "multi_idat_disguised.jpg").write_bytes(multi_png)
+
+        # (b) Valid PNG with a single >2.5 MB IDAT chunk followed by trailing ComfyUI tEXt chunk (exercises >2 MB seek fallback)
+        row_b = b"\x00" + bytes((i * 29) & 0xFF for i in range(128 * 3))
+        comp_128 = zlib.compress(row_b * 128, level=0)
+        zstream_b = comp_128[:2] + (b"\x00\x00\x00\xff\xff" * 520000) + comp_128[2:]
+        assert len(zstream_b) > int(2.5 * 1024 * 1024)
+        ihdr_b = struct.pack(">IIBBBBB", 128, 128, 8, 2, 0, 0, 0)
+        comfy_prompt = json.dumps({
+            "1": {"class_type": "KSampler", "inputs": {"model": ["2", 0]}},
+            "2": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "huge_seek_model.safetensors"}},
+        }).encode("utf-8")
+        huge_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _make_png_chunk(b"IHDR", ihdr_b)
+            + _make_png_chunk(b"IDAT", zstream_b)
+            + _make_png_chunk(b"tEXt", b"prompt\x00" + comfy_prompt)
+            + _make_png_chunk(b"IEND", b"")
+        )
+        (lib / "huge_single_idat.png").write_bytes(huge_png)
+
+        # (c) Truncated mid-chunk PNG must not crash scan or emit [ERROR]
+        ihdr_c = struct.pack(">IIBBBBB", 64, 64, 8, 2, 0, 0, 0)
+        (lib / "truncated_corrupt.png").write_bytes(
+            b"\x89PNG\r\n\x1a\n" + _make_png_chunk(b"IHDR", ihdr_c) + struct.pack(">I", 65536) + b"IDAT\x78\x9c\x01"
+        )
+
+        with backend(binary, home, home / "state") as (_, url, data):
+            records = scan(url, lib, ai_only=False, fast_alpha=False)
+            assert {"multi_idat_disguised.jpg", "huge_single_idat.png"} <= set(records), records.keys()
+
+            disguised = records["multi_idat_disguised.jpg"]
+            assert disguised["source"] == "novelai", disguised
+            detail_a = request(url, f"/api/prompt_detail?id={disguised['id']}")
+            assert "moonlit garden" in detail_a["positive"], detail_a
+            assert "blurry" in detail_a["negative"], detail_a
+            dims_a = request(url, f"/api/img_dims?id={disguised['id']}")
+            assert dims_a == {"w": 512, "h": 512}, dims_a
+            thumb_a = thumbnail(url, disguised)
+            assert thumb_a.size[0] > 0 and thumb_a.size[1] > 0
+
+            huge = records["huge_single_idat.png"]
+            assert huge["source"] == "comfyui", huge
+            assert "huge_seek_model" in huge["model"], huge
+
+            log_txt = (data / "运行日志.log").read_text(encoding="utf-8-sig")
+            assert "[ERROR]" not in log_txt, log_txt
+        print("PASS disguised 128-IDAT PNG sequential metadata, >2.5MB single-IDAT seek fallback, and truncated PNG safety")
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     if sys.argv[2:] == ["--fix-sim"]:
         test_simglobal_multicopy_hashmtime_and_2500_candidate_attribution(binary)
+    elif sys.argv[2:] == ["--png-seq"]:
+        test_disguised_multi_idat_png_metadata(binary)
     else:
         test(binary)
         test_simglobal_multicopy_hashmtime_and_2500_candidate_attribution(binary)
+        test_disguised_multi_idat_png_metadata(binary)

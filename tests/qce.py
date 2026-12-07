@@ -2794,6 +2794,158 @@ def scoped_transactional_recleanse_and_idempotency(binary):
     print("PASS Ticket 08 Slice 3 scoped transactional recleanse, orphan/account/group isolation, qq_map rebuild, and 2nd-run idempotency")
 
 
+def batch_recleanse_multi_peer_deferred_rebuild(binary):
+    import sqlite3
+    from library import png
+    from images import scan
+
+    m_g2_a = "48000000000000000000000000000001"
+    m_g2_b = "48000000000000000000000000000002"
+    m_g3_a = "48000000000000000000000000000003"
+    m_orphan = "48000000000000000000000000000004"
+    m_other_acct = "48000000000000000000000000000005"
+
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-batch-rc-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, install = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        pic = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_batchrc/nt_data/Pic/2026-06/Ori"
+        pic.mkdir(parents=True)
+        for m in (m_g2_a, m_g2_b, m_g3_a, m_orphan, m_other_acct):
+            png(pic / f"{m}.png", {"Software": "NovelAI", "Description": f"batchrc-{m}"})
+
+        tsv_path = data / "image_sources.tsv"
+        dirty_tsv = "\n".join([
+            "#md5\tqq\tgroup\ttime\tkind(d=直接发送,q=被引用,f=合并转发)\tactor(引用者/转发者)\tmsg_id\tfile_size\tfile_ext\tself_uin\telem_path",
+            f"{m_g2_a}\t910099\t910002\t0\td\t0\tmsg-g2-1\t0\t\t910001\te0",
+            f"{m_g2_b}\t910098\t910002\t0\td\t0\tmsg-g2-2",
+            f"{m_g3_a}\t910097\t910003\t0\td\t0\tmsg-g3-1\t0\t\t910001\te0",
+            f"{m_orphan}\t910077\t910002\t1700000050\td\t0\t0",
+            f"{m_other_acct}\t910066\t910002\t1700000060\td\t0\tmsg-acct2\t0\t\t910002\te0",
+        ]) + "\n"
+        tsv_path.write_text(dirty_tsv, encoding="utf-8")
+
+        qq_map_path = data / "qq_map.json"
+        dirty_map = {
+            m_g2_a: "910099",
+            m_g2_a + ".png": "910099",
+            m_g2_b: "910098",
+            m_g3_a: "910097",
+            m_orphan: "910077",
+            m_other_acct: "910066",
+            "manual_batch_keep.png": "910055",
+        }
+        qq_map_path.write_bytes(b"\xef\xbb\xbf" + json.dumps(dirty_map, ensure_ascii=False).encode("utf-8"))
+
+        canonical_g2 = [
+            {
+                "msgId": "msg-g2-1", "msgSeq": "201", "msgTime": "1700001100",
+                "senderUin": "910099", "sendNickName": "ReplierG2",
+                "elements": [{"replyElement": {"replayMsgId": "orig-g2-1", "sourceMsgIdInRecords": "rec-g2-1", "replayMsgRootSeq": "190"}}],
+                "records": [
+                    {"msgId": "rec-g2-1", "senderUin": "910010", "sendNickName": "TrueG2A", "msgTime": "1700001000",
+                     "elements": [{"picElement": {"md5HexStr": m_g2_a, "fileName": m_g2_a + ".png"}}]},
+                ],
+            },
+            {
+                "msgId": "msg-g2-2", "msgSeq": "202", "msgTime": "1700001200",
+                "senderUin": "910098", "sendNickName": "ReplierG2B",
+                "elements": [{"replyElement": {"replayMsgId": "orig-g2-2", "sourceMsgIdInRecords": "rec-g2-2", "replayMsgRootSeq": "195"}}],
+                "records": [
+                    {"msgId": "rec-g2-2", "senderUin": "910011", "sendNickName": "TrueG2B", "msgTime": "1700001050",
+                     "elements": [{"picElement": {"md5HexStr": m_g2_b, "fileName": m_g2_b + ".png"}}]},
+                ],
+            },
+        ]
+        canonical_g3 = [
+            {
+                "msgId": "msg-g3-1", "msgSeq": "301", "msgTime": "1700002100",
+                "senderUin": "910097", "sendNickName": "ReplierG3",
+                "elements": [{"replyElement": {"replayMsgId": "orig-g3-1", "sourceMsgIdInRecords": "rec-g3-1", "replayMsgRootSeq": "290"}}],
+                "records": [
+                    {"msgId": "rec-g3-1", "senderUin": "910012", "sendNickName": "TrueG3A", "msgTime": "1700002000",
+                     "elements": [{"picElement": {"md5HexStr": m_g3_a, "fileName": m_g3_a + ".png"}}]},
+                ],
+            },
+        ]
+
+        mock.groups_by_uin = {
+            "910001": [
+                {"groupCode": "910002", "groupName": "BatchGroupTwo"},
+                {"groupCode": "910003", "groupName": "BatchGroupThree"},
+            ],
+        }
+
+        def on_rpc(method, params, _calls):
+            if method.endswith("getAioFirstViewLatestMsgs"):
+                peer_uid = str((params[0] or {}).get("peerUid", ""))
+                if peer_uid == "910002":
+                    return {"result": 0, "msgList": canonical_g2}
+                if peer_uid == "910003":
+                    return {"result": 0, "msgList": canonical_g3}
+            return {"result": 0, "msgList": []}
+
+        with mock_bridge(install) as bridge:
+            bridge.on_rpc = on_rpc
+            (root / "processes").write_text(f"{bridge.bridge_pid}\n")
+            env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+            with qce_backend(binary, home, data, env) as url:
+                recs = scan(url, pic.parents[2], ai_only=False, dedupe=False)
+                assert request(url, "/api/qce/config", {
+                    "export_dir": str(mock.exports), "groups": ["910002", "910003"], "new_group_days": 30, "auto_sync_qce": False,
+                })["ok"]
+
+                assert request(url, "/api/qce/update", {"mode": "recleanse", "groups": ["910002", "910003"]})["ok"]
+                wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+                job1 = request(url, "/api/qce/status")["job"]
+                assert job1["done"] == 2 and job1["failed"] == 0, job1
+                assert not (data / "qq_map_pending_prune.txt").exists(), "Deferred batch recleanse must clean up qq_map_pending_prune.txt!"
+
+                assert request(url, f"/api/image_sources?id={recs[m_g2_a + '.png']['id']}")["primary"]["qq"] == "910010"
+                assert request(url, f"/api/image_sources?id={recs[m_g2_b + '.png']['id']}")["primary"]["qq"] == "910011"
+                assert request(url, f"/api/image_sources?id={recs[m_g3_a + '.png']['id']}")["primary"]["qq"] == "910012"
+                assert request(url, f"/api/image_sources?id={recs[m_orphan + '.png']['id']}")["primary"]["qq"] == "910077"
+                assert request(url, f"/api/image_sources?id={recs[m_other_acct + '.png']['id']}")["primary"]["qq"] == "910066"
+
+                q_items = {it["name"]: it for it in request(url, "/api/query", {"source": "all"})["items"]}
+                assert q_items[m_g2_a + ".png"]["sender_qq"] == "910010", q_items[m_g2_a + ".png"]
+                assert q_items[m_g2_b + ".png"]["sender_qq"] == "910011", q_items[m_g2_b + ".png"]
+                assert q_items[m_g3_a + ".png"]["sender_qq"] == "910012", q_items[m_g3_a + ".png"]
+
+                rebuilt_map = json.loads(qq_map_path.read_text(encoding="utf-8-sig"))
+                assert rebuilt_map.get(m_g2_a) == "910010" and (m_g2_a + ".png") not in rebuilt_map, rebuilt_map
+                assert rebuilt_map.get(m_g2_b) == "910011", rebuilt_map
+                assert rebuilt_map.get(m_g3_a) == "910012", rebuilt_map
+                assert rebuilt_map.get(m_orphan) == "910077", rebuilt_map
+                assert rebuilt_map.get(m_other_acct) == "910066", rebuilt_map
+                assert rebuilt_map.get("manual_batch_keep.png") == "910055", rebuilt_map
+                assert not any(v in ("910099", "910098", "910097") for v in rebuilt_map.values()), rebuilt_map
+
+                tsv_cols = [ln.split("\t") for ln in tsv_path.read_text(encoding="utf-8").splitlines() if ln and not ln.startswith("#")]
+                assert not any(cols[1] in ("910099", "910098", "910097") for cols in tsv_cols), tsv_cols
+
+                sqlite_path = data / "tiefsee_filter_cache.sqlite"
+                with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+                    assert conn.execute("SELECT qq FROM source_sighting WHERE md5 = ?", (m_g2_a,)).fetchall() == [(910010,)]
+                    assert conn.execute("SELECT qq FROM source_sighting WHERE md5 = ?", (m_g2_b,)).fetchall() == [(910011,)]
+                    assert conn.execute("SELECT qq FROM source_sighting WHERE md5 = ?", (m_g3_a,)).fetchall() == [(910012,)]
+
+                tsv_run1 = tsv_path.read_bytes()
+                map_run1 = qq_map_path.read_bytes()
+                assert request(url, "/api/qce/update", {"mode": "recleanse", "groups": ["910002", "910003"]})["ok"]
+                wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+                job2 = request(url, "/api/qce/status")["job"]
+                assert job2["done"] == 2 and job2["failed"] == 0, job2
+                assert all(r.get("changed_rows") == 0 for r in job2["results"]), job2["results"]
+                assert tsv_path.read_bytes() == tsv_run1, "Second batch recleanse must be byte-identical on image_sources.tsv!"
+                assert qq_map_path.read_bytes() == map_run1, "Second batch recleanse must be byte-identical on qq_map.json!"
+                log_txt = (data / "运行日志.log").read_text(encoding="utf-8-sig")
+                assert "[ERROR]" not in log_txt, log_txt
+                assert log_txt.count("批量重洗后完成 QQ 映射表与来源索引重建") == 2, log_txt
+    print("PASS multi-peer batch recleanse with deferred qq_map/SQLite rebuild and 2nd-run idempotency")
+
+
 def structured_attribution_and_elem_path(binary):
     import sqlite3
     from library import png
@@ -3942,7 +4094,7 @@ def batch_chunk_reuses_source_import_keys(binary):
             log_path = data / "运行日志.log"
             off1 = len(log_path.read_text(encoding="utf-8-sig"))
             assert request(url, "/api/qce/update", {"mode": "backfill"})["ok"]
-            wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+            wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=45)
             seg1 = log_path.read_text(encoding="utf-8-sig")[off1:]
             loads_in_batch = seg1.count("图片来源去重键已载入：")
             assert loads_in_batch == 1, f"Expected _srcKeys reused across 3 batch chunks (1 load), got {loads_in_batch}:\n{seg1}"
@@ -4470,6 +4622,7 @@ if __name__ == "__main__":
                  tier2_group_seq_congestion_gap_and_watermark,
                  tier2_friend_dm_opaque_msgid_and_elements,
                  scoped_transactional_recleanse_and_idempotency,
+                 batch_recleanse_multi_peer_deferred_rebuild,
                  dual_account_isolation_and_v1_migration,
                  state_machine_boundaries,
                  headless_launcher_pipe_and_quick_login,

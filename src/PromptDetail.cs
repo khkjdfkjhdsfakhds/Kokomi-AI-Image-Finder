@@ -107,7 +107,7 @@ namespace TiefseeFilterApp
             bool isPng = false;
             try
             {
-                using (var fs = new FileStream(rec.path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096))
+                using (var fs = new FileStream(rec.path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536, FileOptions.SequentialScan))
                 {
                     byte[] head = new byte[12];
                     int n = ReadExact(fs, head, 0, 12);

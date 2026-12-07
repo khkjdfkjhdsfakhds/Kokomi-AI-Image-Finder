@@ -1553,7 +1553,9 @@ namespace TiefseeFilterApp
                 if (string.IsNullOrEmpty(outDir)) outDir = DefaultQceExportsDir;
 
                 BeginQceQqMapBatch();
+                bool deferRecleanseRebuild = isRecleanse && targets.Count > 1;
                 bool bridgeCommittedAny = false;
+                bool recleanseRebuildFailed = false;
                 try
                 {
                 foreach (var target in targets)
@@ -1617,7 +1619,7 @@ namespace TiefseeFilterApp
 
                     try
                     {
-                        if (ExportTargetReverseChunked(job, target, activeSelfUin, outDir, state, activeCfg.new_group_days, isBackfill, result, isRecleanse))
+                        if (ExportTargetReverseChunked(job, target, activeSelfUin, outDir, state, activeCfg.new_group_days, isBackfill, result, isRecleanse, deferRecleanseRebuild))
                             bridgeCommittedAny = true;
                     }
                     catch (Exception ex)
@@ -1636,12 +1638,20 @@ namespace TiefseeFilterApp
                 finally
                 {
                     EndQceQqMapBatch();
+                    if (deferRecleanseRebuild && bridgeCommittedAny)
+                    {
+                        if (!FinalizeDeferredRecleanseRebuild())
+                        {
+                            recleanseRebuildFailed = true;
+                            lock (_qceJobLock) { job.Failed++; }
+                        }
+                    }
                 }
 
                 FlushDirectoriesIfDirty(true);
                 if (bridgeCommittedAny && !isRecleanse) ApplySourceArchiveToLoaded();
 
-                SetJob(job, "syncing", isRecleanse ? "已完成事务重洗并重建映射…" : "正在把新导出的记录同步进来源档案…");
+                SetJob(job, "syncing", isRecleanse ? (recleanseRebuildFailed ? "事务重洗已提交，但重建映射表失败…" : "已完成事务重洗并重建映射…") : "正在把新导出的记录同步进来源档案…");
                 if (job.Done > 0 && !isRecleanse) Thread.Sleep(_devMode ? 200 : 1600);
                 var sr = isRecleanse ? new Dictionary<string, object> { { "files", 0 } } : SyncQceExportDir(true);
                 string syncText = ToInvariantString(JGet(sr, "files")) == "0" ? "" : "，同步 " + ToInvariantString(JGet(sr, "files")) + " 个文件";
@@ -1666,12 +1676,14 @@ namespace TiefseeFilterApp
                 if (job.Cancel && job.Failed > 0)
                     summary += "。部分任务未成功，请在 QCE 网页检查任务状态。";
 #endif
+                if (recleanseRebuildFailed)
+                    summary += "；批量重洗后重建 QQ 映射表失败";
                 lock (_qceJobLock)
                 {
 #if MACOS
-                    job.Phase = job.Cancel ? (job.Failed > 0 ? "error" : "cancelled") : "done";
+                    job.Phase = recleanseRebuildFailed ? "error" : (job.Cancel ? (job.Failed > 0 ? "error" : "cancelled") : "done");
 #else
-                    job.Phase = "done";
+                    job.Phase = recleanseRebuildFailed ? "error" : "done";
 #endif
                     job.Message = summary;
                 }
@@ -1832,7 +1844,7 @@ namespace TiefseeFilterApp
         }
 
         private static bool ExportTargetReverseChunked(QceJob job, QceTarget target, string activeSelfUin, string outDir, QceExportStateData state,
-            int newGroupDays, bool isBackfill, Dictionary<string, object> result, bool isRecleanse = false)
+            int newGroupDays, bool isBackfill, Dictionary<string, object> result, bool isRecleanse = false, bool deferRecleanseRebuild = false)
         {
             Dictionary<string, object> st = null;
             if (target.IsFriend)
@@ -1914,7 +1926,7 @@ namespace TiefseeFilterApp
                 }
 
                 int replacedRows, canonicalRows, unmappedLegacyRows, changedRows;
-                if (!CommitRecleansePeerTransaction(staging, activeSelfUin, out replacedRows, out canonicalRows, out unmappedLegacyRows, out changedRows))
+                if (!CommitRecleansePeerTransaction(staging, activeSelfUin, out replacedRows, out canonicalRows, out unmappedLegacyRows, out changedRows, deferRecleanseRebuild))
                 {
                     result["status"] = "failed";
                     result["error"] = "来源档案事务重洗提交失败";
@@ -1942,7 +1954,7 @@ namespace TiefseeFilterApp
                     job.UnmappedLegacyRows += unmappedLegacyRows;
                     job.Results.Add(result);
                 }
-                return false;
+                return true;
             }
 
             var cp = new ChunkRunProgress

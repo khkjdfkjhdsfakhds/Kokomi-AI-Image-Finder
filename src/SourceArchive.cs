@@ -94,7 +94,7 @@ namespace TiefseeFilterApp
             try
             {
                 using (var md5 = MD5.Create())
-                using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536, FileOptions.SequentialScan))
                 {
                     byte[] hash = md5.ComputeHash(fs);
                     var sb = new StringBuilder(32);
@@ -1320,7 +1320,8 @@ namespace TiefseeFilterApp
             out int replacedRows,
             out int canonicalRows,
             out int unmappedLegacyRows,
-            out int changedRows)
+            out int changedRows,
+            bool deferPostCommitRebuild = false)
         {
             replacedRows = 0;
             canonicalRows = 0;
@@ -1481,11 +1482,54 @@ namespace TiefseeFilterApp
                     ClearDataWarning("sources");
                     _directoriesDirty = true;
                     SaveDirectoriesLocked();
-                    mapOk = RebuildQqMapFromSourceArchiveLocked(removedMd5s, out targetMapPath);
-                    if (!mapOk) _qqMapNeedsRebuild = true;
+                    if (deferPostCommitRebuild)
+                    {
+                        _qqMapNeedsRebuild = true;
+                        mapOk = true;
+                    }
+                    else
+                    {
+                        mapOk = RebuildQqMapFromSourceArchiveLocked(removedMd5s, out targetMapPath);
+                        if (!mapOk) _qqMapNeedsRebuild = true;
+                    }
                 }
             }
 
+            if (!deferPostCommitRebuild)
+            {
+#if MACOS
+                SqliteInvalidateSourcesArchiveMac();
+                if (!string.IsNullOrEmpty(targetMapPath))
+                    SqliteInvalidateQqMapFileMac(targetMapPath);
+                SqliteRefreshSourceArchiveMac(true);
+#else
+                ApplySourceArchiveToLoaded();
+                ApplyQqMapToLoadedRecords();
+#endif
+                if (!mapOk)
+                {
+                    LogError("事务性重洗后重建 QQ 映射表失败", null);
+                    return false;
+                }
+            }
+            LogInfo(string.Format(CultureInfo.InvariantCulture,
+                "来源档案事务重洗完成：替换 {0} 条旧行，写入 {1} 条规范行，保留 {2} 条无消息ID旧孤立行（变更 {3} 条）",
+                replacedRows, canonicalRows, unmappedLegacyRows, changedRows));
+            return true;
+        }
+
+        private static bool FinalizeDeferredRecleanseRebuild()
+        {
+            string targetMapPath = "";
+            bool mapOk = false;
+            lock (_qceSyncLock)
+            {
+                lock (_srcLock)
+                {
+                    mapOk = RebuildQqMapFromSourceArchiveLocked(null, out targetMapPath);
+                    _qqMapNeedsRebuild = !mapOk;
+                }
+            }
 #if MACOS
             SqliteInvalidateSourcesArchiveMac();
             if (!string.IsNullOrEmpty(targetMapPath))
@@ -1497,12 +1541,10 @@ namespace TiefseeFilterApp
 #endif
             if (!mapOk)
             {
-                LogError("事务性重洗后重建 QQ 映射表失败", null);
+                LogError("批量重洗后重建 QQ 映射表失败", null);
                 return false;
             }
-            LogInfo(string.Format(CultureInfo.InvariantCulture,
-                "来源档案事务重洗完成：替换 {0} 条旧行，写入 {1} 条规范行，保留 {2} 条无消息ID旧孤立行（变更 {3} 条）",
-                replacedRows, canonicalRows, unmappedLegacyRows, changedRows));
+            LogInfo("批量重洗后完成 QQ 映射表与来源索引重建");
             return true;
         }
 
