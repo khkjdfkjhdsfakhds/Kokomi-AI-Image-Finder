@@ -653,9 +653,11 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
     const pos = await evaluate(`(() => {
       layoutMasonry();
       const wrap = document.querySelector('.gallery-wrap');
-      const it = currentItems.find(x => x.name === ${JSON.stringify(drillTargetName)});
+      const itIdx = currentItems.findIndex(x => x.name === ${JSON.stringify(drillTargetName)});
+      const it = itIdx >= 0 ? currentItems[itIdx] : null;
       const el = it ? document.querySelector('#grid .card[data-id="' + it.id + '"]') : null;
       if (!el) return null;
+      selectCard(itIdx, el, true);
       const wt = wrap.getBoundingClientRect().top;
       wrap.scrollTop = Math.max(0, wrap.scrollTop + (el.getBoundingClientRect().top - wt) - 120);
       return { id: it.id, off: el.getBoundingClientRect().top - wt };
