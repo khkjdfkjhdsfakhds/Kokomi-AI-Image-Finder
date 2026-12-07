@@ -17,7 +17,8 @@ Read these project docs before investigating code, editing files, building, or r
 
 1. `.codex-local/PROJECT_CONTEXT.md` (gitignored local state, real-machine snapshot, audit notes, and runbooks).
 2. [docs/handoff/README.md](docs/handoff/README.md) (sanitized repo handoff, verified defect backlog, test blind spots, and open user decisions).
-3. [GLOSSARY.md](GLOSSARY.md) and [docs/macos.md](docs/macos.md).
+3. [docs/BUGS.md](docs/BUGS.md) (consolidated bug ledger: current status, root causes, verified fixes, and anti-regression checklist — keep updated whenever bugs are discovered, fixed, or re-verified).
+4. [GLOSSARY.md](GLOSSARY.md) and [docs/macos.md](docs/macos.md).
 
 **Verification rule**: Never trust prior conversation conclusions, handoff notes, or docs at face value. Independently re-verify source code (`file:line`), git state, installed app behavior, live HTTP endpoints, and runtime files with commands before acting or reporting.
 
