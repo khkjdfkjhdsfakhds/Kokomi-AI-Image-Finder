@@ -287,7 +287,7 @@ namespace TiefseeFilterApp
                 var starMoves = new List<KeyValuePair<string, string>>();
                 foreach (var it in log.items) if (restored.Contains(it.src)) starMoves.Add(new KeyValuePair<string, string>(it.dst, it.src));
                 MoveStarsForPaths(starMoves);
-                try { FlushPendingImagesNow(); } catch (Exception ex) { LogError("撤销移动后收录失败", ex); }
+                try { FlushPendingImagesNow(restored, removedDsts); } catch (Exception ex) { LogError("撤销移动后收录失败", ex); }
                 LogInfo("撤销批量移动：移回 " + ok + " 张，目标里已不存在 " + missing + "，原位置已有同名 " + conflict + "，失败 " + fail);
                 return new Dictionary<string, object> { { "ok", true }, { "restored", ok }, { "missing", missing }, { "conflict", conflict }, { "fail", fail } };
             }

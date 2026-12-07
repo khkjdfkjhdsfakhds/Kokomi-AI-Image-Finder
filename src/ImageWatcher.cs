@@ -580,7 +580,7 @@ namespace TiefseeFilterApp
         private static readonly object _flushLock = new object();
         private static void FlushPendingImages() { lock (_flushLock) { FlushPendingImagesCore(false); } }
         /// <summary>立即处理待收录 / 待移除的文件（撤销移动等操作后调用，不受「自动监控新图」开关影响）。</summary>
-        private static void FlushPendingImagesNow() { lock (_flushLock) { FlushPendingImagesCore(true); } }
+        private static void FlushPendingImagesNow(List<string> forceReadyPaths = null, List<string> forceDeletePaths = null) { lock (_flushLock) { FlushPendingImagesCore(true, forceReadyPaths, forceDeletePaths); } }
 
         private struct PendingResolvedItem
         {
@@ -602,7 +602,7 @@ namespace TiefseeFilterApp
             return null;
         }
 
-        private static void FlushPendingImagesCore(bool immediate)
+        private static void FlushPendingImagesCore(bool immediate, List<string> forceReadyPaths = null, List<string> forceDeletePaths = null)
         {
             bool isScanningNow, isReconcilingNow, enableStealth, fastAlpha, dedupe, recursive, aiOnly;
             int activeToken;
@@ -814,20 +814,44 @@ namespace TiefseeFilterApp
             DateTime delCutoff = DateTime.UtcNow.AddSeconds(-1.0);
 #endif
             var ready = new List<string>();
+            var readySet = new HashSet<string>(PathComparer);
+            if (forceReadyPaths != null)
+            {
+                foreach (string fp in forceReadyPaths)
+                {
+                    if (string.IsNullOrEmpty(fp) || !IsWatchableImagePath(fp)) continue;
+                    DateTime ignored;
+                    _pendingImages.TryRemove(fp, out ignored);
+                    _pendingDeletes.TryRemove(fp, out ignored);
+                    if (readySet.Add(fp)) ready.Add(fp);
+                }
+            }
             foreach (var kv in _pendingImages)
             {
 #if MACOS
                 if (deferredSubtreePrefixes.Count > 0 && deferredSubtreePrefixes.Any(p => kv.Key.StartsWith(p, PathComparison))) continue;
 #endif
-                if (kv.Value <= cutoff) { DateTime removed; if (_pendingImages.TryRemove(kv.Key, out removed)) ready.Add(kv.Key); }
+                if (kv.Value <= cutoff) { DateTime removed; if (_pendingImages.TryRemove(kv.Key, out removed) && readySet.Add(kv.Key)) ready.Add(kv.Key); }
             }
             var deletes = new List<string>();
+            var deleteSet = new HashSet<string>(PathComparer);
+            if (forceDeletePaths != null)
+            {
+                foreach (string dp in forceDeletePaths)
+                {
+                    if (string.IsNullOrEmpty(dp) || !IsWatchableImagePath(dp)) continue;
+                    DateTime ignored;
+                    _pendingDeletes.TryRemove(dp, out ignored);
+                    _pendingImages.TryRemove(dp, out ignored);
+                    if (!readySet.Contains(dp) && deleteSet.Add(dp)) deletes.Add(dp);
+                }
+            }
             foreach (var kv in _pendingDeletes)
             {
 #if MACOS
                 if (deferredSubtreePrefixes.Count > 0 && deferredSubtreePrefixes.Any(p => kv.Key.StartsWith(p, PathComparison))) continue;
 #endif
-                if (kv.Value <= delCutoff) { DateTime removed; if (_pendingDeletes.TryRemove(kv.Key, out removed)) deletes.Add(kv.Key); }
+                if (kv.Value <= delCutoff) { DateTime removed; if (_pendingDeletes.TryRemove(kv.Key, out removed) && !readySet.Contains(kv.Key) && deleteSet.Add(kv.Key)) deletes.Add(kv.Key); }
             }
             if (ready.Count == 0 && deletes.Count == 0) return;
 
@@ -988,6 +1012,13 @@ namespace TiefseeFilterApp
             lock (_stateLock)
             {
                 if (_scanning || activeToken != _scanToken) return;
+                if (_macTransientRecords.Count > 0 && (newCache.Count > 0 || confirmedDeletes.Count > 0))
+                {
+                    var handledPaths = new HashSet<string>(PathComparer);
+                    foreach (var ce in newCache) handledPaths.Add(ce.p);
+                    foreach (string dp in confirmedDeletes) handledPaths.Add(dp);
+                    _macTransientRecords.RemoveAll(x => handledPaths.Contains(x.path));
+                }
                 foreach (var tr in transientFails)
                 {
                     if (!_macTransientRecords.Any(x => string.Equals(x.path, tr.path, PathComparison)))
