@@ -4601,11 +4601,344 @@ def item12_13_15_symlink_toctou_log_redaction_and_unavailable_status(binary):
     print("PASS Items 12, 13 & 15 symlink TOCTOU refusal, macOS log group-name redaction, and unavailable status")
 
 
+def test_bridge_ntqq_null_element_properties_preserve_reply_and_forward(binary):
+    from library import png
+    from images import scan
+
+    md5_direct = "51000000000000000000000000000001"
+    md5_reply = "51000000000000000000000000000002"
+    md5_fwd = "51000000000000000000000000000003"
+
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-null-elem-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, install = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        pic = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_null_elem/nt_data/Pic/2026-06/Ori"
+        pic.mkdir(parents=True)
+        for m in (md5_direct, md5_reply, md5_fwd):
+            png(pic / f"{m}.png", {"Software": "NovelAI", "Description": f"null-elem-{m}"})
+
+        t0 = int(time.time()) - 1800
+        msgs = [
+            {
+                "msgId": "msg-null-1",
+                "msgSeq": "11",
+                "msgTime": str(t0),
+                "senderUin": "910010",
+                "sendNickName": "DirectUser",
+                "elements": [{
+                    "picElement": {"md5HexStr": md5_direct, "fileName": md5_direct + ".png", "fileSize": "1234"},
+                    "fileElement": None,
+                    "replyElement": None,
+                    "multiForwardMsgElement": None,
+                }],
+                "records": [],
+            },
+            {
+                "msgId": "msg-null-2",
+                "msgSeq": "12",
+                "msgTime": str(t0 + 10),
+                "senderUin": "910020",
+                "sendNickName": "ReplierUser",
+                "elements": [{
+                    "picElement": None,
+                    "fileElement": None,
+                    "replyElement": {
+                        "replayMsgId": "orig-null-2",
+                        "sourceMsgIdInRecords": "rec-null-2",
+                        "replayMsgRootSeq": "5",
+                    },
+                    "multiForwardMsgElement": None,
+                }],
+                "records": [{
+                    "msgId": "rec-null-2",
+                    "senderUin": "910021",
+                    "sendNickName": "QuotedOrig",
+                    "msgTime": str(t0 - 100),
+                    "elements": [{
+                        "picElement": {"md5HexStr": md5_reply, "fileName": md5_reply + ".png", "fileSize": "1234"},
+                        "fileElement": None,
+                        "replyElement": None,
+                        "multiForwardMsgElement": None,
+                    }],
+                }],
+            },
+            {
+                "msgId": "msg-null-3",
+                "msgSeq": "13",
+                "msgTime": str(t0 + 20),
+                "senderUin": "910030",
+                "sendNickName": "ForwarderUser",
+                "elements": [{
+                    "picElement": None,
+                    "fileElement": None,
+                    "replyElement": None,
+                    "multiForwardMsgElement": {"resId": "res-null-3", "fileName": "fwd.xml"},
+                }],
+                "records": [],
+            },
+            {
+                "msgId": "msg-null-4",
+                "msgSeq": "14",
+                "msgTime": str(t0 + 30),
+                "senderUin": "910040",
+                "sendNickName": "TextUser",
+                "elements": [{
+                    "picElement": None,
+                    "fileElement": None,
+                    "replyElement": None,
+                    "multiForwardMsgElement": None,
+                    "textElement": {"content": "plain text message"},
+                }],
+                "records": [],
+            },
+        ]
+
+        def on_rpc(method, params, _calls):
+            if method.endswith("getAioFirstViewLatestMsgs"):
+                return {"result": 0, "msgList": msgs}
+            if method.endswith("getMultiMsg"):
+                if len(params) >= 3 and params[2] == "msg-null-3":
+                    return {"result": 0, "msgList": [{
+                        "msgId": "inner-null-3",
+                        "msgTime": str(t0 - 50),
+                        "senderUin": "910031",
+                        "sendNickName": "InnerAuthor",
+                        "elements": [{
+                            "picElement": {"md5HexStr": md5_fwd, "fileName": md5_fwd + ".png", "fileSize": "1234"},
+                            "fileElement": None,
+                            "replyElement": None,
+                            "multiForwardMsgElement": None,
+                        }],
+                    }]}
+                return {"result": 0, "msgList": []}
+            return {"result": 0, "msgList": []}
+
+        with mock_bridge(install) as bridge:
+            bridge.on_rpc = on_rpc
+            (root / "processes").write_text(f"{bridge.bridge_pid}\n")
+            env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+            with qce_backend(binary, home, data, env) as url:
+                scan(url, pic.parents[2], ai_only=False, dedupe=False)
+                assert request(url, "/api/qce/config", {
+                    "export_dir": str(mock.exports), "groups": ["910002"], "new_group_days": 30, "auto_sync_qce": False,
+                })["ok"]
+                assert request(url, "/api/qce/update", {})["ok"]
+                wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+                job = request(url, "/api/qce/status")["job"]
+                assert job["done"] == 1 and job["failed"] == 0, job
+                assert len(mock.tasks) == 0, f"Unexpected Tier 1 HTTP fallback: {mock.tasks}"
+
+                multi_calls = [c for c in bridge.rpc_calls if str(c.get("method", "")).endswith(".getMultiMsg")]
+                assert len(multi_calls) == 1, f"Expected exactly 1 getMultiMsg call (none for null elements), got {len(multi_calls)}: {multi_calls}"
+                assert len(multi_calls[0]["params"]) >= 3 and multi_calls[0]["params"][2] == "msg-null-3", multi_calls
+
+                tsv_path = data / "image_sources.tsv"
+                rows = [ln.split("\t") for ln in tsv_path.read_text(encoding="utf-8").splitlines() if ln and not ln.startswith("#")]
+                by_md5 = {cols[0]: cols for cols in rows}
+                assert md5_direct in by_md5 and by_md5[md5_direct][4] == "d" and by_md5[md5_direct][1] == "910010", by_md5
+                assert md5_reply in by_md5 and by_md5[md5_reply][4] == "q" and by_md5[md5_reply][1] == "910021" and by_md5[md5_reply][5] == "910020", by_md5
+                assert md5_fwd in by_md5 and by_md5[md5_fwd][4] == "f" and by_md5[md5_fwd][1] == "910031" and by_md5[md5_fwd][5] == "910030", by_md5
+    print("PASS test_bridge_ntqq_null_element_properties_preserve_reply_and_forward")
+
+
+def test_bridge_group_default_page_size_500_and_deferred_sqlite_sync(binary):
+    from library import png
+    from images import scan
+
+    # Subtest A: default Bridge page size is 500 when KOKOMI_QCE_BRIDGE_PAGE_SIZE is unset
+    md5_oldest = "52000000000000000000000000000001"
+    md5_newest = "52000000000000000000000000000002"
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-pg500-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, install = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        pic = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_pg500/nt_data/Pic/2026-06/Ori"
+        pic.mkdir(parents=True)
+        for m in (md5_oldest, md5_newest):
+            png(pic / f"{m}.png", {"Software": "NovelAI", "Description": f"pg500-{m}"})
+
+        t0 = int(time.time()) - 3600
+        timeline = []
+        timeline.append(make_raw_pic_msg("pg-1", 1, t0, "910011", md5_oldest, "OldestUser"))
+        for seq in range(2, 1120):
+            timeline.append({
+                "msgId": f"pg-{seq}",
+                "msgSeq": str(seq),
+                "msgTime": str(t0 + seq),
+                "senderUin": "910012",
+                "sendNickName": "MidUser",
+                "elements": [{"textElement": {"content": f"m{seq}"}}],
+                "records": [],
+            })
+        timeline.append(make_raw_pic_msg("pg-1120", 1120, t0 + 1120, "910013", md5_newest, "NewestUser"))
+
+        def on_rpc_a(method, params, _calls):
+            if method.endswith("getAioFirstViewLatestMsgs"):
+                count = int(params[1])
+                return {"result": 0, "msgList": timeline[-count:]}
+            if method.endswith("getMsgsBySeqAndCount"):
+                anchor_seq = int(params[1])
+                count = int(params[2])
+                matched = [m for m in timeline if int(m["msgSeq"]) <= anchor_seq]
+                return {"result": 0, "msgList": matched[-count:]}
+            return {"result": 0, "msgList": []}
+
+        with mock_bridge(install) as bridge:
+            bridge.on_rpc = on_rpc_a
+            (root / "processes").write_text(f"{bridge.bridge_pid}\n")
+            env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+            assert "KOKOMI_QCE_BRIDGE_PAGE_SIZE" not in os.environ
+            with qce_backend(binary, home, data, env) as url:
+                scan(url, pic.parents[2], ai_only=False, dedupe=False)
+                assert request(url, "/api/qce/config", {
+                    "export_dir": str(mock.exports), "groups": ["910002"], "new_group_days": 30, "auto_sync_qce": False,
+                })["ok"]
+                assert request(url, "/api/qce/update", {})["ok"]
+                wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=30)
+                job = request(url, "/api/qce/status")["job"]
+                assert job["done"] == 1 and job["failed"] == 0, job
+                assert len(mock.tasks) == 0, f"Unexpected HTTP fallback: {mock.tasks}"
+
+                latest_calls = [c for c in bridge.rpc_calls if str(c.get("method", "")).endswith(".getAioFirstViewLatestMsgs")]
+                seq_calls = [c for c in bridge.rpc_calls if str(c.get("method", "")).endswith(".getMsgsBySeqAndCount")]
+                assert len(latest_calls) >= 1 and all(int(c["params"][1]) == 500 for c in latest_calls), latest_calls
+                assert len(seq_calls) >= 2 and all(int(c["params"][2]) == 500 for c in seq_calls), seq_calls
+
+                tsv_txt = (data / "image_sources.tsv").read_text(encoding="utf-8")
+                assert md5_oldest in tsv_txt and md5_newest in tsv_txt
+
+    # Subtest B: multi-peer recleanse defers SQLite source sync across concurrent UI polling
+    m_g2_a = "53000000000000000000000000000001"
+    m_g2_b = "53000000000000000000000000000002"
+    m_g3_a = "53000000000000000000000000000003"
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-defer-sql-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, install = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        pic = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_defersql/nt_data/Pic/2026-06/Ori"
+        pic.mkdir(parents=True)
+        for m in (m_g2_a, m_g2_b, m_g3_a):
+            png(pic / f"{m}.png", {"Software": "NovelAI", "Description": f"defersql-{m}"})
+
+        tsv_path = data / "image_sources.tsv"
+        tsv_path.write_text("\n".join([
+            "#md5\tqq\tgroup\ttime\tkind(d=直接发送,q=被引用,f=合并转发)\tactor(引用者/转发者)\tmsg_id\tfile_size\tfile_ext\tself_uin\telem_path",
+            f"{m_g2_a}\t910099\t910002\t0\td\t0\tmsg-dg2-1\t0\t\t910001\te0",
+            f"{m_g2_b}\t910098\t910002\t0\td\t0\tmsg-dg2-2\t0\t\t910001\te0",
+            f"{m_g3_a}\t910097\t910003\t0\td\t0\tmsg-dg3-1\t0\t\t910001\te0",
+        ]) + "\n", encoding="utf-8")
+
+        canonical_g2 = [
+            {
+                "msgId": "msg-dg2-1", "msgSeq": "201", "msgTime": "1700001100",
+                "senderUin": "910099", "sendNickName": "ReplierDG2A",
+                "elements": [{"replyElement": {"replayMsgId": "orig-dg2-1", "sourceMsgIdInRecords": "rec-dg2-1", "replayMsgRootSeq": "190"}}],
+                "records": [{"msgId": "rec-dg2-1", "senderUin": "910010", "sendNickName": "TrueDG2A", "msgTime": "1700001000",
+                             "elements": [{"picElement": {"md5HexStr": m_g2_a, "fileName": m_g2_a + ".png"}}]}],
+            },
+            {
+                "msgId": "msg-dg2-2", "msgSeq": "202", "msgTime": "1700001200",
+                "senderUin": "910098", "sendNickName": "ReplierDG2B",
+                "elements": [{"replyElement": {"replayMsgId": "orig-dg2-2", "sourceMsgIdInRecords": "rec-dg2-2", "replayMsgRootSeq": "195"}}],
+                "records": [{"msgId": "rec-dg2-2", "senderUin": "910011", "sendNickName": "TrueDG2B", "msgTime": "1700001050",
+                             "elements": [{"picElement": {"md5HexStr": m_g2_b, "fileName": m_g2_b + ".png"}}]}],
+            },
+        ]
+        canonical_g3 = [
+            {
+                "msgId": "msg-dg3-1", "msgSeq": "301", "msgTime": "1700002100",
+                "senderUin": "910097", "sendNickName": "ReplierDG3A",
+                "elements": [{"replyElement": {"replayMsgId": "orig-dg3-1", "sourceMsgIdInRecords": "rec-dg3-1", "replayMsgRootSeq": "290"}}],
+                "records": [{"msgId": "rec-dg3-1", "senderUin": "910012", "sendNickName": "TrueDG3A", "msgTime": "1700002000",
+                             "elements": [{"picElement": {"md5HexStr": m_g3_a, "fileName": m_g3_a + ".png"}}]}],
+            },
+        ]
+        mock.groups_by_uin = {
+            "910001": [
+                {"groupCode": "910002", "groupName": "DeferGroupTwo"},
+                {"groupCode": "910003", "groupName": "DeferGroupThree"},
+            ],
+        }
+
+        g3_entered = threading.Event()
+        g3_release = threading.Event()
+
+        def on_rpc_b(method, params, _calls):
+            if method.endswith("getAioFirstViewLatestMsgs"):
+                peer_uid = str((params[0] or {}).get("peerUid", ""))
+                if peer_uid == "910002":
+                    return {"result": 0, "msgList": canonical_g2}
+                if peer_uid == "910003":
+                    g3_entered.set()
+                    g3_release.wait(timeout=15)
+                    return {"result": 0, "msgList": canonical_g3}
+            return {"result": 0, "msgList": []}
+
+        with mock_bridge(install) as bridge:
+            bridge.on_rpc = on_rpc_b
+            (root / "processes").write_text(f"{bridge.bridge_pid}\n")
+            env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+            with qce_backend(binary, home, data, env) as url:
+                scan(url, pic.parents[2], ai_only=False, dedupe=False)
+                assert request(url, "/api/save_favs", {
+                    "fav_qqs": [{"qq": "910099", "note": ""}, {"qq": "910010", "note": ""}]
+                })["ok"]
+                st_pre = request(url, "/api/scan_status")
+                assert st_pre["fav_counts"]["910099"] == 1 and st_pre["fav_counts"]["910010"] == 0, st_pre["fav_counts"]
+                assert request(url, "/api/sync_health")["ok"]
+                assert request(url, "/api/qce/config", {
+                    "export_dir": str(mock.exports), "groups": ["910002", "910003"], "new_group_days": 30, "auto_sync_qce": False,
+                })["ok"]
+
+                log_path = data / "运行日志.log"
+                log_offset = len(log_path.read_text(encoding="utf-8-sig"))
+
+                assert request(url, "/api/qce/update", {"mode": "recleanse", "groups": ["910002", "910003"]})["ok"]
+                assert g3_entered.wait(timeout=15), "Peer 2 (910003) never entered on_rpc_b"
+
+                # Simulate real UI polling between Peer 1 commit and Peer 2 commit!
+                for _ in range(3):
+                    st_mid = request(url, "/api/scan_status")
+                    assert "fav_counts" in st_mid, st_mid
+                    assert request(url, "/api/sync_health")["ok"]
+                    assert "groups" in request(url, "/api/facets")
+                    assert "items" in request(url, "/api/query", {"source": "all"})
+
+                g3_release.set()
+                wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+                job = request(url, "/api/qce/status")["job"]
+                assert job["done"] == 2 and job["failed"] == 0, job
+
+                st_post = request(url, "/api/scan_status")
+                assert st_post["fav_counts"]["910010"] == 1 and st_post["fav_counts"]["910099"] == 0, st_post["fav_counts"]
+                assert request(url, "/api/sync_health")["ok"]
+                assert "groups" in request(url, "/api/facets")
+
+                log_seg = log_path.read_text(encoding="utf-8-sig")[log_offset:]
+                assert "[ERROR]" not in log_seg, log_seg
+                assert log_seg.count("来源档案事务重洗完成") == 2, log_seg
+                assert log_seg.count("批量重洗后完成 QQ 映射表与来源索引重建") == 1, log_seg
+                assert log_seg.count("图片来源档案已索引") == 1, f"Expected exactly 1 post-batch SQLite index rebuild:\n{log_seg}"
+                first_commit = log_seg.index("来源档案事务重洗完成")
+                last_commit = log_seg.rindex("来源档案事务重洗完成")
+                idx_pos = log_seg.index("图片来源档案已索引")
+                rebuild_pos = log_seg.index("批量重洗后完成 QQ 映射表与来源索引重建")
+                assert log_seg[first_commit:last_commit].count("图片来源档案已索引") == 0, log_seg
+                assert last_commit < idx_pos < rebuild_pos, log_seg
+    print("PASS test_bridge_group_default_page_size_500_and_deferred_sqlite_sync")
+
+
 if __name__ == "__main__":
     import sys
     os.environ["no_proxy"] = "127.0.0.1,localhost"
     binary = Path(sys.argv[1]).resolve()
-    for case in (recleanse_partial_range_and_ownerless_rows_preserved,
+    for case in (test_bridge_ntqq_null_element_properties_preserve_reply_and_forward,
+                 test_bridge_group_default_page_size_500_and_deferred_sqlite_sync,
+                 recleanse_partial_range_and_ownerless_rows_preserved,
                  recleanse_qq_map_pending_prune_recovery,
                  batch_chunk_reuses_source_import_keys,
                  cross_account_config_and_export_identity_binding,

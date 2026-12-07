@@ -1554,6 +1554,9 @@ namespace TiefseeFilterApp
 
                 BeginQceQqMapBatch();
                 bool deferRecleanseRebuild = isRecleanse && targets.Count > 1;
+#if MACOS
+                if (deferRecleanseRebuild) BeginMacDeferredSourceSqliteSync();
+#endif
                 bool bridgeCommittedAny = false;
                 bool recleanseRebuildFailed = false;
                 try
@@ -1638,6 +1641,9 @@ namespace TiefseeFilterApp
                 finally
                 {
                     EndQceQqMapBatch();
+#if MACOS
+                    if (deferRecleanseRebuild) EndMacDeferredSourceSqliteSync();
+#endif
                     if (deferRecleanseRebuild && bridgeCommittedAny)
                     {
                         if (!FinalizeDeferredRecleanseRebuild())

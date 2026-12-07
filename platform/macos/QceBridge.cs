@@ -5,17 +5,20 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace TiefseeFilterApp;
 
 internal static partial class Program
 {
     private const int BridgeWebUiPort = 6099;
-    private const int DefaultBridgePageSize = 250;
+    private const int DefaultBridgePageSize = 500;
     private const int BridgeMaxForwardDepth = 4;
     private const int BridgeMaxCongestionRounds = 200;
     private const int BridgeRateLimitMaxRetries = 3;
@@ -169,31 +172,45 @@ internal static partial class Program
         return candidates;
     }
 
-    private static HttpWebResponse SendBridgeRawRequest(string method, int port, string path, byte[] bodyBytes, int timeoutMs)
+    private static readonly HttpClient BridgeHttpClient = new HttpClient(new SocketsHttpHandler
     {
-        var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + path);
-        req.AllowAutoRedirect = false;
-        req.Method = method;
-        req.Proxy = null;
-        req.KeepAlive = false;
-        req.Timeout = timeoutMs;
-        req.ReadWriteTimeout = timeoutMs;
-        req.Accept = "application/json";
+        UseProxy = false,
+        AllowAutoRedirect = false,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+        PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30),
+        MaxConnectionsPerServer = 8
+    })
+    {
+        Timeout = Timeout.InfiniteTimeSpan
+    };
+
+    private static HttpResponseMessage SendBridgeRawRequest(string method, int port, string path, byte[] bodyBytes, int timeoutMs)
+    {
+        using var req = new HttpRequestMessage(new HttpMethod(method), "http://127.0.0.1:" + port + path);
+        req.Version = HttpVersion.Version11;
+        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         if (bodyBytes != null)
         {
-            req.ContentType = "application/json";
-            req.ContentLength = bodyBytes.Length;
-            using var rs = req.GetRequestStream();
-            rs.Write(bodyBytes, 0, bodyBytes.Length);
+            var content = new ByteArrayContent(bodyBytes);
+            content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+            req.Content = content;
         }
+        using var cts = new CancellationTokenSource(Math.Max(1, timeoutMs));
         try
         {
-            return (HttpWebResponse)req.GetResponse();
+            return BridgeHttpClient.Send(req, HttpCompletionOption.ResponseContentRead, cts.Token);
         }
-        catch (WebException wex)
+        catch (HttpRequestException ex)
         {
-            if (wex.Response is HttpWebResponse errResp) return errResp;
-            throw;
+            throw new IOException("桥接 HTTP 请求失败：" + ex.Message, ex);
+        }
+        catch (TaskCanceledException ex)
+        {
+            throw new IOException("桥接 HTTP 请求超时：" + ex.Message, ex);
+        }
+        catch (OperationCanceledException ex)
+        {
+            throw new IOException("桥接 HTTP 请求取消：" + ex.Message, ex);
         }
     }
 
@@ -209,7 +226,8 @@ internal static partial class Program
                 err = "healthz 返回 HTTP " + code;
                 return false;
             }
-            using var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8);
+            using var stream = resp.Content != null ? resp.Content.ReadAsStream() : Stream.Null;
+            using var sr = new StreamReader(stream, Encoding.UTF8);
             string body = sr.ReadToEnd();
             using var doc = JsonDocument.Parse(body.TrimStart('\uFEFF'));
             if (doc.RootElement.ValueKind == JsonValueKind.Object &&
@@ -273,7 +291,8 @@ internal static partial class Program
         byte[] bodyBytes = JsonSerializer.SerializeToUtf8Bytes(payload);
         using var resp = SendBridgeRawRequest("POST", port, "/rpc", bodyBytes, timeoutMs);
         int httpCode = (int)resp.StatusCode;
-        using var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8);
+        using var stream = resp.Content != null ? resp.Content.ReadAsStream() : Stream.Null;
+        using var sr = new StreamReader(stream, Encoding.UTF8);
         string raw = sr.ReadToEnd();
         if (httpCode < 200 || httpCode >= 300)
             throw new IOException("桥接 RPC HTTP " + httpCode + "（" + method + "）");
@@ -765,7 +784,8 @@ internal static partial class Program
                     : parentElemPath + "/e" + idx.ToString(CultureInfo.InvariantCulture);
 
                 // 1) Raw NTQQ picElement / 2) Raw NTQQ fileElement
-                if (el.TryGetProperty("picElement", out _) || el.TryGetProperty("fileElement", out _))
+                if ((el.TryGetProperty("picElement", out var pEl) && pEl.ValueKind == JsonValueKind.Object) ||
+                    (el.TryGetProperty("fileElement", out var fEl) && fEl.ValueKind == JsonValueKind.Object))
                 {
                     if (TryExtractBridgeElementMedia(el, out string elMd5, out long elSize, out string elExt, out _))
                         AddSighting(ctx, elMd5, uin, t, forwarder > 0 ? 'f' : 'd', forwarder, msgId, elSize, elExt, selfUin, elemPath);
@@ -811,7 +831,7 @@ internal static partial class Program
                 }
 
                 // 4) Raw NTQQ multiForwardMsgElement -> expand via getMultiMsg (bounded depth <= 4)
-                if (el.TryGetProperty("multiForwardMsgElement", out _))
+                if (el.TryGetProperty("multiForwardMsgElement", out var mfEl) && mfEl.ValueKind == JsonValueKind.Object)
                 {
                     if (depth < BridgeMaxForwardDepth && bridgePort > 0 && peerObj != null &&
                         !string.IsNullOrEmpty(rootMsgId) && !string.IsNullOrEmpty(rawId))

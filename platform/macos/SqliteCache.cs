@@ -2413,6 +2413,19 @@ internal static partial class Program
 
         // ---------- Ticket 05: SQLite Indexed qq_map & image_sources + Incremental Analysis Helpers ----------
         private static int _macSourceArchiveGen = 0;
+        private static int _macDeferSourceSqliteSync = 0;
+
+        private static void BeginMacDeferredSourceSqliteSync()
+        {
+            System.Threading.Interlocked.Increment(ref _macDeferSourceSqliteSync);
+        }
+
+        private static void EndMacDeferredSourceSqliteSync()
+        {
+            int rem = System.Threading.Interlocked.Decrement(ref _macDeferSourceSqliteSync);
+            if (rem < 0)
+                System.Threading.Interlocked.CompareExchange(ref _macDeferSourceSqliteSync, 0, rem);
+        }
 
         private static bool SqliteIsTsvHydratedMac()
         {
@@ -2692,9 +2705,11 @@ internal static partial class Program
             return result;
         }
 
-        private static bool SqliteEnsureSourcesSyncedLocked(IntPtr db, out bool ioFailed)
+        private static bool SqliteEnsureSourcesSyncedLocked(IntPtr db, out bool ioFailed, bool forceSync = false)
         {
             ioFailed = false;
+            if (!forceSync && System.Threading.Volatile.Read(ref _macDeferSourceSqliteSync) > 0)
+                return true;
             string path = SourcesTsvPath;
             bool exists = false;
             try { exists = File.Exists(path); }
@@ -2863,7 +2878,7 @@ internal static partial class Program
                 {
                     if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
                 }
-                SqliteEnsureSourcesSyncedLocked(db, out _);
+                SqliteEnsureSourcesSyncedLocked(db, out _, forceSync: true);
             }
         }
 
