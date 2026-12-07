@@ -498,6 +498,230 @@ namespace TiefseeFilterApp
             return t.Length == 0 ? "/" : t;
         }
 
+        private static long SafeGetDirMtimeUtcTicksMac(string dirFull)
+        {
+            try { return new DirectoryInfo(dirFull).LastWriteTimeUtc.Ticks; }
+            catch { return 0; }
+        }
+
+        private static bool IsQqPicMonthLeafDirMac(string dirFull, out string month)
+        {
+            month = "";
+            if (!ParseMacQqDataPath(dirFull, out _, out _, out string dataKind, out month, out string subpath))
+                return false;
+            if (!string.Equals(dataKind, "pic", StringComparison.Ordinal) || string.IsNullOrEmpty(month) || month.Length != 7)
+                return false;
+            string sub = (subpath ?? "").TrimEnd('/');
+            return string.Equals(sub, month + "/Ori", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(sub, month + "/Thumb", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsEligibleImmutableQqPicLeafDirMac(string dirFull, long dirMtimeTicks, long nowUtcTicks, string currentYearMonth)
+        {
+            if (dirMtimeTicks <= 0) return false;
+            if (!IsQqPicMonthLeafDirMac(dirFull, out string month)) return false;
+            if (string.CompareOrdinal(month, currentYearMonth) >= 0) return false;
+            return nowUtcTicks - dirMtimeTicks >= TimeSpan.TicksPerHour * 24;
+        }
+
+        private static List<DirEnumResultMac> EnumerateTreeSinglePassMac(
+            string rootFolder,
+            bool recursive,
+            EnumerationOptions opts,
+            ParallelOptions enumPo,
+            int token,
+            bool allowDirSnapshotSkip,
+            int targetCacheVer,
+            long nowUtcTicks,
+            string currentYearMonth,
+            Dictionary<string, DirSnapshotRowMac> dirSnapshots,
+            Dictionary<string, int> dbCountsByDir,
+            List<string> failedDirPrefixes,
+            out int totalFiles,
+            out int skippedDirs,
+            out bool enumPermissionDenied,
+            out bool enumHadErrors,
+            out int fileDenied,
+            out int fileIncomplete)
+        {
+            totalFiles = 0;
+            skippedDirs = 0;
+            enumPermissionDenied = false;
+            enumHadErrors = false;
+            fileDenied = 0;
+            fileIncomplete = 0;
+            var results = new List<DirEnumResultMac>();
+            if (string.IsNullOrEmpty(rootFolder)) return results;
+
+            var seenDirs = new HashSet<string>(PathComparer);
+            var currentLevel = new List<string> { rootFolder };
+            seenDirs.Add(NormalizeTrimmedDirMac(rootFolder));
+
+            while (currentLevel.Count > 0)
+            {
+                if (token != _scanToken) return results;
+                var slotResults = new (DirEnumResultMac Result, List<string> SubDirs, bool PermDenied, bool HadError, string FailedPrefix)[currentLevel.Count];
+
+                void ProcessDir(int j)
+                {
+                    if (token != _scanToken) return;
+                    string dirFull = currentLevel[j];
+                    if (!IsQqDirectoryWhitelisted(dirFull)) return;
+                    string normDir = NormalizeTrimmedDirMac(dirFull);
+                    if (NativeMethods.IsPathPermissionDenied(dirFull))
+                    {
+                        LogWarn("枚举目录无权限 " + dirFull);
+                        slotResults[j] = (
+                            new DirEnumResultMac { FullPath = dirFull, NormDir = normDir, Completed = false, Denied = true },
+                            null, true, false, DirectoryPrefix(dirFull));
+                        return;
+                    }
+
+                    long dirMtimeTicks = SafeGetDirMtimeUtcTicksMac(dirFull);
+                    if (allowDirSnapshotSkip
+                        && IsEligibleImmutableQqPicLeafDirMac(dirFull, dirMtimeTicks, nowUtcTicks, currentYearMonth)
+                        && dirSnapshots != null && dirSnapshots.TryGetValue(normDir, out var snap)
+                        && !snap.HasSubdirs
+                        && snap.DirMtime == dirMtimeTicks
+                        && snap.TargetCacheVer == targetCacheVer
+                        && snap.ModelVer == CurrentModelVer
+                        && dbCountsByDir != null
+                        && (dbCountsByDir.TryGetValue(normDir, out int dbCnt) ? dbCnt : 0) == snap.FileCount)
+                    {
+                        slotResults[j] = (
+                            new DirEnumResultMac
+                            {
+                                FullPath = dirFull,
+                                NormDir = normDir,
+                                Completed = true,
+                                Denied = false,
+                                SkippedUnchanged = true,
+                                SkippedFileCount = snap.FileCount,
+                                DirMtime = dirMtimeTicks,
+                                HasSubdirs = false,
+                                Files = new List<DiskFileEntry>(0)
+                            },
+                            null, false, false, null);
+                        return;
+                    }
+
+                    bool canContainImages = IsQqFilePathWhitelisted(Path.Combine(dirFull, "_"));
+                    var localFiles = new List<DiskFileEntry>();
+                    var subDirs = new List<string>();
+                    bool dirCompleted = false;
+                    bool dirDenied = false;
+                    bool dirError = false;
+                    try
+                    {
+                        var enumerable = new FileSystemEnumerable<(bool IsDir, string Path, DiskFileEntry File)>(
+                            dirFull,
+                            (ref FileSystemEntry entry) => entry.IsDirectory
+                                ? (true, entry.ToFullPath(), default(DiskFileEntry))
+                                : (false, null, new DiskFileEntry(entry.ToFullPath(), entry.LastWriteTimeUtc.Ticks, entry.Length)),
+                            opts)
+                        {
+                            ShouldIncludePredicate = (ref FileSystemEntry entry) =>
+                            {
+                                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) return false;
+                                if (entry.IsDirectory) return !entry.FileName.Equals(ViewDirName, StringComparison.OrdinalIgnoreCase);
+                                return canContainImages
+                                    && !IsAppleDoubleSpan(entry.FileName)
+                                    && IsImageExtSpan(entry.FileName)
+                                    && entry.Length > 0;
+                            }
+                        };
+                        foreach (var item in enumerable)
+                        {
+                            if (item.IsDir)
+                            {
+                                if (IsQqDirectoryWhitelisted(item.Path))
+                                    subDirs.Add(item.Path);
+                            }
+                            else
+                            {
+                                localFiles.Add(item.File);
+                            }
+                        }
+                        dirCompleted = true;
+                    }
+                    catch (UnauthorizedAccessException ex)
+                    {
+                        dirDenied = true;
+                        LogWarn("枚举目录无权限 " + dirFull + "：" + ex.Message);
+                    }
+                    catch (Exception ex)
+                    {
+                        dirError = true;
+                        LogWarn("枚举目录失败 " + dirFull + "：" + ex.Message);
+                    }
+
+                    bool hasSubdirs = subDirs.Count > 0;
+                    slotResults[j] = (
+                        new DirEnumResultMac
+                        {
+                            FullPath = dirFull,
+                            NormDir = normDir,
+                            Completed = dirCompleted,
+                            Denied = dirDenied,
+                            SkippedUnchanged = false,
+                            SkippedFileCount = 0,
+                            DirMtime = dirMtimeTicks,
+                            HasSubdirs = hasSubdirs,
+                            Files = dirCompleted ? localFiles : new List<DiskFileEntry>(0)
+                        },
+                        (dirCompleted && recursive && hasSubdirs) ? subDirs : null,
+                        dirDenied,
+                        dirError,
+                        dirCompleted ? null : DirectoryPrefix(dirFull));
+                }
+
+                if (currentLevel.Count == 1)
+                    ProcessDir(0);
+                else
+                    Parallel.For(0, currentLevel.Count, enumPo, ProcessDir);
+
+                if (token != _scanToken) return results;
+                var nextLevel = new List<string>();
+                for (int j = 0; j < slotResults.Length; j++)
+                {
+                    var slot = slotResults[j];
+                    if (slot.PermDenied)
+                    {
+                        enumPermissionDenied = true;
+                        if (slot.Result != null && slot.Result.Denied) fileDenied++;
+                    }
+                    if (slot.HadError) enumHadErrors = true;
+                    if (!string.IsNullOrEmpty(slot.FailedPrefix)) failedDirPrefixes?.Add(slot.FailedPrefix);
+                    var dr = slot.Result;
+                    if (dr != null)
+                    {
+                        if (!dr.Completed) fileIncomplete++;
+                        if (dr.SkippedUnchanged)
+                        {
+                            skippedDirs++;
+                            totalFiles += dr.SkippedFileCount;
+                        }
+                        else
+                        {
+                            totalFiles += dr.Files.Count;
+                        }
+                        results.Add(dr);
+                    }
+                    if (slot.SubDirs != null)
+                    {
+                        for (int k = 0; k < slot.SubDirs.Count; k++)
+                        {
+                            string sd = slot.SubDirs[k];
+                            string nsd = NormalizeTrimmedDirMac(sd);
+                            if (seenDirs.Add(nsd)) nextLevel.Add(sd);
+                        }
+                    }
+                }
+                currentLevel = nextLevel;
+            }
+            return results;
+        }
+
         private static List<(string FullPath, bool IsLeaf)> EnumerateDirsMac(string folder, bool recursive, out bool permissionDenied, out bool hadErrors, List<string> failedDirPrefixes)
         {
             int denied = 0, errors = 0;
@@ -993,59 +1217,41 @@ namespace TiefseeFilterApp
                     ReturnSpecialDirectories = false
                 };
                 var enumPo = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(8, Math.Max(2, Environment.ProcessorCount)) };
+                bool allowDirSnapshotSkip = !isInitialScan;
+                long nowUtcTicks = DateTime.UtcNow.Ticks;
+                string currentYearMonth = DateTime.Now.ToString("yyyy-MM", System.Globalization.CultureInfo.InvariantCulture);
+                int skippedDirs = 0;
+                var cleanLeafCandidates = new List<(DirEnumResultMac Dir, Dictionary<string, DirSnapshotRowMac> ExistingSnaps)>();
+                var snapshotDeleteSet = new HashSet<string>(PathComparer);
+                var dirsMutatedInDb = new HashSet<string>(PathComparer);
+                var dirtySnapshotDirs = new ConcurrentDictionary<string, byte>(PathComparer);
 
                 foreach (string root in roots)
                 {
                     if (token != _scanToken) return;
                     if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) continue;
 
-                    var failedDirPrefixes = new List<string>();
-                    bool enumPermissionDenied, enumHadErrors;
                     phaseSw.Restart();
-                    var dirs = EnumerateDirsMac(root, recursive, out enumPermissionDenied, out enumHadErrors, failedDirPrefixes);
-                    enumDirsMs += phaseSw.ElapsedMilliseconds;
+                    SqliteLoadDirStateUnderRootMac(root, recursive, allowDirSnapshotSkip, out var dirSnapshots, out var dbCountsByDir);
+                    sqliteDiffMs += phaseSw.ElapsedMilliseconds;
+
+                    var failedDirPrefixes = new List<string>();
+                    phaseSw.Restart();
+                    var diskList = EnumerateTreeSinglePassMac(
+                        root, recursive, opts, enumPo, token,
+                        allowDirSnapshotSkip, targetCacheVer, nowUtcTicks, currentYearMonth,
+                        dirSnapshots, dbCountsByDir, failedDirPrefixes,
+                        out int rootFiles, out int rootSkippedDirs,
+                        out bool enumPermissionDenied, out bool enumHadErrors,
+                        out int fileDenied, out int fileIncomplete);
+                    enumEntriesMs += phaseSw.ElapsedMilliseconds;
                     if (token != _scanToken) return;
 
-                    var diskDirs = new DirEnumResultMac[dirs.Count];
-                    phaseSw.Restart();
-                    if (dirs.Count > 0)
-                    {
-                        Parallel.For(0, dirs.Count, enumPo, j =>
-                        {
-                            string dirFull = dirs[j].FullPath;
-                            var files = EnumerateSingleDirMac(dirFull, opts, out bool dirCompleted, out bool dirDenied);
-                            diskDirs[j] = new DirEnumResultMac
-                            {
-                                FullPath = dirFull,
-                                NormDir = NormalizeTrimmedDirMac(dirFull),
-                                Completed = dirCompleted,
-                                Denied = dirDenied,
-                                Files = files
-                            };
-                        });
-                    }
-                    int rootFiles = 0;
-                    int fileDenied = 0;
-                    int fileIncomplete = 0;
-                    var diskList = new List<DirEnumResultMac>(diskDirs.Length);
-                    for (int j = 0; j < diskDirs.Length; j++)
-                    {
-                        var dr = diskDirs[j];
-                        if (!dr.Completed)
-                        {
-                            fileIncomplete++;
-                            failedDirPrefixes.Add(DirectoryPrefix(dr.FullPath));
-                        }
-                        if (dr.Denied) fileDenied++;
-                        rootFiles += dr.Files.Count;
-                        totalFiles += dr.Files.Count;
-                        diskList.Add(dr);
-                    }
-                    enumEntriesMs += phaseSw.ElapsedMilliseconds;
+                    totalFiles += rootFiles;
+                    skippedDirs += rootSkippedDirs;
 
                     bool rootPermissionDenied = enumPermissionDenied || fileDenied > 0;
                     bool rootAnyIncomplete = rootPermissionDenied || enumHadErrors || fileIncomplete > 0;
-                    if (token != _scanToken) return;
 
                     if (rootPermissionDenied)
                     {
@@ -1055,11 +1261,62 @@ namespace TiefseeFilterApp
                     if (!(rootFiles == 0 && rootPermissionDenied))
                     {
                         phaseSw.Restart();
+                        int prevToParseCount = toParse.Count;
+                        int prevDeletedCount = deletedPaths.Count;
                         SqliteDiffRootStreamingMac(root, recursive, diskList, failedDirPrefixes, targetCacheVer,
                             toParse, oldAiHits, deletedPaths, ref anyVisibleDelta, ref cacheHits);
                         sqliteDiffMs += phaseSw.ElapsedMilliseconds;
                         if (!rootAnyIncomplete)
                             scannedRoots.Add(root);
+
+                        for (int k = prevToParseCount; k < toParse.Count; k++)
+                        {
+                            string dp = NormalizeTrimmedDirMac(Path.GetDirectoryName(toParse[k].FullPath) ?? "");
+                            if (!string.IsNullOrEmpty(dp)) dirsMutatedInDb.Add(dp);
+                        }
+                        for (int k = prevDeletedCount; k < deletedPaths.Count; k++)
+                        {
+                            string dp = ComputeDirPathMac(deletedPaths[k]);
+                            if (!string.IsNullOrEmpty(dp)) dirsMutatedInDb.Add(dp);
+                        }
+
+                        var diskNormDirs = new HashSet<string>(PathComparer);
+                        for (int j = 0; j < diskList.Count; j++)
+                        {
+                            var dr = diskList[j];
+                            if (dr == null) continue;
+                            if (!string.IsNullOrEmpty(dr.NormDir)) diskNormDirs.Add(dr.NormDir);
+                            if (dr.SkippedUnchanged || !dr.Completed || dr.Denied) continue;
+                            if (IsQqPicMonthLeafDirMac(dr.FullPath, out string leafMonth))
+                            {
+                                if (!dr.HasSubdirs && string.CompareOrdinal(leafMonth, currentYearMonth) < 0 && dr.DirMtime > 0)
+                                    cleanLeafCandidates.Add((dr, dirSnapshots));
+                                else if (dirSnapshots.ContainsKey(dr.NormDir))
+                                    snapshotDeleteSet.Add(dr.NormDir);
+                            }
+                            else if (dirSnapshots.ContainsKey(dr.NormDir))
+                            {
+                                snapshotDeleteSet.Add(dr.NormDir);
+                            }
+                        }
+                        if (dirSnapshots.Count > 0)
+                        {
+                            List<(string Prefix, string Trimmed)> failedBounds = null;
+                            if (failedDirPrefixes.Count > 0)
+                            {
+                                failedBounds = new List<(string Prefix, string Trimmed)>(failedDirPrefixes.Count);
+                                for (int k = 0; k < failedDirPrefixes.Count; k++)
+                                {
+                                    string fp = failedDirPrefixes[k];
+                                    if (!string.IsNullOrEmpty(fp)) failedBounds.Add((fp, NormalizeTrimmedDirMac(fp)));
+                                }
+                            }
+                            foreach (string snapDir in dirSnapshots.Keys)
+                            {
+                                if (!diskNormDirs.Contains(snapDir) && !IsDirUnderFailedPrefixesMac(snapDir, failedBounds))
+                                    snapshotDeleteSet.Add(snapDir);
+                            }
+                        }
                     }
                 }
                 long enumMs = enumDirsMs + enumEntriesMs;
@@ -1089,7 +1346,17 @@ namespace TiefseeFilterApp
                 int deletedCount = 0;
                 if (deletedPaths.Count > 0)
                 {
-                    deletedPaths.RemoveAll(dp => File.Exists(dp) || (!watchTouched.IsEmpty && watchTouched.TryGetValue(dp, out var tw) && !tw.Deleted));
+                    deletedPaths.RemoveAll(dp =>
+                    {
+                        bool existsNow = File.Exists(dp);
+                        if (existsNow)
+                        {
+                            string existingDir = ComputeDirPathMac(dp);
+                            if (!string.IsNullOrEmpty(existingDir)) dirtySnapshotDirs[existingDir] = 1;
+                            return true;
+                        }
+                        return !watchTouched.IsEmpty && watchTouched.TryGetValue(dp, out var tw) && !tw.Deleted;
+                    });
                 }
                 if (deletedPaths.Count > 0)
                 {
@@ -1139,6 +1406,8 @@ namespace TiefseeFilterApp
                         if (meta.ReadFailed)
                         {
                             string parentDir = Path.GetDirectoryName(df.FullPath);
+                            if (!string.IsNullOrEmpty(parentDir))
+                                dirtySnapshotDirs[NormalizeTrimmedDirMac(parentDir)] = 1;
                             bool confirmedVanished = !meta.AccessDenied
                                 && !string.IsNullOrEmpty(parentDir)
                                 && Directory.Exists(parentDir)
@@ -1173,6 +1442,9 @@ namespace TiefseeFilterApp
                         if (watchTouched.TryGetValue(df.FullPath, out var tw) &&
                             (tw.Deleted || tw.Mtime > df.Ticks || (tw.Mtime == df.Ticks && tw.Size == df.Size)))
                         {
+                            string touchedParent = Path.GetDirectoryName(df.FullPath);
+                            if (!string.IsNullOrEmpty(touchedParent))
+                                dirtySnapshotDirs[NormalizeTrimmedDirMac(touchedParent)] = 1;
                             if (isInitialScan) Interlocked.Increment(ref _done);
                             return;
                         }
@@ -1248,6 +1520,63 @@ namespace TiefseeFilterApp
                 toParse = null; oldAiHits = null;
                 if (scannedRoots.Count > 0) SqliteMarkRootsScanned(scannedRoots);
 
+                if (!watchTouched.IsEmpty)
+                {
+                    foreach (string twPath in watchTouched.Keys)
+                    {
+                        string td = ComputeDirPathMac(twPath);
+                        if (!string.IsNullOrEmpty(td))
+                        {
+                            dirtySnapshotDirs[td] = 1;
+                            snapshotDeleteSet.Add(td);
+                        }
+                    }
+                }
+                var snapshotUpserts = new List<(string DirPath, long DirMtime, int TargetCacheVer, int ModelVer, int FileCount, bool HasSubdirs)>();
+                for (int i = 0; i < cleanLeafCandidates.Count; i++)
+                {
+                    var cand = cleanLeafCandidates[i];
+                    var dr = cand.Dir;
+                    if (dirtySnapshotDirs.ContainsKey(dr.NormDir))
+                    {
+                        snapshotDeleteSet.Add(dr.NormDir);
+                        continue;
+                    }
+                    long afterMtime = SafeGetDirMtimeUtcTicksMac(dr.FullPath);
+                    if (afterMtime != dr.DirMtime || dr.DirMtime <= 0)
+                    {
+                        snapshotDeleteSet.Add(dr.NormDir);
+                        continue;
+                    }
+                    if (!dirsMutatedInDb.Contains(dr.NormDir)
+                        && cand.ExistingSnaps != null
+                        && cand.ExistingSnaps.TryGetValue(dr.NormDir, out var existingSnap)
+                        && existingSnap.DirMtime == dr.DirMtime
+                        && existingSnap.TargetCacheVer == targetCacheVer
+                        && existingSnap.ModelVer == CurrentModelVer
+                        && existingSnap.FileCount == dr.Files.Count
+                        && !existingSnap.HasSubdirs)
+                    {
+                        continue;
+                    }
+                    snapshotUpserts.Add((dr.NormDir, dr.DirMtime, targetCacheVer, CurrentModelVer, dr.Files.Count, false));
+                }
+                if (!watchTouched.IsEmpty)
+                {
+                    foreach (string twPath in watchTouched.Keys)
+                    {
+                        string td = ComputeDirPathMac(twPath);
+                        if (!string.IsNullOrEmpty(td)) snapshotDeleteSet.Add(td);
+                    }
+                    snapshotUpserts.RemoveAll(u => snapshotDeleteSet.Contains(u.DirPath));
+                }
+                if (snapshotUpserts.Count > 0 || snapshotDeleteSet.Count > 0)
+                {
+                    phaseSw.Restart();
+                    SqliteSaveDirSnapshotsMac(snapshotUpserts, snapshotDeleteSet.ToList());
+                    sqliteDiffMs += phaseSw.ElapsedMilliseconds;
+                }
+
                 bool needRebuild = isInitialScan || anyVisibleDelta || parsedVisibleCount > 0 || !transientReadFailed.IsEmpty || deletedCount > 0;
                 int resultCount;
                 int deduped = 0;
@@ -1317,9 +1646,9 @@ namespace TiefseeFilterApp
                 long totalMs = scanWatch.ElapsedMilliseconds;
                 double secs = scanWatch.Elapsed.TotalSeconds;
                 long liveMb = GC.GetTotalMemory(false) >> 20;
-                LogInfo(string.Format("{0} {1}：文件 {2}，缓存命中 {3}，新解析 {4}，移除 {5}，去重合并 {6}，结果 {7} 张，耗时 {8:F1} 秒（其中枚举 {9} ms；totalMs={10} enumDirsMs={11} enumEntriesMs={12} sqliteDiffMs={13} deleteStaleMs={14} parseMs={15} publishMs={16}），回收前托管内存 {17} MB",
+                LogInfo(string.Format("{0} {1}：文件 {2}，缓存命中 {3}，新解析 {4}，移除 {5}，去重合并 {6}，结果 {7} 张，耗时 {8:F1} 秒（其中枚举 {9} ms；totalMs={10} enumDirsMs={11} enumEntriesMs={12} sqliteDiffMs={13} deleteStaleMs={14} parseMs={15} publishMs={16} skippedDirs={17}），回收前托管内存 {18} MB",
                     isInitialScan ? "扫描完成" : "后台对账完成", folder, totalFiles, cacheHits, toParseCount, deletedCount, deduped, resultCount, secs, enumMs,
-                    totalMs, enumDirsMs, enumEntriesMs, sqliteDiffMs, deleteStaleMs, parseMs, publishMs, liveMb));
+                    totalMs, enumDirsMs, enumEntriesMs, sqliteDiffMs, deleteStaleMs, parseMs, publishMs, skippedDirs, liveMb));
                 ScheduleAnimIndex(isInitialScan ? 500 : 300);
                 ScheduleTomatoScan(isInitialScan ? 1000 : 500);
                 ScheduleSimIndex(15000);

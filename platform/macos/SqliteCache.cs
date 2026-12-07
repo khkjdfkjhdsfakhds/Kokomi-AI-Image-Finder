@@ -427,6 +427,15 @@ internal static partial class Program
             CREATE INDEX IF NOT EXISTS idx_source_sighting_md5 ON source_sighting(md5);
             CREATE INDEX IF NOT EXISTS idx_source_sighting_grp ON source_sighting(grp);
             CREATE INDEX IF NOT EXISTS idx_source_sighting_qq_kind ON source_sighting(qq, kind, md5);
+
+            CREATE TABLE IF NOT EXISTS dir_snapshot (
+                dir_path TEXT PRIMARY KEY,
+                dir_mtime INTEGER NOT NULL,
+                target_cache_ver INTEGER NOT NULL,
+                model_ver INTEGER NOT NULL,
+                file_count INTEGER NOT NULL,
+                has_subdirs INTEGER NOT NULL DEFAULT 0
+            );
         ");
         EnsureSourceSightingColumnsLocked(db);
     }
@@ -1344,6 +1353,185 @@ internal static partial class Program
         public bool Denied;
         public List<DiskFileEntry> Files = new();
         public bool SeenInDb;
+        public bool SkippedUnchanged;
+        public int SkippedFileCount;
+        public long DirMtime;
+        public bool HasSubdirs;
+    }
+
+    private struct DirSnapshotRowMac
+    {
+        public long DirMtime;
+        public int TargetCacheVer;
+        public int ModelVer;
+        public int FileCount;
+        public bool HasSubdirs;
+    }
+
+    private static void InvalidateDirSnapshotsLocked(IntPtr db, IEnumerable<string> dirPaths)
+    {
+        if (dirPaths == null) return;
+        var unique = new HashSet<string>(PathComparer);
+        foreach (string d in dirPaths)
+        {
+            if (!string.IsNullOrEmpty(d)) unique.Add(d);
+        }
+        if (unique.Count == 0) return;
+        using var stmt = new SqliteStmtScope(db, "DELETE FROM dir_snapshot WHERE dir_path = ?1;");
+        foreach (string dir in unique)
+        {
+            SqliteNative.Reset(stmt.Stmt);
+            SqliteNative.ClearBindings(stmt.Stmt);
+            SqliteNative.BindText(stmt.Stmt, 1, dir);
+            SqliteNative.StepDoneOrThrow(db, stmt.Stmt);
+        }
+    }
+
+    private static void SqliteLoadDirStateUnderRootMac(
+        string rootFolder,
+        bool recursive,
+        out Dictionary<string, DirSnapshotRowMac> snapshots,
+        out Dictionary<string, int> dbCountsByDir)
+    {
+        SqliteLoadDirStateUnderRootMac(rootFolder, recursive, true, out snapshots, out dbCountsByDir);
+    }
+
+    private static void SqliteLoadDirStateUnderRootMac(
+        string rootFolder,
+        bool recursive,
+        bool loadDbCounts,
+        out Dictionary<string, DirSnapshotRowMac> snapshots,
+        out Dictionary<string, int> dbCountsByDir)
+    {
+        snapshots = new Dictionary<string, DirSnapshotRowMac>(PathComparer);
+        dbCountsByDir = loadDbCounts ? new Dictionary<string, int>(PathComparer) : null;
+        if (string.IsNullOrEmpty(rootFolder)) return;
+
+        string normRoot = NormalizeTrimmedDirMac(NormDir(rootFolder));
+        PrefixBounds(rootFolder, out string prefix, out string upper);
+
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            using (var s1 = new SqliteStmtScope(db,
+                "SELECT dir_path, dir_mtime, target_cache_ver, model_ver, file_count, has_subdirs FROM dir_snapshot WHERE dir_path = ?1;"))
+            {
+                SqliteNative.BindText(s1.Stmt, 1, normRoot);
+                while (SqliteNative.Step(s1.Stmt) == SqliteNative.Row)
+                {
+                    snapshots[SqliteNative.ColText(s1.Stmt, 0)] = new DirSnapshotRowMac
+                    {
+                        DirMtime = SqliteNative.ColumnInt64(s1.Stmt, 1),
+                        TargetCacheVer = SqliteNative.ColumnInt(s1.Stmt, 2),
+                        ModelVer = SqliteNative.ColumnInt(s1.Stmt, 3),
+                        FileCount = SqliteNative.ColumnInt(s1.Stmt, 4),
+                        HasSubdirs = SqliteNative.ColumnInt(s1.Stmt, 5) != 0
+                    };
+                }
+            }
+            if (recursive)
+            {
+                using var s2 = new SqliteStmtScope(db,
+                    "SELECT dir_path, dir_mtime, target_cache_ver, model_ver, file_count, has_subdirs FROM dir_snapshot WHERE dir_path >= ?1 AND dir_path < ?2;");
+                SqliteNative.BindText(s2.Stmt, 1, prefix);
+                SqliteNative.BindText(s2.Stmt, 2, upper);
+                while (SqliteNative.Step(s2.Stmt) == SqliteNative.Row)
+                {
+                    snapshots[SqliteNative.ColText(s2.Stmt, 0)] = new DirSnapshotRowMac
+                    {
+                        DirMtime = SqliteNative.ColumnInt64(s2.Stmt, 1),
+                        TargetCacheVer = SqliteNative.ColumnInt(s2.Stmt, 2),
+                        ModelVer = SqliteNative.ColumnInt(s2.Stmt, 3),
+                        FileCount = SqliteNative.ColumnInt(s2.Stmt, 4),
+                        HasSubdirs = SqliteNative.ColumnInt(s2.Stmt, 5) != 0
+                    };
+                }
+            }
+
+            if (loadDbCounts)
+            {
+                using (var c1 = new SqliteStmtScope(db, "SELECT COUNT(*) FROM file WHERE dir_path = ?1;"))
+                {
+                    SqliteNative.BindText(c1.Stmt, 1, normRoot);
+                    if (SqliteNative.Step(c1.Stmt) == SqliteNative.Row)
+                    {
+                        int cnt = SqliteNative.ColumnInt(c1.Stmt, 0);
+                        if (cnt > 0) dbCountsByDir[normRoot] = cnt;
+                    }
+                }
+                if (recursive)
+                {
+                    using var c2 = new SqliteStmtScope(db,
+                        "SELECT dir_path, COUNT(*) FROM file WHERE dir_path >= ?1 AND dir_path < ?2 GROUP BY dir_path;");
+                    SqliteNative.BindText(c2.Stmt, 1, prefix);
+                    SqliteNative.BindText(c2.Stmt, 2, upper);
+                    while (SqliteNative.Step(c2.Stmt) == SqliteNative.Row)
+                    {
+                        dbCountsByDir[SqliteNative.ColText(c2.Stmt, 0)] = SqliteNative.ColumnInt(c2.Stmt, 1);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void SqliteSaveDirSnapshotsMac(
+        IReadOnlyList<(string DirPath, long DirMtime, int TargetCacheVer, int ModelVer, int FileCount, bool HasSubdirs)> upserts,
+        IReadOnlyList<string> deleteDirPaths)
+    {
+        bool hasUpserts = upserts != null && upserts.Count > 0;
+        bool hasDeletes = deleteDirPaths != null && deleteDirPaths.Count > 0;
+        if (!hasUpserts && !hasDeletes) return;
+
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+            bool committed = false;
+            try
+            {
+                if (hasDeletes)
+                    InvalidateDirSnapshotsLocked(db, deleteDirPaths);
+                if (hasUpserts)
+                {
+                    using var upStmt = new SqliteStmtScope(db, @"
+                        INSERT INTO dir_snapshot(dir_path, dir_mtime, target_cache_ver, model_ver, file_count, has_subdirs)
+                        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                        ON CONFLICT(dir_path) DO UPDATE SET
+                            dir_mtime = excluded.dir_mtime,
+                            target_cache_ver = excluded.target_cache_ver,
+                            model_ver = excluded.model_ver,
+                            file_count = excluded.file_count,
+                            has_subdirs = excluded.has_subdirs;");
+                    for (int i = 0; i < upserts.Count; i++)
+                    {
+                        var u = upserts[i];
+                        if (string.IsNullOrEmpty(u.DirPath)) continue;
+                        SqliteNative.Reset(upStmt.Stmt);
+                        SqliteNative.ClearBindings(upStmt.Stmt);
+                        SqliteNative.BindText(upStmt.Stmt, 1, u.DirPath);
+                        SqliteNative.BindInt64(upStmt.Stmt, 2, u.DirMtime);
+                        SqliteNative.BindInt(upStmt.Stmt, 3, u.TargetCacheVer);
+                        SqliteNative.BindInt(upStmt.Stmt, 4, u.ModelVer);
+                        SqliteNative.BindInt(upStmt.Stmt, 5, u.FileCount);
+                        SqliteNative.BindInt(upStmt.Stmt, 6, u.HasSubdirs ? 1 : 0);
+                        SqliteNative.StepDoneOrThrow(db, upStmt.Stmt);
+                    }
+                }
+                SqliteNative.ExecOrThrow(db, "COMMIT;");
+                committed = true;
+            }
+            catch (Exception ex)
+            {
+                LogError("保存目录快照失败", ex);
+            }
+            finally
+            {
+                if (!committed)
+                {
+                    try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { }
+                }
+            }
+        }
     }
 
     private static bool IsDirUnderFailedPrefixesMac(string dirPath, List<(string Prefix, string Trimmed)> failedBounds)
@@ -1375,14 +1563,17 @@ internal static partial class Program
         ref int cacheHits)
     {
         if (string.IsNullOrEmpty(rootFolder)) return;
-        string normRoot = NormalizeTrimmedDirMac(rootFolder);
+        string normRoot = NormalizeTrimmedDirMac(NormDir(rootFolder));
+        bool anySkipped = false;
         var diskByDir = new Dictionary<string, DirEnumResultMac>(diskDirs != null ? diskDirs.Count : 0, PathComparer);
         if (diskDirs != null)
         {
             for (int i = 0; i < diskDirs.Count; i++)
             {
                 var d = diskDirs[i];
-                if (d != null && !string.IsNullOrEmpty(d.NormDir))
+                if (d == null) continue;
+                if (d.SkippedUnchanged) anySkipped = true;
+                if (!string.IsNullOrEmpty(d.NormDir))
                     diskByDir[d.NormDir] = d;
             }
         }
@@ -1499,22 +1690,93 @@ internal static partial class Program
                 FlushCurrentDir();
             }
 
-            using (var directStmt = new SqliteStmtScope(db,
-                "SELECT dir_path, path, mtime, size, cache_ver, model_ver, source FROM file WHERE dir_path = ?1;"))
+            if (!anySkipped)
             {
-                SqliteNative.BindText(directStmt.Stmt, 1, normRoot);
-                StreamQuery(directStmt.Stmt);
-            }
-
-            if (recursive)
-            {
-                PrefixBounds(rootFolder, out string prefix, out string upper);
-                using (var subStmt = new SqliteStmtScope(db,
-                    "SELECT dir_path, path, mtime, size, cache_ver, model_ver, source FROM file WHERE dir_path >= ?1 AND dir_path < ?2 ORDER BY dir_path;"))
+                using (var directStmt = new SqliteStmtScope(db,
+                    "SELECT dir_path, path, mtime, size, cache_ver, model_ver, source FROM file WHERE dir_path = ?1;"))
                 {
-                    SqliteNative.BindText(subStmt.Stmt, 1, prefix);
-                    SqliteNative.BindText(subStmt.Stmt, 2, upper);
-                    StreamQuery(subStmt.Stmt);
+                    SqliteNative.BindText(directStmt.Stmt, 1, normRoot);
+                    StreamQuery(directStmt.Stmt);
+                }
+
+                if (recursive)
+                {
+                    PrefixBounds(rootFolder, out string prefix, out string upper);
+                    using (var subStmt = new SqliteStmtScope(db,
+                        "SELECT dir_path, path, mtime, size, cache_ver, model_ver, source FROM file WHERE dir_path >= ?1 AND dir_path < ?2 ORDER BY dir_path;"))
+                    {
+                        SqliteNative.BindText(subStmt.Stmt, 1, prefix);
+                        SqliteNative.BindText(subStmt.Stmt, 2, upper);
+                        StreamQuery(subStmt.Stmt);
+                    }
+                }
+            }
+            else
+            {
+                if (diskDirs != null)
+                {
+                    using var dirStmt = new SqliteStmtScope(db,
+                        "SELECT dir_path, path, mtime, size, cache_ver, model_ver, source FROM file WHERE dir_path = ?1;");
+                    for (int i = 0; i < diskDirs.Count; i++)
+                    {
+                        var dr = diskDirs[i];
+                        if (dr == null) continue;
+                        if (dr.SkippedUnchanged)
+                        {
+                            localHits += dr.SkippedFileCount;
+                            dr.SeenInDb = true;
+                            continue;
+                        }
+                        if (!dr.Completed)
+                        {
+                            dr.SeenInDb = true;
+                            continue;
+                        }
+                        SqliteNative.Reset(dirStmt.Stmt);
+                        SqliteNative.ClearBindings(dirStmt.Stmt);
+                        SqliteNative.BindText(dirStmt.Stmt, 1, dr.NormDir);
+                        StreamQuery(dirStmt.Stmt);
+                    }
+                }
+
+                var missingDbDirs = new List<string>();
+                using (var chkRootStmt = new SqliteStmtScope(db, "SELECT 1 FROM file WHERE dir_path = ?1 LIMIT 1;"))
+                {
+                    SqliteNative.BindText(chkRootStmt.Stmt, 1, normRoot);
+                    if (SqliteNative.Step(chkRootStmt.Stmt) == SqliteNative.Row)
+                    {
+                        if (!diskByDir.ContainsKey(normRoot) && !IsDirUnderFailedPrefixesMac(normRoot, failedBounds))
+                            missingDbDirs.Add(normRoot);
+                    }
+                }
+                if (recursive)
+                {
+                    PrefixBounds(rootFolder, out string prefix, out string upper);
+                    using var distinctDirStmt = new SqliteStmtScope(db,
+                        "SELECT DISTINCT dir_path FROM file WHERE dir_path >= ?1 AND dir_path < ?2;");
+                    SqliteNative.BindText(distinctDirStmt.Stmt, 1, prefix);
+                    SqliteNative.BindText(distinctDirStmt.Stmt, 2, upper);
+                    while (SqliteNative.Step(distinctDirStmt.Stmt) == SqliteNative.Row)
+                    {
+                        string dbDir = SqliteNative.ColText(distinctDirStmt.Stmt, 0);
+                        if (!diskByDir.ContainsKey(dbDir) && !IsDirUnderFailedPrefixesMac(dbDir, failedBounds))
+                            missingDbDirs.Add(dbDir);
+                    }
+                }
+                if (missingDbDirs.Count > 0)
+                {
+                    using var delDirStmt = new SqliteStmtScope(db, "SELECT path FROM file WHERE dir_path = ?1;");
+                    for (int i = 0; i < missingDbDirs.Count; i++)
+                    {
+                        SqliteNative.Reset(delDirStmt.Stmt);
+                        SqliteNative.ClearBindings(delDirStmt.Stmt);
+                        SqliteNative.BindText(delDirStmt.Stmt, 1, missingDbDirs[i]);
+                        while (SqliteNative.Step(delDirStmt.Stmt) == SqliteNative.Row)
+                        {
+                            deletedPaths.Add(SqliteNative.ColText(delDirStmt.Stmt, 0));
+                            localDelta = true;
+                        }
+                    }
                 }
             }
 
@@ -1534,7 +1796,7 @@ internal static partial class Program
             for (int i = 0; i < diskDirs.Count; i++)
             {
                 var d = diskDirs[i];
-                if (d != null && !d.SeenInDb && d.Completed && d.Files.Count > 0)
+                if (d != null && !d.SkippedUnchanged && !d.SeenInDb && d.Completed && d.Files.Count > 0)
                 {
                     toParseEntries.AddRange(d.Files);
                     localDelta = true;
@@ -1566,8 +1828,14 @@ internal static partial class Program
                 fileStmt = PrepareUpsertFileLocked(db);
                 payloadStmt = PrepareUpsertFilePayloadLocked(db);
                 staleStmt = PrepareDeleteStaleAnalysisLocked(db);
+                var dirtyDirs = new HashSet<string>(PathComparer);
                 foreach (var ce in list)
+                {
                     UpsertFileAndPayloadLocked(db, fileStmt, payloadStmt, staleStmt, ce.p, ce.t, ce.s, ce.v, ce.mv, ce.src, ce.mdl, ce.pr, ce.qq, null, accounts);
+                    string dp = ComputeDirPathMac(ce.p);
+                    if (!string.IsNullOrEmpty(dp)) dirtyDirs.Add(dp);
+                }
+                InvalidateDirSnapshotsLocked(db, dirtyDirs);
                 BumpMetaCounterLocked(db, "proj_file_ver");
                 SqliteNative.ExecOrThrow(db, "COMMIT;");
                 committed = true;
@@ -1615,6 +1883,7 @@ internal static partial class Program
                 began = true;
                 if (list.Count > 0)
                 {
+                    var dirtyDirs = new HashSet<string>(PathComparer);
                     stmt = SqliteNative.PrepareOrThrow(db, "DELETE FROM file WHERE path = ?1;");
                     foreach (string p in list)
                     {
@@ -1623,19 +1892,33 @@ internal static partial class Program
                         SqliteNative.BindText(stmt, 1, p);
                         SqliteNative.StepDoneOrThrow(db, stmt);
                         totalDeleted += SqliteNative.Changes(db);
+                        string dp = ComputeDirPathMac(p);
+                        if (!string.IsNullOrEmpty(dp)) dirtyDirs.Add(dp);
                     }
+                    InvalidateDirSnapshotsLocked(db, dirtyDirs);
                     SqliteNative.ExecOrThrow(db,
                         "DELETE FROM library_image WHERE NOT EXISTS (SELECT 1 FROM library_image_member m WHERE m.library_image_id = library_image.id);");
                 }
                 if (clearRoots.Count > 0)
                 {
                     rootStmt = SqliteNative.PrepareOrThrow(db, "DELETE FROM cache_meta WHERE key = ?1;");
+                    using var snapClearStmt = new SqliteStmtScope(db,
+                        "DELETE FROM dir_snapshot WHERE dir_path = ?1 OR (dir_path >= ?2 AND dir_path < ?3);");
                     foreach (string nr in clearRoots)
                     {
                         SqliteNative.Reset(rootStmt);
                         SqliteNative.ClearBindings(rootStmt);
                         SqliteNative.BindText(rootStmt, 1, "root_scanned:" + nr);
                         SqliteNative.StepDoneOrThrow(db, rootStmt);
+
+                        string normDir = NormalizeTrimmedDirMac(nr);
+                        PrefixBounds(nr, out string sPrefix, out string sUpper);
+                        SqliteNative.Reset(snapClearStmt.Stmt);
+                        SqliteNative.ClearBindings(snapClearStmt.Stmt);
+                        SqliteNative.BindText(snapClearStmt.Stmt, 1, normDir);
+                        SqliteNative.BindText(snapClearStmt.Stmt, 2, sPrefix);
+                        SqliteNative.BindText(snapClearStmt.Stmt, 3, sUpper);
+                        SqliteNative.StepDoneOrThrow(db, snapClearStmt.Stmt);
                     }
                 }
                 BumpMetaCounterLocked(db, "proj_file_ver");

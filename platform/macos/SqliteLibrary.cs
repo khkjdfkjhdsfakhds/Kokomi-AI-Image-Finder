@@ -2865,6 +2865,7 @@ internal static partial class Program
                 beforeSnapshots = ReadWatchRowSnapsLocked(db, libKey, affectedLogicalKeys);
 
                 // 2) Delete removed files
+                var dirtySnapshotDirs = new HashSet<string>(PathComparer);
                 if (toDelete.Count > 0)
                 {
                     using var delStmt = new SqliteStmtScope(db, "DELETE FROM file WHERE path = ?1;");
@@ -2874,6 +2875,8 @@ internal static partial class Program
                         SqliteNative.ClearBindings(delStmt.Stmt);
                         SqliteNative.BindText(delStmt.Stmt, 1, p);
                         SqliteNative.StepDoneOrThrow(db, delStmt.Stmt);
+                        string dp = ComputeDirPathMac(p);
+                        if (!string.IsNullOrEmpty(dp)) dirtySnapshotDirs.Add(dp);
                     }
                 }
 
@@ -2893,6 +2896,8 @@ internal static partial class Program
                             string m = ExtractNtqqMd5Key(ce.p);
                             string lk = (dedupe && !string.IsNullOrEmpty(m)) ? ("m:" + m.ToLowerInvariant()) : ("f:" + fid.ToString(CultureInfo.InvariantCulture));
                             affectedLogicalKeys.Add(lk);
+                            string dp = ComputeDirPathMac(ce.p);
+                            if (!string.IsNullOrEmpty(dp)) dirtySnapshotDirs.Add(dp);
                         }
                     }
                     finally
@@ -2902,6 +2907,7 @@ internal static partial class Program
                         SqliteNative.Finalize(staleStmt);
                     }
                 }
+                InvalidateDirSnapshotsLocked(db, dirtySnapshotDirs);
 
                 // 4) Reproject affected logical keys (preserving library_image.id!)
                 ReprojectLogicalKeysLocked(db, libKey, rootsCopy, accounts, recursive, dedupe, affectedLogicalKeys);
@@ -3010,6 +3016,7 @@ internal static partial class Program
                     WHERE file_id = ?7;");
                 using var delOutStmt = new SqliteStmtScope(db, "DELETE FROM file WHERE file_id = ?1;");
 
+                var dirtySnapshotDirs = new HashSet<string>(PathComparer);
                 foreach (var mv in moves)
                 {
                     string src = mv.Key.path, dst = mv.Value;
@@ -3022,6 +3029,11 @@ internal static partial class Program
                     string lk = (dedupe && !string.IsNullOrEmpty(qqmk)) ? ("m:" + qqmk.ToLowerInvariant()) : ("f:" + fid.ToString(CultureInfo.InvariantCulture));
                     affectedKeys.Add(lk);
 
+                    string srcDir = ComputeDirPathMac(src);
+                    string dstDir = ComputeDirPathMac(dst);
+                    if (!string.IsNullOrEmpty(srcDir)) dirtySnapshotDirs.Add(srcDir);
+                    if (!string.IsNullOrEmpty(dstDir)) dirtySnapshotDirs.Add(dstDir);
+
                     bool inFolder = prefixes.Any(folder => folder.Length > 1 && dst.StartsWith(folder, PathComparison) && (recursive || string.Equals(DirectoryPrefix(Path.GetDirectoryName(dst)), folder, PathComparison)));
                     // Keep file_id intact when updating path so library_image.id and file_analysis/file_payload stay preserved!
                     SqliteNative.Reset(delConfStmt.Stmt);
@@ -3033,7 +3045,7 @@ internal static partial class Program
                     SqliteNative.Reset(updStmt.Stmt);
                     SqliteNative.ClearBindings(updStmt.Stmt);
                     SqliteNative.BindText(updStmt.Stmt, 1, dst);
-                    SqliteNative.BindText(updStmt.Stmt, 2, ComputeDirPathMac(dst));
+                    SqliteNative.BindText(updStmt.Stmt, 2, dstDir);
                     SqliteNative.BindText(updStmt.Stmt, 3, ComputeRootKindMac(dst));
                     SqliteNative.BindText(updStmt.Stmt, 4, ResolveAccountIdForPath(dst, accounts));
                     SqliteNative.BindInt64(updStmt.Stmt, 5, ComputeDisplayHintMac(dst, mv.Key.mtime));
@@ -3050,6 +3062,7 @@ internal static partial class Program
                         InitRecordAccount(mv.Key, accounts);
                     }
                 }
+                InvalidateDirSnapshotsLocked(db, dirtySnapshotDirs);
 
                 if (!string.IsNullOrEmpty(libKey) && affectedKeys.Count > 0)
                     ReprojectLogicalKeysLocked(db, libKey, roots, accounts, recursive, dedupe, affectedKeys);

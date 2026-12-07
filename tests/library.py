@@ -14,7 +14,7 @@ from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
 from host import backend, request, wait_for
-from images import picture, scan
+from images import picture, scan, stealth
 from volumes import volume
 
 
@@ -2202,6 +2202,220 @@ def test_qq_multi_protects_single_delete(binary):
     print("PASS Item 16 saved qq_multi protects shared file cache and thumbnails when qq_single A is deleted")
 
 
+def test_qq_dir_snapshot_fastpath_and_invalidation(binary):
+    import hashlib
+    import re
+    with tempfile.TemporaryDirectory(prefix="kokomi-qq-dir-snap-") as tmp:
+        home = Path(tmp).resolve()
+        cur_ym = datetime.now().strftime("%Y-%m")
+        hist_ym = "2024-05" if cur_ym == "2025-05" else "2025-05"
+
+        qq_base = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ"
+        pic = qq_base / "nt_qq_snap/nt_data/Pic"
+        hist_ori = pic / hist_ym / "Ori"
+        hist_thumb = pic / hist_ym / "Thumb"
+        cur_ori = pic / cur_ym / "Ori"
+        cur_thumb = pic / cur_ym / "Thumb"
+        for d in (hist_ori, hist_thumb, cur_ori, cur_thumb):
+            d.mkdir(parents=True)
+
+        plain_dir = home / "plain_folder"
+        plain_dir.mkdir(parents=True)
+
+        md5_h_ori = "11111111111111111111111111111101"
+        md5_rgb_stealth = "11111111111111111111111111111102"
+        md5_h_ori_add = "11111111111111111111111111111103"
+        md5_h_th1 = "22222222222222222222222222222201"
+        md5_h_th2 = "22222222222222222222222222222202"
+        md5_c_ori = "33333333333333333333333333333301"
+        md5_c_th = "44444444444444444444444444444401"
+
+        p_h_ori = hist_ori / f"{md5_h_ori}.png"
+        p_rgb_stealth = hist_ori / f"{md5_rgb_stealth}.png"
+        p_h_th1 = hist_thumb / f"{md5_h_th1}_720.png"
+        p_h_th2 = hist_thumb / f"{md5_h_th2}_720.png"
+        p_c_ori = cur_ori / f"{md5_c_ori}.png"
+        p_c_th = cur_thumb / f"{md5_c_th}_720.png"
+        p_plain = plain_dir / "plain_target.png"
+
+        png(p_h_ori, {"Software": "NovelAI", "Description": "hist-ori-1"})
+        stealth(picture(), False).save(p_rgb_stealth, format="PNG", compress_level=0)
+        assert p_rgb_stealth.stat().st_size >= 100 * 1024
+        png(p_h_th1, {"Software": "NovelAI", "Description": "hist-thumb-1"})
+        png(p_h_th2, {"Software": "NovelAI", "Description": "hist-thumb-2"})
+        png(p_c_ori, {"Software": "NovelAI", "Description": "cur-ori-1"})
+        png(p_c_th, {"Software": "NovelAI", "Description": "cur-thumb-1"})
+        picture().save(p_plain, format="PNG")
+
+        old_ts = time.time() - 72 * 3600
+        for f in (p_h_ori, p_rgb_stealth, p_h_th1, p_h_th2, p_c_ori, p_c_th, p_plain):
+            os.utime(f, (old_ts, old_ts))
+        for d in (hist_ori, hist_thumb, cur_ori, cur_thumb, plain_dir):
+            os.utime(d, (old_ts, old_ts))
+
+        data = home / "state"
+        data.mkdir()
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False,
+            "auto_sync_qce": False,
+            "ai_only": False,
+            "sim_index": False,
+            "auto_watch_images": False,
+            "fast_alpha_only": True,
+        }), encoding="utf-8")
+        log_path = data / "运行日志.log"
+        sqlite_path = data / "tiefsee_filter_cache.sqlite"
+
+        def wait_idle(url):
+            return wait_for(
+                lambda: (st := request(url, "/api/scan_status"))
+                and st.get("folder")
+                and not st["scanning"]
+                and not st.get("reconciling")
+                and st,
+                seconds=20,
+            )
+
+        def last_scan_or_reconcile_line(offset, prefix):
+            chunk = log_path.read_text(encoding="utf-8-sig")[offset:]
+            lines = [ln for ln in chunk.splitlines() if prefix in ln]
+            assert lines, f"Missing {prefix!r} in log chunk:\n{chunk}"
+            return lines[-1]
+
+        # Case 1: Initial scan populates dir_snapshot; warm restart hits skippedDirs=2 (hist Ori/Thumb) & never skips cur_ym
+        with backend(binary, home, data) as (_, url, _):
+            assert request(url, "/api/scan", {
+                "folder": str(pic), "kind": "qq_single", "recursive": True,
+                "ai_only": False, "fast_alpha": True, "wait": True,
+            }).get("ok")
+            st1 = wait_idle(url)
+            assert st1["total"] == 6 and st1["done"] == 6, st1
+            q1 = query(url, source="all")
+            assert len(q1) == 6, q1
+            assert q1[p_rgb_stealth.name]["source"] == "none", q1[p_rgb_stealth.name]
+
+        with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+            snap_rows = {
+                row[0]: row[1:]
+                for row in conn.execute("SELECT dir_path, dir_mtime, target_cache_ver, model_ver, file_count, has_subdirs FROM dir_snapshot")
+            }
+        assert str(hist_ori) in snap_rows and snap_rows[str(hist_ori)][3] == 2 and snap_rows[str(hist_ori)][1] == 11, snap_rows
+        assert str(hist_thumb) in snap_rows and snap_rows[str(hist_thumb)][3] == 2 and snap_rows[str(hist_thumb)][1] == 11, snap_rows
+        assert str(cur_ori) not in snap_rows and str(cur_thumb) not in snap_rows, snap_rows
+
+        log_off = len(log_path.read_text(encoding="utf-8-sig"))
+        with backend(binary, home, data) as (_, url, _):
+            st_warm = wait_idle(url)
+            assert st_warm["total"] == 6 and st_warm["done"] == 6, st_warm
+            assert request(url, "/api/query", {"source": "all"})["total"] == 6
+        warm_line = last_scan_or_reconcile_line(log_off, "后台对账完成 ")
+        assert "skippedDirs=2" in warm_line, warm_line
+        assert "文件 6，缓存命中 6，新解析 0，移除 0" in warm_line, warm_line
+
+        # Case 2: Offline file add (hist_ori) & delete (hist_thumb) invalidates snapshots via dir_mtime + <24h guard
+        p_h_ori_add = hist_ori / f"{md5_h_ori_add}.png"
+        png(p_h_ori_add, {"Software": "NovelAI", "Description": "hist-ori-added"})
+        p_h_th1.unlink()
+
+        log_off = len(log_path.read_text(encoding="utf-8-sig"))
+        with backend(binary, home, data) as (_, url, _):
+            st2 = wait_idle(url)
+            assert st2["total"] == 6 and st2["done"] == 6, st2
+            q2 = query(url, source="all")
+            assert len(q2) == 6 and p_h_ori_add.name in q2 and p_h_th1.name not in q2, q2
+        c2_line = last_scan_or_reconcile_line(log_off, "后台对账完成 ")
+        assert "skippedDirs=0" in c2_line and "新解析 1，移除 1" in c2_line, c2_line
+
+        # Immediate second restart (<24h mtime on hist_ori/hist_thumb) must NOT skip yet
+        log_off = len(log_path.read_text(encoding="utf-8-sig"))
+        with backend(binary, home, data) as (_, url, _):
+            wait_idle(url)
+        c2_recent_line = last_scan_or_reconcile_line(log_off, "后台对账完成 ")
+        assert "skippedDirs=0" in c2_recent_line, c2_recent_line
+
+        # Case 3: Offline whole-dir deletion (hist_thumb) removes its files & dir_snapshot row; also backdate hist_ori for Case 4
+        shutil.rmtree(hist_thumb)
+        old_ts2 = time.time() - 72 * 3600
+        os.utime(hist_ori, (old_ts2, old_ts2))
+
+        log_off = len(log_path.read_text(encoding="utf-8-sig"))
+        with backend(binary, home, data) as (_, url, _):
+            st3 = wait_idle(url)
+            assert st3["total"] == 5 and st3["done"] == 5, st3
+            q3 = query(url, source="all")
+            assert len(q3) == 5 and p_h_th2.name not in q3, q3
+        c3_line = last_scan_or_reconcile_line(log_off, "后台对账完成 ")
+        assert "移除 1" in c3_line, c3_line
+
+        with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+            th_files = conn.execute("SELECT COUNT(*) FROM file WHERE dir_path = ?;", (str(hist_thumb),)).fetchone()[0]
+            th_snaps = conn.execute("SELECT COUNT(*) FROM dir_snapshot WHERE dir_path = ?;", (str(hist_thumb),)).fetchone()[0]
+        assert th_files == 0 and th_snaps == 0, (th_files, th_snaps)
+
+        # Case 4: Warm restart hits skippedDirs=1 (hist_ori); then toggling fast_alpha_only=False invalidates via target_cache_ver
+        log_off = len(log_path.read_text(encoding="utf-8-sig"))
+        with backend(binary, home, data) as (_, url, _):
+            wait_idle(url)
+            assert query(url, source="all")[p_rgb_stealth.name]["source"] == "none"
+            assert request(url, "/api/set_options", {"fast_alpha_only": False})["ok"]
+        c4_hit_line = last_scan_or_reconcile_line(log_off, "后台对账完成 ")
+        assert "skippedDirs=1" in c4_hit_line, c4_hit_line
+
+        log_off = len(log_path.read_text(encoding="utf-8-sig"))
+        with backend(binary, home, data) as (_, url, _):
+            wait_idle(url)
+            q4 = query(url, source="all")
+            assert q4[p_rgb_stealth.name]["source"] == "novelai", q4[p_rgb_stealth.name]
+        c4_miss_line = last_scan_or_reconcile_line(log_off, "后台对账完成 ")
+        assert "skippedDirs=0" in c4_miss_line and "新解析 1" in c4_miss_line, c4_miss_line
+
+        # Case 5: Warm restart confirms skippedDirs=1 at cache_ver=12; manual /api/scan rescan (isInitialScan=True) bypasses -> skippedDirs=0
+        log_off = len(log_path.read_text(encoding="utf-8-sig"))
+        with backend(binary, home, data) as (_, url, _):
+            wait_idle(url)
+            c5_warm_line = last_scan_or_reconcile_line(log_off, "后台对账完成 ")
+            assert "skippedDirs=1" in c5_warm_line, c5_warm_line
+            log_off_manual = len(log_path.read_text(encoding="utf-8-sig"))
+            assert request(url, "/api/scan", {
+                "folder": str(pic), "kind": "qq_single", "recursive": True,
+                "ai_only": False, "fast_alpha": False, "wait": True,
+            }).get("ok")
+            wait_idle(url)
+            manual_line = last_scan_or_reconcile_line(log_off_manual, "扫描完成 ")
+            assert "skippedDirs=0" in manual_line, manual_line
+
+            # Case 6: Normal non-QQ folder NEVER skipped even if dir mtime is >48h old
+            assert request(url, "/api/scan", {
+                "folder": str(plain_dir), "kind": "folder", "recursive": True,
+                "ai_only": False, "fast_alpha": False, "wait": True,
+            }).get("ok")
+            wait_idle(url)
+            assert query(url, source="all")[p_plain.name]["source"] == "none"
+
+        with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+            plain_snaps = conn.execute("SELECT COUNT(*) FROM dir_snapshot WHERE dir_path = ?;", (str(plain_dir),)).fetchone()[0]
+        assert plain_snaps == 0, plain_snaps
+
+        # Overwrite plain_target.png in-place and force plain_dir mtime back to exact old_ts
+        png(p_plain, {"Software": "NovelAI", "Description": "plain_overwritten_ai"})
+        bumped_t = time.time() + 10
+        os.utime(p_plain, (bumped_t, bumped_t))
+        os.utime(plain_dir, (old_ts, old_ts))
+
+        log_off = len(log_path.read_text(encoding="utf-8-sig"))
+        with backend(binary, home, data) as (_, url, _):
+            wait_idle(url)
+            q6 = query(url, source="all")
+            assert q6[p_plain.name]["source"] == "novelai", q6[p_plain.name]
+            det6 = request(url, f"/api/prompt_detail?id={q6[p_plain.name]['id']}")
+            assert det6["positive"] == "plain_overwritten_ai", det6
+        c6_line = last_scan_or_reconcile_line(log_off, "后台对账完成 ")
+        assert "skippedDirs=0" in c6_line and "新解析 1" in c6_line, c6_line
+        assert "[ERROR]" not in log_path.read_text(encoding="utf-8-sig"), log_path.read_text(encoding="utf-8-sig")
+
+    print("PASS QQ dir_snapshot fastpath, mtime/<24h/rmtree/option invalidation, manual scan bypass, and non-QQ safety")
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     only = sys.argv[2:]
@@ -2238,6 +2452,8 @@ if __name__ == "__main__":
         test_virtual_fav_does_not_block_single_purge(binary)
     elif only == ["--bench-10k"]:
         test_reconcile_10k_benchmark(binary)
+    elif only == ["--qq-dir-snapshot"] or only == ["test_qq_dir_snapshot_fastpath_and_invalidation"]:
+        test_qq_dir_snapshot_fastpath_and_invalidation(binary)
     else:
         test(binary)
         test_bom_png_chunks(binary)
@@ -2251,6 +2467,7 @@ if __name__ == "__main__":
         test_transient_records_respect_all_filters(binary)
         test_reconcile_subphase_profiling_and_accuracy(binary)
         test_reconcile_10k_benchmark(binary)
+        test_qq_dir_snapshot_fastpath_and_invalidation(binary)
         test_12digit_and_all_appearances_sender_fav_consistency(binary)
         test_timeline_cross_month_and_primary_alignment(binary)
         test_similar_source_lock_order_and_concurrency(binary)
