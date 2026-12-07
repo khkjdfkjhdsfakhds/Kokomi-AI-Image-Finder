@@ -99,6 +99,7 @@ namespace TiefseeFilterApp
         private static string _currentLibraryKind = "";
         private static List<AccountDescriptor> _currentAccounts = new List<AccountDescriptor>();
         private static int _libraryStateVersion = 0;
+        private static int _activeLibraryVersion = 0;
         private static bool _currentRecursive = true;
         private static bool _currentStealth = true;
         private static bool _currentFastAlpha = true;

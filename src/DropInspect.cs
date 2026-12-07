@@ -209,6 +209,7 @@ namespace TiefseeFilterApp
             int archGen = 0; bool srcFailed = false;
             if (reqMd5s.Length > 0)
                 fetchedSources = SqliteQuerySourcesForMd5sMac(reqMd5s, out archGen, out srcFailed);
+            bool dropTomato = r.source == "none" && IsTomatoRecord(r);
 #endif
             lock (_srcLock)
             {
@@ -217,10 +218,12 @@ namespace TiefseeFilterApp
                     MergeFetchedSourcesIntoMemLocked(fetchedSources, reqMd5s, archGen, false, srcFailed);
                 else
                     EnsureDirectoriesLoadedLocked();
+                item = ItemJsonCoreLocked(r, null);
+                if (dropTomato) item["tomato"] = true;
 #else
                 EnsureSourcesForMd5sLocked(reqMd5s, false);
-#endif
                 item = ItemJsonLocked(r, null);
+#endif
             }
             item["drop"] = true;
             lock (_dropLock) { if (_dropUntomato.Contains(r.id)) item["untomato"] = true; }

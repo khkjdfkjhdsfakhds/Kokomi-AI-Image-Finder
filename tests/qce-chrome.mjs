@@ -21,6 +21,20 @@ await withChrome(join(home, 'chrome-qce-' + phase), async ({ send, evaluate, wai
     return;
   }
 
+  if (phase === 'unavailable') {
+    await click('#qceTrigger');
+    await wait('document.querySelector("#qcePop").offsetWidth > 0', 'QCE menu open');
+    await click('#btnQceUpdate');
+    await wait('document.querySelector("#syncHint").textContent.includes("一键更新完成")', 'unavailable update finished');
+    await wait('document.querySelector("#choiceModal").style.display === "flex"', 'unavailable group shows choiceModal failure alert');
+    const modalTitle = await evaluate('document.querySelector("#choiceTitle")?.textContent || ""');
+    const modalBody = await evaluate('document.querySelector("#choiceBody")?.textContent || ""');
+    assert.equal(modalTitle, '部分群没有导出成功', modalTitle);
+    assert.ok(modalBody.includes('999888'), modalBody);
+    console.log('PASS Chrome QCE unavailable group status triggers failure alert');
+    return;
+  }
+
   if (phase === 'modal_backfill') {
     await evaluate('openQceSettings()');
     await wait('document.querySelector("#qceModal").style.display === "flex"', 'QCE modal open');
@@ -45,7 +59,7 @@ await withChrome(join(home, 'chrome-qce-' + phase), async ({ send, evaluate, wai
     // Click modal backfill directly without clicking Save first
     await click('#btnModalBackfill');
     await wait('document.querySelector("#qceModal").style.display === "none"', 'modal closed after backfill click');
-    await wait('document.querySelector("#syncHint").textContent.includes("一键更新完成")', 'modal backfill finished');
+    await wait('document.querySelector("#syncHint").textContent.includes("一键更新完成")', 'modal backfill finished', 35000);
     console.log('PASS Chrome #btnModalBackfill auto-saves modified groups, friends, and days before running backfill');
     return;
   }

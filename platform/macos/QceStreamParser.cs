@@ -1006,14 +1006,21 @@ internal static partial class Program
     private static void EmitQceParsedMessage(SourceImport ctx, QceMsgNode msg, long forwarder, string outerMsgId, int depth, string parentElemPath = "")
     {
         if (ctx == null || msg == null || depth > 6) return;
-        if (!long.TryParse(msg.SenderUin, out long uin) || uin <= 0) return;
+        if (!long.TryParse(msg.SenderUin, out long uin) || uin <= 0)
+        {
+            if (forwarder == 0 && HasValidArchiveMsgId(msg.Id) &&
+                (!string.IsNullOrEmpty(msg.TimestampRaw) || !string.IsNullOrEmpty(msg.TimeStr) || (msg.Elements != null && msg.Elements.Count > 0)))
+                ctx.ValidMessages++;
+            return;
+        }
         long t = ParseTimestampOrTime(msg.TimestampRaw, msg.TimeStr);
         long msgSelf = msg.SelfUin;
         string rawId = msg.Id;
         if (string.IsNullOrEmpty(rawId) && forwarder == 0)
             rawId = "anon-" + uin.ToString(CultureInfo.InvariantCulture) + "-" + t.ToString(CultureInfo.InvariantCulture) + "-" + (++ctx.MsgSeq).ToString(CultureInfo.InvariantCulture);
         string msgId = (outerMsgId != null ? outerMsgId + "/" : "") + rawId;
-        if (forwarder == 0) ctx.Messages++;
+        RecordVisitedMsgId(ctx, rawId, msgId);
+        if (forwarder == 0) { ctx.Messages++; ctx.ValidMessages++; }
         SourceImportAddPerson(ctx, uin, msg.SenderName, msg.SenderNick, t, msg.SenderNick.Length == 0);
 
         if (msg.Elements != null)

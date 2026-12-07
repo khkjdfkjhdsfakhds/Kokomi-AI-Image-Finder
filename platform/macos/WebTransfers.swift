@@ -6,6 +6,7 @@ import WebKit
 final class WebTransfers: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     var origin: URL?
     weak var view: WKWebView?
+    var onMainFrameCommit: (() -> Void)?
     private let openInBrowser: (URL) -> Void
     private let downloadsFolder: () throws -> URL
     private struct PendingDownload {
@@ -69,6 +70,10 @@ final class WebTransfers: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownlo
                  for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         if let url = browserURL(for: action) { openInBrowser(url) }
         return nil
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if webView === view { onMainFrameCommit?() }
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,

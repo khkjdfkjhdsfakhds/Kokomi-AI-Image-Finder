@@ -93,6 +93,8 @@ scratch = Path(sys.argv[1])
 source = Path("src/HttpServer.cs").read_text(encoding="utf-8-sig")
 expected = set(re.findall(r'"/api/[\w/-]+"', source))
 expected = {route.strip('"') for route in expected}
+# /api/pick_qce_launcher is Windows-only and explicitly returns an error on macOS (tested in tests/contracts.py)
+expected.discard("/api/pick_qce_launcher")
 observed = set()
 for raw_line in (scratch / "http-routes.txt").read_text(encoding="utf-8").splitlines():
     parts = raw_line.strip().split()

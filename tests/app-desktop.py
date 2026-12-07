@@ -431,6 +431,71 @@ def bridge_boundary(host, library, records, nodes):
     print("PASS native drag rejects paths, non-integer IDs, stale pageVersion, child-frame requests, and resets pageVersion on idle library switch")
 
 
+def drag_session_and_mtime_conflict(host, library, records, nodes):
+    import urllib.error
+    from urllib.request import urlopen
+
+    target_it = next(x for x in request(host.url, "/api/query", {"source": "all"})["items"] if x["name"] == "隐写.jpg")
+    id = target_it["id"]
+    real_mtime = str(target_it["mtime"])
+    bad_mtime = str(int(real_mtime) - 999)
+
+    # 1) Direct HTTP /api/img?expected_mtime check: matching succeeds (200), mismatched returns 409 Conflict
+    with urlopen(f"{host.url}/api/img?id={id}&dl=1&expected_mtime={real_mtime}", timeout=5) as resp:
+        assert resp.status == 200
+    try:
+        urlopen(f"{host.url}/api/img?id={id}&dl=1&expected_mtime={bad_mtime}", timeout=5)
+        raise AssertionError("Expected HTTP 409 on mismatched expected_mtime")
+    except urllib.error.HTTPError as err:
+        assert err.code == 409, f"Expected 409 Conflict, got {err.code}"
+        body = json.loads(err.read().decode("utf-8"))
+        assert body.get("conflict") is True, body
+
+    # 2) Stale JS mtime sent via postNativeDrag aborts cleanly on 409 without staging drag file
+    select(host, id)
+    side_gesture(host)
+    host.javascript(f"""
+        const origMtime = selectedItem.mtime;
+        selectedItem.mtime = {json.dumps(bad_mtime)};
+        postNativeDrag(selectedItem, 'side');
+        selectedItem.mtime = origMtime;
+        await new Promise(r => setTimeout(r, 400));
+        return true;
+    """)
+    assert not host.control("draggedFiles"), "Stale expected_mtime must fail with 409 and never stage drag file"
+    assert not list((host.data / "drag-cache").glob("*"))
+
+    # 3) Bump latestPageVersion/lastCancelledSeq, verify rejection, then Cmd+R reload resets session
+    assert host.javascript("return typeof nativeDragPageSession === 'string' && nativeDragPageSession.length > 0;")
+    host.javascript(f"""
+        window.webkit.messageHandlers.kokomiGridDragCancel.postMessage({{
+            dragSeq: 500, pageVersion: 999999, pageSession: nativeDragPageSession, reason: 'test-bump'
+        }});
+        window.webkit.messageHandlers.kokomiGridDrag.postMessage({{
+            id: {id}, dragSeq: 1, source: 'side', pageVersion: 1, pageSession: nativeDragPageSession, expectedMtime: {json.dumps(real_mtime)}
+        }});
+        await new Promise(r => setTimeout(r, 350));
+        return true;
+    """)
+    assert not host.control("draggedFiles"), "Same-session low seq/pv must still be blocked"
+
+    prev_session = host.javascript("return nativeDragPageSession;")
+    assert host.control("key", key="r")
+    wait_for(lambda: host.javascript(f"return typeof nativeDragPageSession === 'string' && nativeDragPageSession !== {json.dumps(prev_session)};"))
+    wait_for_web_ui(host)
+    wait_for(lambda: host.javascript("return currentItems.some(x => x.id === " + str(id) + ");"))
+    select(host, id)
+    side_gesture(host)
+    host.javascript(f"""
+        window.webkit.messageHandlers.kokomiGridDrag.postMessage({{
+            id: {id}, dragSeq: 1, source: 'side', pageVersion: 1, pageSession: nativeDragPageSession, expectedMtime: {json.dumps(real_mtime)}
+        }});
+        return true;
+    """)
+    wait_for(lambda: len(host.control("draggedFiles")) == 1, seconds=5)
+    print("PASS Item 17b expected_mtime HTTP 409 guard and pageSession/Cmd+R reload drag state reset")
+
+
 def browser_drag(host, library, records, nodes):
     folder = host.home / "浏览器图库"
     folder.mkdir()
@@ -471,7 +536,8 @@ def test(app, case):
 if __name__ == "__main__":
     cases = {case.__name__: case for case in (
         workflow, metadata_png, restored_download, browser_links, original_drag, restored_drag,
-        side_drag, side_drag_cancel_and_cleanup, webkit_drop_in, bridge_boundary, browser_drag)}
+        side_drag, side_drag_cancel_and_cleanup, webkit_drop_in, bridge_boundary,
+        drag_session_and_mtime_conflict, browser_drag)}
     default_cases = [name for name in cases if name != "browser_drag"]
     for name in sys.argv[2:] or default_cases:
         test(Path(sys.argv[1]).resolve(), cases[name])

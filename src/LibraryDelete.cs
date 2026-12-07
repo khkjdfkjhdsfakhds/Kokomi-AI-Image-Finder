@@ -296,13 +296,23 @@ namespace TiefseeFilterApp
                 return plan;
             }
 
-            // 其它还在的实体/单库图库（含正在打开的）：和它们重叠的物理缓存条目保留（虚拟 qq_all/qq_multi 删除时只清自己的投影，不阻塞实体删除）
+            // 其它还在的实体/单库图库以及用户保存的 qq_multi 组合（含正在打开的）：和它们重叠的物理缓存条目保留（虚拟 qq_all 不阻塞实体删除）
             var others = new List<KeyValuePair<string, string>>();   // (前缀, 名字)
             foreach (var f in favs)
             {
                 if (MatchesTargetFav(f, rawTarget, normTarget, resolvedLibId)) continue;
-                if (IsMultiRootFav(f)) continue;
-                foreach (string r in FolderFavRoots(f))
+                if (string.Equals(f.kind, "qq_all", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(f.path, AllQqAccountsKey, StringComparison.Ordinal))
+                    continue;
+                var fRoots = FolderFavRoots(f);
+                if (fRoots.Count == 0 && string.Equals(f.kind, "qq_multi", StringComparison.OrdinalIgnoreCase) &&
+                    f.account_ids != null && f.account_ids.Count > 0)
+                {
+                    var wantAccts = new HashSet<string>(f.account_ids, StringComparer.OrdinalIgnoreCase);
+                    CollectDetectedAccountRoots(wantAccts, fRoots, null);
+                    fRoots = NormalizeDistinctRoots(fRoots);
+                }
+                foreach (string r in fRoots)
                     others.Add(new KeyValuePair<string, string>(DirectoryPrefix(r), f.name));
             }
             if (!plan.IsCurrent)

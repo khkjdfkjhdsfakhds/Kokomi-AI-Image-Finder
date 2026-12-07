@@ -63,6 +63,37 @@ internal static class NativeMethods
         return flags >= 0 && (flags & closeOnExec) != 0;
     }
 
+    internal static bool IsSymlinkPath(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return false;
+        try { if (new FileInfo(path).LinkTarget != null) return true; }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        try { if (new DirectoryInfo(path).LinkTarget != null) return true; }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        try
+        {
+            return (File.Exists(path) || Directory.Exists(path)) &&
+                   (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        }
+        catch { return false; }
+    }
+
+    internal static FileStream OpenReadNoFollow(string path)
+    {
+        const int readOnly = 0, closeOnExec = 0x1000000, noFollow = 0x100, eloop = 62;
+        int fd = Open(path, readOnly | closeOnExec | noFollow);
+        if (fd < 0)
+        {
+            int err = Marshal.GetLastPInvokeError();
+            if (err == eloop)
+                throw new IOException("目标文件为符号链接，已拒绝读取");
+            throw new IOException("无法读取文件：" + path, new System.ComponentModel.Win32Exception(err));
+        }
+        return new FileStream(new SafeFileHandle(new IntPtr(fd), ownsHandle: true), FileAccess.Read, 65536);
+    }
+
     internal static SafeFileHandle OpenInstanceLock(string path)
     {
         const int readWrite = 2, closeOnExec = 0x1000000, noFollow = 0x100, missing = 2;

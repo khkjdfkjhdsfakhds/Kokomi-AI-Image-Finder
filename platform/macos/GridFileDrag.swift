@@ -24,6 +24,8 @@ final class GridFileDrag: NSObject, WKScriptMessageHandler, NSDraggingSource {
         let clientSeq: Int64?
         let source: String
         let pageVersion: Int64?
+        let pageSession: String?
+        let expectedMtime: String?
     }
 
     private weak var transfers: WebTransfers?
@@ -35,6 +37,7 @@ final class GridFileDrag: NSObject, WKScriptMessageHandler, NSDraggingSource {
     private var activeClientSeq: Int64?
     private var lastCancelledSeq: Int64 = 0
     private var latestPageVersion: Int64 = 0
+    private var activePageSession: String?
     private var activePayload: URL?
     private var retainedDirectories: [URL: Date] = [:]
     private var pruneTask: Task<Void, Never>?
@@ -80,6 +83,25 @@ final class GridFileDrag: NSObject, WKScriptMessageHandler, NSDraggingSource {
         dragEvent = nil
     }
 
+    func resetPageSession() {
+        activePageSession = nil
+        lastCancelledSeq = 0
+        latestPageVersion = 0
+        cancelActivePreparation()
+    }
+
+    private func adoptOrResetPageSession(_ session: String?) {
+        guard let session, !session.isEmpty else { return }
+        if activePageSession != session {
+            if activePageSession != nil {
+                lastCancelledSeq = 0
+                latestPageVersion = 0
+                cancelActivePreparation()
+            }
+            activePageSession = session
+        }
+    }
+
     private static func parseExactInt64(_ raw: Any?) -> Int64? {
         guard let num = raw as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
         let val = num.int64Value
@@ -89,7 +111,7 @@ final class GridFileDrag: NSObject, WKScriptMessageHandler, NSDraggingSource {
     private static func parseDragRequest(_ body: Any) -> DragRequest? {
         if let id = body as? NSNumber, CFGetTypeID(id) != CFBooleanGetTypeID(),
            (1...Int32.max).contains(id.int32Value), id.doubleValue == Double(id.int32Value) {
-            return DragRequest(id: id.int32Value, clientSeq: nil, source: "grid", pageVersion: nil)
+            return DragRequest(id: id.int32Value, clientSeq: nil, source: "grid", pageVersion: nil, pageSession: nil, expectedMtime: nil)
         }
         guard let dict = body as? [String: Any],
               let idNum = dict["id"] as? NSNumber, CFGetTypeID(idNum) != CFBooleanGetTypeID(),
@@ -99,7 +121,26 @@ final class GridFileDrag: NSObject, WKScriptMessageHandler, NSDraggingSource {
               let pageVersion = parseExactInt64(dict["pageVersion"]), pageVersion >= 0 else {
             return nil
         }
-        return DragRequest(id: idNum.int32Value, clientSeq: seq, source: source, pageVersion: pageVersion)
+        var pageSession: String?
+        if let rawSession = dict["pageSession"] {
+            guard let s = rawSession as? String, !s.isEmpty, s.count <= 128 else { return nil }
+            pageSession = s
+        }
+        var expectedMtime: String?
+        if let rawMtime = dict["expectedMtime"] {
+            if let m = rawMtime as? String {
+                let trimmed = m.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    guard trimmed.allSatisfy({ $0.isASCII && $0.isNumber }), trimmed.count <= 24 else { return nil }
+                    expectedMtime = trimmed
+                }
+            } else if let mNum = parseExactInt64(rawMtime), mNum >= 0 {
+                if mNum > 0 { expectedMtime = String(mNum) }
+            } else {
+                return nil
+            }
+        }
+        return DragRequest(id: idNum.int32Value, clientSeq: seq, source: source, pageVersion: pageVersion, pageSession: pageSession, expectedMtime: expectedMtime)
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -108,6 +149,9 @@ final class GridFileDrag: NSObject, WKScriptMessageHandler, NSDraggingSource {
 
         if message.name == Self.cancelMessageName {
             if let dict = message.body as? [String: Any] {
+                if let s = dict["pageSession"] as? String, !s.isEmpty, s.count <= 128 {
+                    adoptOrResetPageSession(s)
+                }
                 if let seq = Self.parseExactInt64(dict["dragSeq"]), seq > lastCancelledSeq {
                     lastCancelledSeq = seq
                 }
@@ -123,8 +167,13 @@ final class GridFileDrag: NSObject, WKScriptMessageHandler, NSDraggingSource {
 
         guard message.name == Self.messageName,
               let request = Self.parseDragRequest(message.body),
-              let origin = transfers.origin,
-              let url = URL(string: "/api/img?id=\(request.id)&dl=1", relativeTo: origin),
+              let origin = transfers.origin else { return }
+        adoptOrResetPageSession(request.pageSession)
+        var imgPath = "/api/img?id=\(request.id)&dl=1"
+        if let expectedMtime = request.expectedMtime {
+            imgPath += "&expected_mtime=\(expectedMtime)"
+        }
+        guard let url = URL(string: imgPath, relativeTo: origin),
               dragEvent != nil, activePayload == nil, preparation == nil, mouseIsHeld else { return }
 
         if let seq = request.clientSeq, seq <= lastCancelledSeq { return }

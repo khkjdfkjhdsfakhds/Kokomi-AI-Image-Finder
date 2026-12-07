@@ -1718,7 +1718,45 @@ async function bgSyncCheck() {
     if ('sim_total' in st) renderSimIndexStatus(st);
     applyAnimStatus(st);
     if (typeof st.tomato_version === 'number' && st.tomato_version !== lastTomatoVersion) { lastTomatoVersion = st.tomato_version; refreshTomatoFlags(); }
-    if (!st.scanning && st.library_id !== undefined) currentLibId = resolveLibraryId(st.folder || lastScannedFolder, st.library_id);
+    if (!st.scanning && st.folder) {
+      const nextFolder = st.folder;
+      const nextRoots = Array.isArray(st.roots) ? st.roots : [];
+      const nextKind = st.library_kind || '';
+      const nextLibId = resolveLibraryId(nextFolder, st.library_id);
+      const switchedExternally = !!lastScannedFolder && (
+        (currentLibId && nextLibId)
+          ? (currentLibId !== nextLibId)
+          : (normPath(nextFolder) !== normPath(lastScannedFolder) || !sameRootsArray(nextRoots, currentRoots))
+      );
+      if (switchedExternally) {
+        clearAllDrillSnapshots();
+        lastScannedFolder = nextFolder;
+        currentRoots = nextRoots;
+        currentLibKind = nextKind;
+        currentLibId = nextLibId;
+        $('folderInput').value = nextFolder;
+        cancelNativeDrag('library-switch', { resetPageVersion: true });
+        clearSelection();
+        checkedIds.clear(); starKeepIds.clear(); onlyChecked = false; anchorIdx = -1;
+        detailCache.clear(); sourceCache.clear(); renderMonthSelect();
+        restoreLastStateEarly(nextFolder, true, nextLibId);
+        applyLibraryMode(st.qq_library);
+        lastDataVersion = st.version || 0;
+        lastWatchVersion = st.watch_version || 0;
+        lastWatchAdded = st.watch_added || 0;
+        if (typeof st.deduped === 'number') lastDeduped = st.deduped;
+        if (typeof st.unmatched_ai_count === 'number') { lastUnmatchedAiCount = st.unmatched_ai_count; updateQceSemiPill(); }
+        if (st.fav_counts) favCounts = st.fav_counts;
+        applyAnimStatus(st);
+        updateSourceCounts(st.stats || {}); renderFavBar(); loadMonthFolders();
+        await loadFacets();
+        await firstLoadQuery();
+        return;
+      }
+      currentLibKind = nextKind;
+      if (Array.isArray(st.roots)) currentRoots = nextRoots;
+      if (st.library_id !== undefined) currentLibId = nextLibId;
+    }
     if (!st.scanning && applyLibraryMode(st.qq_library)) { resetPageAndQuery(); return; }
     if (!st.scanning && st.version && st.version !== lastDataVersion) {
       const verDelta = st.version - lastDataVersion;
@@ -2791,6 +2829,7 @@ const DRILL_DIMS = ['qq', 'model', 'group', 'similar'];
 const drillSnapshots = { qq: null, model: null, group: null, similar: null };
 let prevDrillValues = { qq: '', model: '', group: '', similar: false };
 let pendingDrillExits = { qq: false, model: false, group: false, similar: false };
+let pendingDrillRestore = null;
 
 function drillDimValue(dim) {
   if (dim === 'qq') return $('qqInput').value.trim();
@@ -2884,6 +2923,7 @@ function syncPrevDrillValues() {
   }
 }
 function clearAllDrillSnapshots() {
+  pendingDrillRestore = null;
   for (const dim of DRILL_DIMS) {
     drillSnapshots[dim] = null;
     prevDrillValues[dim] = drillDimValue(dim);
@@ -2965,6 +3005,7 @@ function resetPageAndQuery() {
     pendingDrillExits.similar = false;
   }
   if (restoreSnap) {
+    pendingDrillRestore = restoreSnap;
     currentPage = restoreSnap.fallbackPage;
     clearSelection();
     runQuery({
@@ -2974,6 +3015,7 @@ function resetPageAndQuery() {
     });
     return;
   }
+  pendingDrillRestore = null;
   currentPage = 1; clearSelection(); runQuery({ resetAnchor: true });
 } // 改了筛选条件就退出「找相似图」
 
@@ -2981,6 +3023,14 @@ let querySeq = 0;
 // opts.jumpDate / opts.jumpId：让后台算出这一天 / 这张图在第几页
 async function runQuery(opts) {
   opts = opts || {};
+  if (!opts.drillRestore && pendingDrillRestore && opts.keepScroll) {
+    currentPage = pendingDrillRestore.fallbackPage;
+    opts = {
+      ...opts,
+      jumpId: opts.jumpId || pendingDrillRestore.targetLogicalId || undefined,
+      drillRestore: pendingDrillRestore
+    };
+  }
   stopScrollKeep();
   const seq = ++querySeq;
   const params = getFilterParams(); params.page = currentPage; params.page_size = pageSize;
@@ -2999,9 +3049,56 @@ async function runQuery(opts) {
   if (selectedItem) {
     const refreshed = currentItems.find(x => x.id === selectedItem.id);
     if (refreshed) {
-      const copyChanged = refreshed.path !== selectedItem.path || refreshed.origin_tag !== selectedItem.origin_tag || refreshed.tomato !== selectedItem.tomato;
+      const oldItem = selectedItem;
+      const fileChanged = refreshed.path !== oldItem.path || refreshed.mtime !== oldItem.mtime ||
+        refreshed.size !== oldItem.size || refreshed.origin_tag !== oldItem.origin_tag ||
+        refreshed.tomato !== oldItem.tomato || refreshed.anim !== oldItem.anim;
+      const titleChanged = refreshed.name !== oldItem.name;
+      const modelChanged = refreshed.source !== oldItem.source || refreshed.model !== oldItem.model || refreshed.family !== oldItem.family;
+      const senderOrTimeChanged = refreshed.sender_qq !== oldItem.sender_qq || refreshed.sender_name !== oldItem.sender_name ||
+        refreshed.chat_time !== oldItem.chat_time || refreshed.time_source !== oldItem.time_source ||
+        refreshed.display_time !== oldItem.display_time || refreshed.group_name !== oldItem.group_name ||
+        refreshed.account !== oldItem.account || refreshed.account_label !== oldItem.account_label ||
+        JSON.stringify(refreshed.account_labels || []) !== JSON.stringify(oldItem.account_labels || []);
+      const promptChanged = refreshed.prompt !== oldItem.prompt || refreshed.prompt_len !== oldItem.prompt_len ||
+        refreshed.source !== oldItem.source || refreshed.tomato !== oldItem.tomato;
+      if (!fileChanged && oldItem._dims !== undefined) refreshed._dims = oldItem._dims;
       selectedItem = refreshed;
-      if (copyChanged) { delete selectedItem._dims; renderSideMeta(selectedItem); loadItemDims(selectedItem); }
+      if (titleChanged) $('sideTitle').textContent = refreshed.name;
+      if (modelChanged) {
+        const modelBox = $('sideModelBox'), modelPill = $('sideModelPill');
+        if (refreshed.model) {
+          modelBox.style.display = 'block';
+          modelPill.innerHTML = ico('cube', 'sm') + esc(refreshed.model + (refreshed.family && refreshed.family !== refreshed.model ? '　·　' + refreshed.family : ''));
+          modelPill.title = refreshed.family ? '点击筛选同系列：' + refreshed.family : '';
+        } else {
+          modelBox.style.display = 'none';
+          modelPill.textContent = '';
+          modelPill.title = '';
+        }
+      }
+      if (senderOrTimeChanged) updateSideQqPanel();
+      if (fileChanged || modelChanged || senderOrTimeChanged || promptChanged || titleChanged) {
+        renderSideMeta(refreshed);
+        renderSideTomato();
+        updateStarButtons();
+      }
+      if (fileChanged) {
+        delete refreshed._dims;
+        dragInfoCache.delete(refreshed.id);
+        $('sideImg').src = imgUrl(refreshed);
+        loadItemDims(refreshed);
+        fetchDragInfo(refreshed);
+      }
+      if (senderOrTimeChanged || fileChanged) {
+        sourceCache.delete(refreshed.id);
+        loadSources(refreshed);
+      }
+      if (promptChanged || fileChanged) {
+        detailCache.delete(refreshed.id);
+        loadDetail(refreshed);
+      }
+      if (lbOpen && !dropMode) lbRender();
     }
   }
   setStatus(formatStatusCount(totalMatched));
@@ -3025,6 +3122,7 @@ function renderGrid(opts) {
     grid.innerHTML = ''; empty.style.display = 'block'; pager.style.display = 'none';
     empty.textContent = $('sourceFilter').value === 'anim' && animIncomplete() ? `后台正在识别动图（已检查 ${animInfo.done} / ${animInfo.total} 张），认出来的会自动出现在这里` : similarState ? '没有找到相似的图：可以在上方把「相似程度」改成「宽松」试试；后台相似图索引没建完时，没算到的图也找不到' : activeFilterList().length ? '没有符合筛选条件的图片（可以在上方关掉几个筛选条件，或点「重置」）'
       : (lastScannedFolder ? '这个文件夹里没有找到图片（图片在子文件夹里的话，勾上「包含子目录」再点「扫描 / 刷新」）' : '还没有选图库：点左上角「选择图库目录」开始，或者把图片拖进来查看元数据');
+    if (opts.drillRestore && pendingDrillRestore === opts.drillRestore) pendingDrillRestore = null;
     refreshCheckedUI(); return;
   }
   empty.style.display = 'none'; applyGridCols();
@@ -3076,6 +3174,7 @@ function renderGrid(opts) {
       currentPage = Math.max(1, Math.min(totalPages, currentPage));
       drillAnchor = { fallbackRatio: dr.fallbackScrollRatio || 0, fallbackTop: dr.fallbackScrollTop || 0 };
     }
+    if (pendingDrillRestore === dr) pendingDrillRestore = null;
   }
   if (isMasonry()) layoutMasonry();
   keepScrollAfterRender(drillAnchor || anchor);
@@ -3181,12 +3280,14 @@ function gotoPage(n) {
   if (!(n >= 1)) { $('pageInput').value = String(currentPage); return; }
   n = Math.min(total, Math.max(1, Math.floor(n)));
   if (n === currentPage) { $('pageInput').value = String(currentPage); return; }
+  pendingDrillRestore = null;
   cancelNativeDrag('page-change');
   currentPage = n; runQuery(); document.querySelector('.gallery-wrap').scrollTop = 0;
 }
 async function jumpToDate() {
   const d = $('jumpDate').value;
   if (!d) return;
+  pendingDrillRestore = null;
   const res = await runQuery({ jumpDate: d });
   if (!res) return;
   document.querySelector('.gallery-wrap').scrollTop = 0;
@@ -3344,6 +3445,9 @@ const dragInfoCache = new Map();
 let pageDragging = false;
 let nativeDragSeq = 0;
 let activeNativeDrag = null;
+const nativeDragPageSession = (window.crypto && typeof window.crypto.randomUUID === 'function')
+  ? window.crypto.randomUUID()
+  : ('sess_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2));
 function getNativeDragHandlers() {
   if (!window.kokomiDesktop) return { post: null, cancel: null };
   return {
@@ -3356,8 +3460,9 @@ function postNativeDrag(it, source) {
   if (!post || !it || !it.id || it.drop) return false;
   const seq = ++nativeDragSeq;
   const pv = Number.isInteger(lastDataVersion) && lastDataVersion >= 0 ? lastDataVersion : 0;
-  activeNativeDrag = { dragSeq: seq, id: it.id, source: source, pageVersion: pv };
-  post.postMessage({ id: it.id, dragSeq: seq, source: source, pageVersion: pv });
+  const expectedMtime = (it.mtime !== undefined && it.mtime !== null && String(it.mtime).trim() !== '') ? String(it.mtime).trim() : '';
+  activeNativeDrag = { dragSeq: seq, id: it.id, source: source, pageVersion: pv, pageSession: nativeDragPageSession, expectedMtime: expectedMtime };
+  post.postMessage({ id: it.id, dragSeq: seq, source: source, pageVersion: pv, pageSession: nativeDragPageSession, expectedMtime: expectedMtime });
   return true;
 }
 function cancelNativeDrag(reason, opts) {
@@ -3367,7 +3472,7 @@ function cancelNativeDrag(reason, opts) {
   const resetPv = !!(opts && opts.resetPageVersion);
   if (!cancel || (!had && !resetPv)) return;
   const pv = Number.isInteger(lastDataVersion) && lastDataVersion >= 0 ? lastDataVersion : 0;
-  const payload = { dragSeq: had ? had.dragSeq : nativeDragSeq, pageVersion: pv, reason: String(reason || 'cancelled') };
+  const payload = { dragSeq: had ? had.dragSeq : nativeDragSeq, pageVersion: pv, pageSession: nativeDragPageSession, reason: String(reason || 'cancelled') };
   if (resetPv) payload.resetPageVersion = true;
   try { cancel.postMessage(payload); } catch (e) {}
 }
@@ -4404,7 +4509,7 @@ async function exportMetaPng() {
 // ===== QCE 集成：状态 / 开关 / 一键更新 / 设置 =====
 let qceActivePoll = null;
 let qceStatus = null, qceBusy = '', qceJobSeen = null, qceGroups = [], qceGroupChecked = new Set(), qceGroupsApiUp = false, qceGroupsLoaded = false;
-let qceFriends = [], qceFriendChecked = new Set(), qceFriendsLoaded = false, lastUnmatchedAiCount = 0;
+let qceFriends = [], qceFriendChecked = new Set(), qceFriendsLoaded = false, qceModalAccountUin = '', lastUnmatchedAiCount = 0;
 
 function isModalOpen() { return ['qceModal', 'choiceModal', 'healthModal', 'helpModal', 'guideModal'].some(id => $(id).style.display !== 'none'); }
 function closeModal(id) { const m = $(id); if (m) m.style.display = 'none'; }
@@ -4514,7 +4619,7 @@ async function refreshQceStatus() {
   if (!job.running && job.finished_at && job.finished_at !== qceJobSeen) {
     qceJobSeen = job.finished_at;
     document.getElementById('syncHint').textContent = job.message || '';
-    const failed = (job.results || []).filter(r => r.status === 'failed' || r.status === 'error');
+    const failed = (job.results || []).filter(r => r.status === 'failed' || r.status === 'error' || r.status === 'unavailable' || (r.status === 'skipped' && r.error && r.error.indexOf('没有这个') >= 0));
     if (job.phase === 'error') uiAlert('一键更新没有完成', job.message || '');
     else if (job.phase !== 'cancelled' && failed.length) uiAlert('部分群没有导出成功', (job.message || '') + '\n\n' + failed.map(r => `· ${r.name}（${r.code}）：${r.error || r.status}`).join('\n'));
     bgSyncCheck();
@@ -4689,10 +4794,11 @@ async function qceStop() {
 
 async function qceSemiSync() { return qceUpdate('incremental'); }
 
-async function qceUpdate(mode) {
+async function qceUpdate(mode, extraPayload) {
   const st = qceStatus || await api('/api/qce/status');
   if (!st.configured) return openGuide('qce');
-  const payload = mode ? { mode } : {};
+  const payload = Object.assign({}, extraPayload || {});
+  if (mode) payload.mode = mode;
   let res = await api('/api/qce/update', payload);
   if (res.need_confirm === 'close_qq') {
     const opt = await askCloseQq(res.edition, res.plain_qq);
@@ -4762,6 +4868,7 @@ async function openQceSettings() {
   document.getElementById('friendSearch').value = '';
   document.getElementById('qceFriendsWrap').style.display = incFriends ? '' : 'none';
   qceFriends = []; qceFriendChecked = new Set(); qceFriendsLoaded = false;
+  qceModalAccountUin = (st && st.self_uin) || '';
   document.getElementById('grpSearch').value = '';
   renderQceStorageWarn(st);
   document.getElementById('qceModal').style.display = 'flex';
@@ -4826,6 +4933,7 @@ async function loadQceGroups(includeFriends, opts) {
   if (!friendsOnly) {
     qceGroups = r.groups || [];
     qceGroupsApiUp = !!r.api_up;
+    qceModalAccountUin = r.account_uin || r.self_uin || qceModalAccountUin || '';
     qceGroupChecked = new Set(qceGroups.filter(g => g.checked).map(g => g.code));
     qceGroupsLoaded = true;
     const inQce = qceGroups.filter(g => g.in_qce).length;
@@ -4906,6 +5014,7 @@ async function saveQceSettings(opts) {
     auto_control: document.getElementById('qceAutoControl').checked,
     qce_include_friends: document.getElementById('qceIncludeFriends').checked
   };
+  if (qceModalAccountUin) body.account_uin = qceModalAccountUin;
   if (qceGroupsLoaded) body.groups = Array.from(qceGroupChecked);
   if (qceFriendsLoaded) body.friends = Array.from(qceFriendChecked);
   const r = await api('/api/qce/config', body);
@@ -4916,12 +5025,14 @@ async function saveQceSettings(opts) {
   return true;
 }
 async function modalBackfillQce() {
+  const expected = qceModalAccountUin;
   if (!(await saveQceSettings({ silentHint: true }))) return;
-  return qceUpdate('backfill');
+  return qceUpdate('backfill', expected ? { expected_account_uin: expected } : null);
 }
 async function modalRecleanseQce() {
+  const expected = qceModalAccountUin;
   if (!(await saveQceSettings({ silentHint: true }))) return;
-  return qceUpdate('recleanse');
+  return qceUpdate('recleanse', expected ? { expected_account_uin: expected } : null);
 }
 
 // ===== 右上角同步提示：内容变化时显示，10 秒后淡出 =====

@@ -603,21 +603,25 @@ namespace TiefseeFilterApp
                 _qceBatchQqMap = null;
                 batchFiles = _qceBatchFiles;
                 _qceBatchFiles = 0;
-                if (pending != null && pending.Count > 0)
+                try
                 {
-                    int added, changed, totalMap;
-                    MergeAndSaveQqMap(pending, out added, out changed, out totalMap);
-                    if (_qqMapWriteFailed) _qqMapNeedsRebuild = true;
-                    else if (totalMap > 0 || pending.Count == 0) _qqMapNeedsRebuild = false;
-                    int updatedImgs = ApplyQqMapToLoadedRecords();
-                    if (updatedImgs > 0) lock (_stateLock) { _dataVersion++; }
-                    if (added > 0 || changed > 0)
-                        LogInfo(string.Format("QCE 批量汇总写入 qq_map.json（{0} 个分片：新增 {1} 条，改正 {2} 条，总计 {3} 条）", batchFiles, added, changed, totalMap));
+                    if (pending != null && pending.Count > 0)
+                    {
+                        int added, changed, totalMap;
+                        MergeAndSaveQqMap(pending, out added, out changed, out totalMap);
+                        if (_qqMapWriteFailed) _qqMapNeedsRebuild = true;
+                        else if (totalMap > 0 || pending.Count == 0) _qqMapNeedsRebuild = false;
+                        int updatedImgs = ApplyQqMapToLoadedRecords();
+                        if (updatedImgs > 0) lock (_stateLock) { _dataVersion++; }
+                        if (added > 0 || changed > 0)
+                            LogInfo(string.Format("QCE 批量汇总写入 qq_map.json（{0} 个分片：新增 {1} 条，改正 {2} 条，总计 {3} 条）", batchFiles, added, changed, totalMap));
+                    }
                 }
+                finally { ReleaseSourceImportKeys(); }
             }
         }
 
-        private static bool SyncSingleQceFile(string filePath, bool deferQqMapWrite = false)
+        private static bool SyncSingleQceFile(string filePath, bool deferQqMapWrite = false, bool requireValidMessages = false)
         {
             if (string.IsNullOrEmpty(filePath)) return false;
             bool isBundle = Directory.Exists(filePath) && IsQceStreamingBundleDir(filePath);
@@ -644,14 +648,14 @@ namespace TiefseeFilterApp
                     string oldSig;
                     if (TryGetSyncedSignature(syncedState, canon, filePath, out oldSig) && oldSig == sig) return true;
                     var target = new QceImportTarget { RawPath = filePath, CanonicalPath = canon, Signature = sig, IsBundle = isBundle };
-                    var res = ImportQceFilesLocked(new List<QceImportTarget> { target }, syncedState, false, false, deferQqMapWrite || _qceBatchDepth > 0);
+                    var res = ImportQceFilesLocked(new List<QceImportTarget> { target }, syncedState, false, false, deferQqMapWrite || _qceBatchDepth > 0, requireValidMessages);
                     return GetBodyBool(res, "ok", false) && GetBodyInt(res, "not_marked", 0) == 0;
                 }
                 catch (Exception ex) { LogQceFileError("即时同步 QCE 导出失败", filePath, ex); return false; }
             }
         }
 
-        private static Dictionary<string, object> ImportQceFilesLocked(List<QceImportTarget> toImport, Dictionary<string, string> syncedState, bool reparseAll, bool markVersions, bool deferQqMapWrite = false)
+        private static Dictionary<string, object> ImportQceFilesLocked(List<QceImportTarget> toImport, Dictionary<string, string> syncedState, bool reparseAll, bool markVersions, bool deferQqMapWrite = false, bool requireValidMessages = false)
         {
             var parseWatch = Stopwatch.StartNew();
             var extracted = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -664,7 +668,10 @@ namespace TiefseeFilterApp
                 {
                     try
                     {
+                        _lastCommittedValidMessages = 0;
                         ParseAnyQqExportTarget(target.CanonicalPath, target.IsBundle, extracted);
+                        if (requireValidMessages && _lastCommittedValidMessages <= 0)
+                            throw new InvalidDataException("导出文件中未包含任何有效消息（valid_messages=0）");
                         RecordSyncFile(target.CanonicalPath, 0, 0, null, true); // JSON 导出已在来源档案提交时记下了条数，这里只补 html / txt 等
                         // 来源档案有没写进磁盘的行（文件被占用等）：先不标记为已同步，下次启动还会重新导入这份（审查 D8）
                         if (SourcePendingRowCount() == 0) syncedState[target.CanonicalPath] = target.Signature;
@@ -680,7 +687,7 @@ namespace TiefseeFilterApp
                     }
                 }
             }
-            finally { ReleaseSourceImportKeys(); }
+            finally { if (_qceBatchDepth <= 0) ReleaseSourceImportKeys(); }
             if (notMarked > 0) LogWarn("来源档案写入失败，" + notMarked + " 个导出文件暂不标记为已同步，之后会自动补写 / 重新导入");
             if (markVersions)
             {
@@ -734,13 +741,14 @@ namespace TiefseeFilterApp
             return res;
         }
 
-        private static bool StageSingleQceFileForRecleanse(string filePath, RecleanseStaging staging)
+        private static bool StageSingleQceFileForRecleanse(string filePath, RecleanseStaging staging, bool requireValidMessages = false)
         {
             if (string.IsNullOrEmpty(filePath) || staging == null) return false;
             bool isBundle = Directory.Exists(filePath) && IsQceStreamingBundleDir(filePath);
             if (!isBundle && !File.Exists(filePath)) return false;
             try
             {
+                int beforeValid = staging.ValidMessages;
                 string canon = ResolveQceCanonicalPath(filePath);
                 if (isBundle)
                     ParseQqBundleExport(canon, null, staging);
@@ -750,6 +758,11 @@ namespace TiefseeFilterApp
                     if (ext == ".json") ParseQqJsonExport(canon, null, staging);
                     else if (ext == ".jsonl") ParseQqJsonlExport(canon, null, staging);
                     else return false;
+                }
+                if (requireValidMessages && staging.ValidMessages <= beforeValid)
+                {
+                    LogWarn("重洗暂存解析 QCE 导出无有效消息：" + QceLogFile(filePath));
+                    return false;
                 }
                 return true;
             }
@@ -935,7 +948,7 @@ namespace TiefseeFilterApp
                         }
                     }
                 }
-                finally { ReleaseSourceImportKeys(); }
+                finally { if (_qceBatchDepth <= 0) ReleaseSourceImportKeys(); }
                 FlushDirectoriesIfDirty(true);
                 if (failed > 0)
                     return new Dictionary<string, object> { { "ok", false }, { "error", "解析失败：" + firstError }, { "files", succeeded }, { "failed", failed } };
