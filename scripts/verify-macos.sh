@@ -3,6 +3,7 @@ set -euo pipefail
 
 project_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$project_dir"
+export KOKOMI_CODESIGN_IDENTITY="${KOKOMI_CODESIGN_IDENTITY:--}"
 python3 -c 'import PIL' || { echo "Install Pillow in the Python environment used for verification." >&2; exit 1; }
 
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/kokomi-verification.XXXXXX")"

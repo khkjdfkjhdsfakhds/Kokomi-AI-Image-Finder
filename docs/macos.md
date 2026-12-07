@@ -41,6 +41,8 @@ Apple Silicon Mac，macOS 14 Sonoma 或更新版本。[.NET 10 系统支持说�
 
 应用包位于 `dist/Kokomi-AI-Image-Finder.app`。构建脚本检查内联 JavaScript、锁定依赖、生成图标并进行本地签名。包内附带后端运行时和依赖许可。发布检查只查看本 fork 的 Releases。自动检查可以在网页「快捷键说明」的更新区关闭。[macOS fork Releases](https://github.com/khkjdfkjhdsfakhds/Kokomi-AI-Image-Finder/releases)
 
+构建脚本默认使用临时签名（`-`）。若希望多次重编更新后保留 macOS 的「完全磁盘访问权限」而无需每次重授，可通过环境变量传入本机已有签名证书（`KOKOMI_CODESIGN_IDENTITY="<证书 SHA-1 或名称>" ./scripts/build-macos.sh`），或在已被 Git 忽略的 `.codex-local/codesign-identity` 中写入证书 SHA-1；传入 `KOKOMI_CODESIGN_IDENTITY=-` 可强制改回临时签名。
+
 验收还需要 Python 的 Pillow。可在独立虚拟环境中安装。运行：
 
 ```sh

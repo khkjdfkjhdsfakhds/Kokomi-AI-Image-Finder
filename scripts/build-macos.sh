@@ -83,12 +83,23 @@ pathlib.Path(path).write_bytes(plistlib.dumps({
     "NSHighResolutionCapable": True
 }))
 PY
+codesign_identity="${KOKOMI_CODESIGN_IDENTITY:-}"
+if [[ -z "$codesign_identity" && -f "$project_dir/.codex-local/codesign-identity" ]]; then
+    codesign_identity="$(awk 'NF && $1 !~ /^#/ { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); print; exit }' "$project_dir/.codex-local/codesign-identity" | tr -d '\r\n')"
+fi
+if [[ -z "$codesign_identity" ]]; then
+    codesign_identity="-"
+fi
+
 while IFS= read -r -d '' binary; do
-    codesign --force --sign - --timestamp=none "$binary"
+    codesign --force --sign "$codesign_identity" --timestamp=none "$binary"
 done < <(find "$backend" -maxdepth 1 -type f -name '*.dylib' -print0)
-codesign --force --sign - --timestamp=none "$backend/Kokomi.Backend"
-codesign --force --sign - --timestamp=none "$backend/Kokomi.DesktopBridge"
-codesign --force --sign - --timestamp=none "$app"
+if [[ -f "$backend/createdump" ]]; then
+    codesign --force --sign "$codesign_identity" --timestamp=none "$backend/createdump"
+fi
+codesign --force --sign "$codesign_identity" --timestamp=none "$backend/Kokomi.Backend"
+codesign --force --sign "$codesign_identity" --timestamp=none "$backend/Kokomi.DesktopBridge"
+codesign --force --sign "$codesign_identity" --timestamp=none "$app"
 codesign --verify --deep --strict "$app"
 if [[ -e "$destination" ]]; then
     existing_id="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$destination/Contents/Info.plist")"
@@ -98,4 +109,8 @@ if [[ -e "$destination" ]]; then
     mv "$destination" "$stage/previous.app"
 fi
 mv "$app" "$destination"
-echo "Built and verified Apple Silicon app at $destination"
+sign_mode="ad-hoc"
+if [[ "$codesign_identity" != "-" ]]; then
+    sign_mode="configured certificate"
+fi
+echo "Built and verified Apple Silicon app ($sign_mode) at $destination"
