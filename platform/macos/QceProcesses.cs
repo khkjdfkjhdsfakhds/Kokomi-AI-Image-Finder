@@ -193,7 +193,7 @@ internal static partial class Program
             catch (UnauthorizedAccessException) { }
         }
         MacProcess launchSnapshot;
-        lock (MacQceControlLock) { launchSnapshot = _macQceLauncher; }
+        lock (MacLauncherLock) { launchSnapshot = _macQceLauncher; }
         if (launchSnapshot is { } launch)
         {
             var launcher = InspectMacProcess(launch.Pid);
@@ -232,7 +232,7 @@ internal static partial class Program
     {
         MacProcess launcher;
         string launchDir;
-        lock (MacQceControlLock)
+        lock (MacLauncherLock)
         {
             launcher = _macQceLauncher;
             launchDir = _macQceLaunchDir;
@@ -270,7 +270,7 @@ internal static partial class Program
     {
         MacProcess launcher;
         string launchDir;
-        lock (MacQceControlLock)
+        lock (MacLauncherLock)
         {
             launcher = _macQceLauncher;
             launchDir = _macQceLaunchDir;
@@ -438,11 +438,12 @@ internal static partial class Program
                 start.Environment["QCE_NO_AUTO_OPEN"] = "1";
                 var process = new Process { StartInfo = start, EnableRaisingEvents = true };
                 process.Start();
-                _macQceLaunchDir = info.Dir;
-                _macQceLauncher = InspectMacProcess(process.Id);
+                var inspectedLauncher = InspectMacProcess(process.Id);
                 int seq;
                 lock (MacLauncherLock)
                 {
+                    _macQceLaunchDir = info.Dir;
+                    _macQceLauncher = inspectedLauncher;
                     seq = ++_macLauncherSeq;
                     _macLauncherExited = false;
                     _macLauncherExitCode = 0;
@@ -616,6 +617,8 @@ internal static partial class Program
             _macQqToRestore = "";
             lock (MacLauncherLock)
             {
+                _macQceLauncher = null;
+                _macQceLaunchDir = "";
                 _macLauncherNeedQr = false;
                 _macLauncherQrPath = "";
                 _macLauncherQrUrl = "";
