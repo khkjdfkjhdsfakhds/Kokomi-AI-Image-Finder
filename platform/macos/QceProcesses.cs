@@ -192,7 +192,9 @@ internal static partial class Program
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
         }
-        if (_macQceLauncher is { } launch)
+        MacProcess launchSnapshot;
+        lock (MacQceControlLock) { launchSnapshot = _macQceLauncher; }
+        if (launchSnapshot is { } launch)
         {
             var launcher = InspectMacProcess(launch.Pid);
             if (launch.SameInstance(launcher))
@@ -227,20 +229,30 @@ internal static partial class Program
         => dir.Length > 0 && Within(path, dir) && Path.GetFileName(path) == "qce-server";
 
     private static bool IsMacQceLauncher(MacProcess proc, string dir)
-        => _macQceLauncher is { } launcher && _macQceLaunchDir == dir && launcher.SameInstance(proc) &&
+    {
+        MacProcess launcher;
+        string launchDir;
+        lock (MacQceControlLock)
+        {
+            launcher = _macQceLauncher;
+            launchDir = _macQceLaunchDir;
+        }
+        return launcher != null && launchDir == dir && launcher.SameInstance(proc) &&
             (proc.Executable == launcher.Executable || IsQceRuntime(proc.Executable, dir) ||
              proc.Executable is "/bin/sh" or "/bin/bash" or "/bin/zsh");
+    }
 
-    private static HashSet<int> CollectLauncherDescendantPids(List<MacProcess> snapshot, string dir)
+    private static HashSet<int> CollectDescendantPids(List<MacProcess> snapshot, IEnumerable<MacProcess> roots)
     {
         var result = new HashSet<int>();
-        if (!(_macQceLauncher is { } launcher) || _macQceLaunchDir != dir) return result;
-        var rootProc = snapshot.FirstOrDefault(p => launcher.SameInstance(p));
-        if (rootProc == null) return result;
+        if (snapshot == null || roots == null) return result;
         var byParent = snapshot.GroupBy(p => p.Parent).ToDictionary(g => g.Key, g => g.ToList());
         var queue = new Queue<MacProcess>();
-        queue.Enqueue(rootProc);
-        result.Add(rootProc.Pid);
+        foreach (var rootProc in roots)
+        {
+            if (rootProc != null && result.Add(rootProc.Pid))
+                queue.Enqueue(rootProc);
+        }
         while (queue.Count > 0 && result.Count < 256)
         {
             var cur = queue.Dequeue();
@@ -254,21 +266,53 @@ internal static partial class Program
         return result;
     }
 
-    private static bool IsQceNodeProcess(MacProcess proc, string dir, HashSet<int> launcherDescendants)
+    private static HashSet<int> CollectLauncherDescendantPids(List<MacProcess> snapshot, string dir)
+    {
+        MacProcess launcher;
+        string launchDir;
+        lock (MacQceControlLock)
+        {
+            launcher = _macQceLauncher;
+            launchDir = _macQceLaunchDir;
+        }
+        if (launcher == null || launchDir != dir) return new HashSet<int>();
+        var rootProc = snapshot.FirstOrDefault(p => launcher.SameInstance(p));
+        return rootProc == null ? new HashSet<int>() : CollectDescendantPids(snapshot, new[] { rootProc });
+    }
+
+    private static bool IsPreRuntimeZombieNode(MacProcess proc, string dir, List<MacProcess> activeRoots)
+    {
+        if (proc == null || activeRoots == null || activeRoots.Count == 0) return false;
+        if (!string.Equals(Path.GetFileName(proc.Executable), "node", StringComparison.OrdinalIgnoreCase)) return false;
+        if (!Within(proc.Executable, dir) && !IsMacProcessScopedToDir(proc, dir)) return false;
+        foreach (var r in activeRoots)
+        {
+            if ((proc.Seconds, proc.Microseconds).CompareTo((r.Seconds, r.Microseconds)) < 0)
+                return true;
+        }
+        return false;
+    }
+
+    private static bool IsQceNodeProcess(MacProcess proc, string dir, HashSet<int> activeDescendants, List<MacProcess> activeRoots)
     {
         if (proc == null || string.IsNullOrEmpty(dir)) return false;
         string name = Path.GetFileName(proc.Executable);
         if (!string.Equals(name, "node", StringComparison.OrdinalIgnoreCase)) return false;
-        return Within(proc.Executable, dir) || IsMacProcessScopedToDir(proc, dir) || launcherDescendants.Contains(proc.Pid);
+        if (activeDescendants != null && activeDescendants.Contains(proc.Pid)) return true;
+        if (!Within(proc.Executable, dir) && !IsMacProcessScopedToDir(proc, dir)) return false;
+        return !IsPreRuntimeZombieNode(proc, dir, activeRoots);
     }
 
     private static List<MacProcess> MacQceProcesses(QceInfo info, List<MacProcess> snapshot)
     {
-        var descendants = CollectLauncherDescendantPids(snapshot, info.Dir);
+        var activeRoots = snapshot.Where(p => IsMacQceLauncher(p, info.Dir) || IsQceRuntime(p.Executable, info.Dir)).ToList();
+        var activeDescendants = CollectDescendantPids(snapshot, activeRoots);
+        foreach (int lpid in CollectLauncherDescendantPids(snapshot, info.Dir))
+            activeDescendants.Add(lpid);
         return snapshot.Where(p => IsMacQceLauncher(p, info.Dir) ||
             IsQceRuntime(p.Executable, info.Dir) ||
             IsQceServer(p.Executable, info.Dir) ||
-            IsQceNodeProcess(p, info.Dir, descendants)).ToList();
+            IsQceNodeProcess(p, info.Dir, activeDescendants, activeRoots)).ToList();
     }
 
     private static List<MacProcess> MacPlainQqProcesses(QceInfo info, List<MacProcess> snapshot)
@@ -287,7 +331,9 @@ internal static partial class Program
     {
         var result = new QqProcState();
         if (_devMode && MacQcePort == 0) return result;
-        var info = DetectQce(_config.qce_dir);
+        string qceDir;
+        lock (_configLock) { qceDir = _config.qce_dir ?? ""; }
+        var info = DetectQce(qceDir);
         if (info.QqPath.Length == 0) info.QqPath = ResolveMacQqPath("");
         var snapshot = MacQceProcessSnapshot();
         result.Plain.AddRange(MacPlainQqProcesses(info, snapshot).Select(p => p.Pid));
@@ -343,7 +389,9 @@ internal static partial class Program
         {
             if (!QceAutoControlOn || MacQcePort == 0)
                 return new() { { "error", "当前未启用 QCE 自动开关。" } };
-            var info = DetectQce(_config.qce_dir);
+            string qceDir;
+            lock (_configLock) { qceDir = _config.qce_dir ?? ""; }
+            var info = DetectQce(qceDir);
             if (info.Edition != "macos")
                 return new() { { "error", "请选择包含 launcher-user.sh 的 macOS QCE 文件夹。" } };
 
@@ -540,8 +588,11 @@ internal static partial class Program
         {
             if ((!QceAutoControlOn && !jobOwned) || MacQcePort == 0)
                 return new() { { "error", "当前未启用 QCE 自动开关。" } };
-            var info = DetectQce(_config.qce_dir);
-            var targets = MacQceProcesses(info, MacQceProcessSnapshot());
+            string qceDir;
+            lock (_configLock) { qceDir = _config.qce_dir ?? ""; }
+            var info = DetectQce(qceDir);
+            var initialSnapshot = MacQceProcessSnapshot();
+            var targets = MacQceProcesses(info, initialSnapshot);
             if (targets.Count == 0)
             {
                 if (IsQcePortOpen(200))
@@ -551,9 +602,14 @@ internal static partial class Program
                 return new() { { "ok", true }, { "reopened", reopened },
                     { "msg", reopened ? "QCE 已退出，并重新打开普通 QQ。" : "QCE 没有在运行。" } };
             }
+            var targetPids = new HashSet<int>(targets.Select(t => t.Pid));
+            var initialRuntimeRoots = initialSnapshot.Where(p => IsMacQceLauncher(p, info.Dir) || IsQceRuntime(p.Executable, info.Dir)).ToList();
             bool terminated = TerminateMacProcesses(targets);
             for (int attempt = 0; terminated && attempt < 12 && IsQcePortOpen(100); attempt++) Thread.Sleep(100);
-            if (!terminated || MacQceProcesses(info, MacQceProcessSnapshot()).Count > 0 || IsQcePortOpen(200))
+            var survivors = MacQceProcesses(info, MacQceProcessSnapshot())
+                .Where(p => targetPids.Contains(p.Pid) || !IsPreRuntimeZombieNode(p, info.Dir, initialRuntimeRoots))
+                .ToList();
+            if (!terminated || survivors.Count > 0 || IsQcePortOpen(200))
                 return new() { { "error", "QCE 进程或端口仍在使用。请按 QCE 的说明检查并退出。" } };
             if (reopenQq && !TryRestoreMacQq(_macQqToRestore.Length > 0 ? _macQqToRestore : info.QqPath))
                 return new() { { "ok", true }, { "reopened", false }, { "msg", "已关闭 QCE，请手动重新打开普通 QQ。" } };

@@ -35,6 +35,17 @@ internal static partial class Program
         return DefaultBridgePageSize;
     }
 
+    private static int GetMacBridgeMaxCongestionRounds()
+    {
+        if (_devMode && MacQceTestRoot().Length > 0 &&
+            int.TryParse(Environment.GetEnvironmentVariable("KOKOMI_QCE_BRIDGE_MAX_CONGESTION_ROUNDS"), out int custom) &&
+            custom is >= 2 and <= BridgeMaxCongestionRounds)
+        {
+            return custom;
+        }
+        return BridgeMaxCongestionRounds;
+    }
+
     private static bool IsValidBridgePortCandidate(int port)
     {
         if (port < 1024 || port > 65535) return false;
@@ -648,6 +659,56 @@ internal static partial class Program
         return count == 1 ? singleFallback : null;
     }
 
+    private static bool TryExtractBridgeElementMedia(
+        JsonElement el,
+        out string md5,
+        out long fileSize,
+        out string fileExt,
+        out bool matched)
+    {
+        md5 = "";
+        fileSize = 0;
+        fileExt = "";
+        matched = false;
+
+        if (el.TryGetProperty("picElement", out var picEl) && picEl.ValueKind == JsonValueKind.Object)
+        {
+            matched = true;
+            md5 = ResolveImageMd5(
+                GetJsonPropStr(picEl, "fileName", "filename", "name"), "",
+                GetJsonPropStr(picEl, "md5HexStr", "originImageMd5", "md5"),
+                GetJsonPropStr(picEl, "fileSize", "file_size", "size"),
+                false, out _, out _);
+            return md5.Length == 32;
+        }
+        if (el.TryGetProperty("fileElement", out var fileEl) && fileEl.ValueKind == JsonValueKind.Object)
+        {
+            matched = true;
+            md5 = ResolveImageMd5(
+                GetJsonPropStr(fileEl, "fileName", "filename", "name"),
+                GetJsonPropStr(fileEl, "mimeType", "mime"),
+                GetJsonPropStr(fileEl, "fileMd5", "md5", "file_md5"),
+                GetJsonPropStr(fileEl, "fileSize", "file_size", "size"),
+                true, out fileSize, out fileExt);
+            return md5.Length == 32;
+        }
+        string type = GetJsonPropStr(el, "type");
+        if (type.Equals("image", StringComparison.OrdinalIgnoreCase) || type.Equals("file", StringComparison.OrdinalIgnoreCase))
+        {
+            matched = true;
+            bool isFile = type.Equals("file", StringComparison.OrdinalIgnoreCase);
+            var dataEl = el.TryGetProperty("data", out var pd) && pd.ValueKind == JsonValueKind.Object ? pd : el;
+            md5 = ResolveImageMd5(
+                GetJsonPropStr(dataEl, "filename", "fileName", "name"),
+                GetJsonPropStr(dataEl, "mimeType", "mime"),
+                GetJsonPropStr(dataEl, "md5", "fileMd5", "file_md5"),
+                GetJsonPropStr(dataEl, "fileSize", "file_size", "size"),
+                isFile, out fileSize, out fileExt);
+            return md5.Length == 32;
+        }
+        return false;
+    }
+
     private static void ExtractRawNtqqMessageToSourceImport(
         SourceImport ctx,
         QceTarget target,
@@ -702,28 +763,11 @@ internal static partial class Program
                     ? "e" + idx.ToString(CultureInfo.InvariantCulture)
                     : parentElemPath + "/e" + idx.ToString(CultureInfo.InvariantCulture);
 
-                // 1) Raw NTQQ picElement
-                if (el.TryGetProperty("picElement", out var picEl) && picEl.ValueKind == JsonValueKind.Object)
+                // 1) Raw NTQQ picElement / 2) Raw NTQQ fileElement
+                if (el.TryGetProperty("picElement", out _) || el.TryGetProperty("fileElement", out _))
                 {
-                    string fileName = GetJsonPropStr(picEl, "fileName", "filename", "name");
-                    string rawMd5 = GetJsonPropStr(picEl, "md5HexStr", "originImageMd5", "md5");
-                    string fileSizeRaw = GetJsonPropStr(picEl, "fileSize", "file_size", "size");
-                    string md5 = ResolveImageMd5(fileName, "", rawMd5, fileSizeRaw, false, out _, out _);
-                    if (md5.Length == 32)
-                        AddSighting(ctx, md5, uin, t, forwarder > 0 ? 'f' : 'd', forwarder, msgId, 0, "", selfUin, elemPath);
-                    continue;
-                }
-
-                // 2) Raw NTQQ fileElement
-                if (el.TryGetProperty("fileElement", out var fileEl) && fileEl.ValueKind == JsonValueKind.Object)
-                {
-                    string fileName = GetJsonPropStr(fileEl, "fileName", "filename", "name");
-                    string mime = GetJsonPropStr(fileEl, "mimeType", "mime");
-                    string rawMd5 = GetJsonPropStr(fileEl, "fileMd5", "md5", "file_md5");
-                    string fileSizeRaw = GetJsonPropStr(fileEl, "fileSize", "file_size", "size");
-                    string md5 = ResolveImageMd5(fileName, mime, rawMd5, fileSizeRaw, true, out long fsize, out string fext);
-                    if (md5.Length == 32)
-                        AddSighting(ctx, md5, uin, t, forwarder > 0 ? 'f' : 'd', forwarder, msgId, fsize, fext, selfUin, elemPath);
+                    if (TryExtractBridgeElementMedia(el, out string elMd5, out long elSize, out string elExt, out _))
+                        AddSighting(ctx, elMd5, uin, t, forwarder > 0 ? 'f' : 'd', forwarder, msgId, elSize, elExt, selfUin, elemPath);
                     continue;
                 }
 
@@ -756,45 +800,8 @@ internal static partial class Program
                                 {
                                     pIdx++;
                                     if (pe.ValueKind != JsonValueKind.Object) continue;
-                                    string pePath = elemPath + "/p" + pIdx.ToString(CultureInfo.InvariantCulture);
-                                    if (pe.TryGetProperty("picElement", out var qPic) && qPic.ValueKind == JsonValueKind.Object)
-                                    {
-                                        string qMd5 = ResolveImageMd5(
-                                            GetJsonPropStr(qPic, "fileName", "filename", "name"), "",
-                                            GetJsonPropStr(qPic, "md5HexStr", "originImageMd5", "md5"),
-                                            GetJsonPropStr(qPic, "fileSize", "file_size", "size"),
-                                            false, out _, out _);
-                                        if (qMd5.Length == 32)
-                                            AddSighting(ctx, qMd5, orig, origTime, 'q', uin, msgId, 0, "", selfUin, pePath);
-                                    }
-                                    else if (pe.TryGetProperty("fileElement", out var qFile) && qFile.ValueKind == JsonValueKind.Object)
-                                    {
-                                        string qMd5 = ResolveImageMd5(
-                                            GetJsonPropStr(qFile, "fileName", "filename", "name"),
-                                            GetJsonPropStr(qFile, "mimeType", "mime"),
-                                            GetJsonPropStr(qFile, "fileMd5", "md5", "file_md5"),
-                                            GetJsonPropStr(qFile, "fileSize", "file_size", "size"),
-                                            true, out long qSize, out string qExt);
-                                        if (qMd5.Length == 32)
-                                            AddSighting(ctx, qMd5, orig, origTime, 'q', uin, msgId, qSize, qExt, selfUin, pePath);
-                                    }
-                                    else if (pe.TryGetProperty("type", out var ptEl))
-                                    {
-                                        string pt = ExtractJsonStringOrNumber(ptEl);
-                                        var peData = pe.TryGetProperty("data", out var pdEl) && pdEl.ValueKind == JsonValueKind.Object ? pdEl : pe;
-                                        bool isPeFile = pt.Equals("file", StringComparison.OrdinalIgnoreCase);
-                                        if (isPeFile || pt.Equals("image", StringComparison.OrdinalIgnoreCase))
-                                        {
-                                            string qMd5 = ResolveImageMd5(
-                                                GetJsonPropStr(peData, "filename", "fileName", "name"),
-                                                GetJsonPropStr(peData, "mimeType", "mime"),
-                                                GetJsonPropStr(peData, "md5", "fileMd5", "file_md5"),
-                                                GetJsonPropStr(peData, "fileSize", "file_size", "size"),
-                                                isPeFile, out long qSize, out string qExt);
-                                            if (qMd5.Length == 32)
-                                                AddSighting(ctx, qMd5, orig, origTime, 'q', uin, msgId, qSize, qExt, selfUin, pePath);
-                                        }
-                                    }
+                                    if (TryExtractBridgeElementMedia(pe, out string qMd5, out long qSize, out string qExt, out _))
+                                        AddSighting(ctx, qMd5, orig, origTime, 'q', uin, msgId, qSize, qExt, selfUin, elemPath + "/p" + pIdx.ToString(CultureInfo.InvariantCulture));
                                 }
                             }
                         }
@@ -814,21 +821,35 @@ internal static partial class Program
                                 bridgePort, ref multiMsgMethod,
                                 "MsgService.getMultiMsg", "MsgApi.getMultiMsg",
                                 new object[] { peerObj, rootMsgId, rawId }, 2500);
-                            if (TryUnwrapBridgeMsgQueryResult(fwdResp, out _, out _, out var innerMsgs) && innerMsgs.Count > 0)
+                            if (TryUnwrapBridgeMsgQueryResult(fwdResp, out int fwdErrCode, out string fwdErrMsg, out var innerMsgs))
                             {
-                                long fwd = forwarder > 0 ? forwarder : uin;
-                                for (int j = 0; j < innerMsgs.Count; j++)
+                                if (innerMsgs.Count > 0)
                                 {
-                                    ExtractRawNtqqMessageToSourceImport(
-                                        ctx, target, bridgePort, peerObj, innerMsgs[j], fwd,
-                                        rootMsgId, msgId, depth + 1,
-                                        elemPath + "/m" + j.ToString(CultureInfo.InvariantCulture),
-                                        selfUinStr, ref multiMsgMethod);
+                                    long fwd = forwarder > 0 ? forwarder : uin;
+                                    for (int j = 0; j < innerMsgs.Count; j++)
+                                    {
+                                        ExtractRawNtqqMessageToSourceImport(
+                                            ctx, target, bridgePort, peerObj, innerMsgs[j], fwd,
+                                            rootMsgId, msgId, depth + 1,
+                                            elemPath + "/m" + j.ToString(CultureInfo.InvariantCulture),
+                                            selfUinStr, ref multiMsgMethod);
+                                    }
                                 }
+                            }
+                            else if (IsQceRetryLimitError(fwdErrMsg) || fwdErrCode == 2004007)
+                            {
+                                throw new BridgeDropException("合并转发展开触发桥接限流（" + fwdErrMsg + "）");
+                            }
+                            else
+                            {
+                                LogWarn("跳过无法展开的合并转发子消息（" + fwdErrCode + "）：" + fwdErrMsg);
                             }
                         }
                         catch (Exception ex)
                         {
+                            if (ex is BridgeDropException) throw;
+                            if (ex is IOException || ex is WebException || ex is JsonException || ex is InvalidDataException)
+                                throw new BridgeDropException("合并转发展开桥接中断：" + ex.Message);
                             LogWarn("跳过无法展开的合并转发子消息：" + ex.GetType().Name);
                         }
                     }
@@ -852,15 +873,7 @@ internal static partial class Program
                         {
                             j++;
                             if (pe.ValueKind != JsonValueKind.Object) continue;
-                            var peData = pe.TryGetProperty("data", out var pd) && pd.ValueKind == JsonValueKind.Object ? pd : pe;
-                            bool isPeFile = GetJsonPropStr(pe, "type").Equals("file", StringComparison.OrdinalIgnoreCase);
-                            string md5 = ResolveImageMd5(
-                                GetJsonPropStr(peData, "filename", "fileName", "name"),
-                                GetJsonPropStr(peData, "mimeType", "mime"),
-                                GetJsonPropStr(peData, "md5", "fileMd5", "file_md5"),
-                                GetJsonPropStr(peData, "fileSize", "file_size", "size"),
-                                isPeFile, out long psize, out string pext);
-                            if (md5.Length == 32)
+                            if (TryExtractBridgeElementMedia(pe, out string md5, out long psize, out string pext, out _))
                                 AddSighting(ctx, md5, orig, origTime, 'q', uin, msgId, psize, pext, selfUin, elemPath + "/p" + j.ToString(CultureInfo.InvariantCulture));
                         }
                     }
@@ -884,14 +897,7 @@ internal static partial class Program
                 }
                 else if (type.Equals("image", StringComparison.OrdinalIgnoreCase) || type.Equals("file", StringComparison.OrdinalIgnoreCase))
                 {
-                    bool isFile = type.Equals("file", StringComparison.OrdinalIgnoreCase);
-                    string md5 = ResolveImageMd5(
-                        GetJsonPropStr(dataEl, "filename", "fileName", "name"),
-                        GetJsonPropStr(dataEl, "mimeType", "mime"),
-                        GetJsonPropStr(dataEl, "md5", "fileMd5", "file_md5"),
-                        GetJsonPropStr(dataEl, "fileSize", "file_size", "size"),
-                        isFile, out long fsize, out string fext);
-                    if (md5.Length == 32)
+                    if (TryExtractBridgeElementMedia(el, out string md5, out long fsize, out string fext, out _))
                         AddSighting(ctx, md5, uin, t, forwarder > 0 ? 'f' : 'd', forwarder, msgId, fsize, fext, selfUin, elemPath);
                 }
             }
@@ -1058,6 +1064,40 @@ internal static partial class Program
         throw new BridgeDropException("桥接查询重试超限");
     }
 
+    private sealed class BridgePullSession
+    {
+        public QceJob Job;
+        public QceTarget Target;
+        public int BridgePort;
+        public Dictionary<string, object> PeerObj;
+        public QceExportStateData State;
+        public ChunkRunProgress Cp;
+        public long RangeStart;
+        public long RangeEnd;
+        public int PageSize;
+        public RecleanseStaging RecleanseStaging;
+        public readonly HashSet<string> SeenMsgIds = new HashSet<string>(StringComparer.Ordinal);
+        public string LatestMethod = "";
+        public string SeqMethod = "";
+        public string HistoryMethod = "";
+        public string MultiMsgMethod = "";
+        public long CoveredHighBoundary;
+        public long OldestCommittedTime;
+        public string OldestSeenMsgId = "";
+    }
+
+    private struct BridgePageStats
+    {
+        public long MinSeq;
+        public long MaxSeq;
+        public long MinTime;
+        public long MaxTime;
+        public string OldestMsgId;
+        public int RawCount;
+        public int NewCount;
+        public bool StoppedAtWatermark;
+    }
+
     private static bool TryRunMacQceBridgeWindow(
         QceJob job,
         QceTarget target,
@@ -1077,21 +1117,25 @@ internal static partial class Program
             return false;
         }
 
-        int pageSize = GetMacBridgePageSize();
-        var peerObj = new Dictionary<string, object>
+        var session = new BridgePullSession
         {
-            { "chatType", target.IsFriend ? 1 : 2 },
-            { "peerUid", target.PeerUid },
-            { "guildId", "" }
+            Job = job,
+            Target = target,
+            BridgePort = bridgePort,
+            PeerObj = new Dictionary<string, object>
+            {
+                { "chatType", target.IsFriend ? 1 : 2 },
+                { "peerUid", target.PeerUid },
+                { "guildId", "" }
+            },
+            State = state,
+            Cp = cp,
+            RangeStart = rangeStart,
+            RangeEnd = rangeEnd,
+            PageSize = GetMacBridgePageSize(),
+            RecleanseStaging = recleanseStaging,
+            CoveredHighBoundary = rangeEnd
         };
-
-        string latestMethod = "";
-        string seqMethod = "";
-        string historyMethod = "";
-        string multiMsgMethod = "";
-        var seenMsgIds = new HashSet<string>(StringComparer.Ordinal);
-        long coveredHighBoundary = rangeEnd;
-        long oldestCommittedTime = 0;
 
         try
         {
@@ -1099,8 +1143,6 @@ internal static partial class Program
             long nextAnchorSeq = 0;
             string nextAnchorMsgId = "";
             long lastQueriedSeq = long.MaxValue;
-            string oldestSeenMsgId = "";
-            long watermarkSeq = cp.LatestSeq;
 
             // Backfill optimization: if resuming strictly older than existing earliest_seq, start right at earliest_seq
             bool startFromEarliestSeq = !target.IsFriend && rangeStart < cp.EarliestDone && cp.EarliestSeq > 0 && rangeEnd <= cp.EarliestDone + 5;
@@ -1111,9 +1153,9 @@ internal static partial class Program
             else
             {
                 using var firstResp = InvokeBridgeWithRetry(
-                    bridgePort, ref latestMethod,
+                    session.BridgePort, ref session.LatestMethod,
                     "MsgService.getAioFirstViewLatestMsgs", "MsgApi.getAioFirstViewLatestMsgs",
-                    new object[] { peerObj, pageSize }, 15000, job,
+                    new object[] { session.PeerObj, session.PageSize }, 15000, job,
                     out int fCode, out string fErr, out var firstMsgs);
                 if (job.Cancel) return true;
                 if (firstResp == null && fCode == 2004000)
@@ -1127,48 +1169,42 @@ internal static partial class Program
                     return true;
                 }
                 hasFirstBatch = true;
-                ProcessBridgePage(
-                    job, target, bridgePort, peerObj, state, cp, rangeStart, rangeEnd,
-                    coveredHighBoundary, firstMsgs, pageSize, seenMsgIds, recleanseStaging,
-                    ref oldestCommittedTime, ref coveredHighBoundary, ref multiMsgMethod,
-                    out long pageMinSeq, out long pageMaxSeq, out long pageMinTime, out long pageMaxTime,
-                    out string pageOldestMsgId, out int rawCount, out int newCount, out bool stoppedAtWatermark);
+                ProcessBridgePage(session, firstMsgs, out var firstStats);
 
                 if (job.Cancel || cp.HadFailure) return true;
-                if (!string.IsNullOrEmpty(pageOldestMsgId)) oldestSeenMsgId = pageOldestMsgId;
-                if (stoppedAtWatermark) return true;
+                if (!string.IsNullOrEmpty(firstStats.OldestMsgId)) session.OldestSeenMsgId = firstStats.OldestMsgId;
+                if (firstStats.StoppedAtWatermark) return true;
 
                 if (!target.IsFriend)
                 {
-                    if (pageMinSeq <= 0)
+                    if (firstStats.MinSeq <= 0)
                     {
-                        nextAnchorMsgId = oldestSeenMsgId;
+                        nextAnchorMsgId = session.OldestSeenMsgId;
                     }
-                    else if (rawCount >= pageSize && pageMaxSeq == pageMinSeq)
+                    else if (firstStats.RawCount >= session.PageSize && firstStats.MinSeq > 0 &&
+                             (firstStats.MaxSeq == firstStats.MinSeq || firstStats.MinSeq == 1))
                     {
-                        // Congestion right on the very first page! Drain via bounded msgId cursor.
+                        // Congestion right on the very first page (including seq == 1 tail)! Drain via bounded msgId cursor.
                         if (!DrainSameSeqCongestion(
-                            job, target, bridgePort, peerObj, state, cp, rangeStart, rangeEnd,
-                            pageSize, pageMinSeq, oldestSeenMsgId, seenMsgIds, recleanseStaging,
-                            ref historyMethod, ref multiMsgMethod, ref oldestCommittedTime, ref coveredHighBoundary,
-                            ref oldestSeenMsgId, out long afterCongestionMinSeq, out bool hitFloor, out bool hitWatermark))
+                            session, firstStats.MinSeq, session.OldestSeenMsgId,
+                            out long afterCongestionMinSeq, out bool hitFloor, out bool hitWatermark))
                         {
                             return false;
                         }
                         if (job.Cancel || cp.HadFailure) return true;
                         if (hitWatermark) return true;
                         if (hitFloor) { if (rangeStart == 0) cp.HitNoMoreFloor = true; return true; }
-                        nextAnchorSeq = (afterCongestionMinSeq > 0 ? afterCongestionMinSeq : pageMinSeq) - 1;
+                        nextAnchorSeq = (afterCongestionMinSeq > 0 ? afterCongestionMinSeq : firstStats.MinSeq) - 1;
                     }
-                    else if (rawCount >= pageSize && pageMinSeq > 1)
+                    else if (firstStats.RawCount >= session.PageSize && firstStats.MinSeq > 1)
                     {
-                        nextAnchorSeq = pageMinSeq;
+                        nextAnchorSeq = firstStats.MinSeq;
                     }
                     else
                     {
-                        nextAnchorSeq = pageMinSeq - 1;
+                        nextAnchorSeq = firstStats.MinSeq - 1;
                     }
-                    if (nextAnchorSeq <= 0 && !target.IsFriend && pageMinSeq > 0)
+                    if (nextAnchorSeq <= 0 && !target.IsFriend && firstStats.MinSeq > 0)
                     {
                         if (rangeStart == 0) cp.HitNoMoreFloor = true;
                         return true;
@@ -1176,8 +1212,8 @@ internal static partial class Program
                 }
                 else
                 {
-                    nextAnchorMsgId = oldestSeenMsgId;
-                    if (string.IsNullOrEmpty(nextAnchorMsgId) || newCount == 0)
+                    nextAnchorMsgId = session.OldestSeenMsgId;
+                    if (string.IsNullOrEmpty(nextAnchorMsgId) || firstStats.NewCount == 0)
                     {
                         if (rangeStart == 0) cp.HitNoMoreFloor = true;
                         return true;
@@ -1192,27 +1228,25 @@ internal static partial class Program
                 {
                     long curAnchor = nextAnchorSeq;
                     using var seqResp = InvokeBridgeWithRetry(
-                        bridgePort, ref seqMethod,
+                        session.BridgePort, ref session.SeqMethod,
                         "MsgApi.getMsgsBySeqAndCount", "MsgService.getMsgsBySeqAndCount",
-                        new object[] { peerObj, curAnchor.ToString(CultureInfo.InvariantCulture), pageSize, true, true },
+                        new object[] { session.PeerObj, curAnchor.ToString(CultureInfo.InvariantCulture), session.PageSize, true, true },
                         15000, job, out int sCode, out string sErr, out var msgs);
                     if (job.Cancel) return true;
 
                     if ((seqResp == null && sCode == 2004000) || msgs.Count == 0)
                     {
                         // Verify via getMsgsIncludeSelf if we have an anchor msgId to distinguish intermediate gap vs authoritative floor
-                        if (!string.IsNullOrEmpty(oldestSeenMsgId))
+                        if (!string.IsNullOrEmpty(session.OldestSeenMsgId))
                         {
                             bool probedOlder = TryProbeAcrossSeqGapViaMsgId(
-                                job, target, bridgePort, peerObj, state, cp, rangeStart, rangeEnd,
-                                pageSize, oldestSeenMsgId, seenMsgIds, recleanseStaging,
-                                ref historyMethod, ref multiMsgMethod, ref oldestCommittedTime, ref coveredHighBoundary,
+                                session, session.OldestSeenMsgId,
                                 out long recoveredMinSeq, out string recoveredOldestMsgId, out bool gapHitWatermark);
                             if (job.Cancel || cp.HadFailure) return true;
                             if (gapHitWatermark) return true;
                             if (probedOlder)
                             {
-                                oldestSeenMsgId = recoveredOldestMsgId;
+                                session.OldestSeenMsgId = recoveredOldestMsgId;
                                 if (recoveredMinSeq > 1)
                                 {
                                     nextAnchorSeq = recoveredMinSeq - 1;
@@ -1227,36 +1261,30 @@ internal static partial class Program
                         return true;
                     }
 
-                    ProcessBridgePage(
-                        job, target, bridgePort, peerObj, state, cp, rangeStart, rangeEnd,
-                        coveredHighBoundary, msgs, pageSize, seenMsgIds, recleanseStaging,
-                        ref oldestCommittedTime, ref coveredHighBoundary, ref multiMsgMethod,
-                        out long pMinSeq, out long pMaxSeq, out long pMinTime, out long pMaxTime,
-                        out string pOldestId, out int rawCount, out int newCount, out bool stoppedAtWatermark);
+                    ProcessBridgePage(session, msgs, out var pageStats);
                     if (job.Cancel || cp.HadFailure) return true;
-                    if (!string.IsNullOrEmpty(pOldestId)) oldestSeenMsgId = pOldestId;
-                    if (stoppedAtWatermark) return true;
+                    if (!string.IsNullOrEmpty(pageStats.OldestMsgId)) session.OldestSeenMsgId = pageStats.OldestMsgId;
+                    if (pageStats.StoppedAtWatermark) return true;
 
-                    if (rawCount >= pageSize && pMinSeq > 0 && (pMaxSeq == pMinSeq || (curAnchor == lastQueriedSeq && newCount == 0)))
+                    if (pageStats.RawCount >= session.PageSize && pageStats.MinSeq > 0 &&
+                        (pageStats.MaxSeq == pageStats.MinSeq || pageStats.MinSeq == 1 || (curAnchor == lastQueriedSeq && pageStats.NewCount == 0)))
                     {
                         if (!DrainSameSeqCongestion(
-                            job, target, bridgePort, peerObj, state, cp, rangeStart, rangeEnd,
-                            pageSize, pMinSeq, oldestSeenMsgId, seenMsgIds, recleanseStaging,
-                            ref historyMethod, ref multiMsgMethod, ref oldestCommittedTime, ref coveredHighBoundary,
-                            ref oldestSeenMsgId, out long afterCongestionMinSeq, out bool hitFloor, out bool hitWatermark))
+                            session, pageStats.MinSeq, session.OldestSeenMsgId,
+                            out long afterCongestionMinSeq, out bool hitFloor, out bool hitWatermark))
                         {
                             return false;
                         }
                         if (job.Cancel || cp.HadFailure) return true;
                         if (hitWatermark) return true;
                         if (hitFloor) { if (rangeStart == 0) cp.HitNoMoreFloor = true; return true; }
-                        nextAnchorSeq = (afterCongestionMinSeq > 0 ? afterCongestionMinSeq : pMinSeq) - 1;
+                        nextAnchorSeq = (afterCongestionMinSeq > 0 ? afterCongestionMinSeq : pageStats.MinSeq) - 1;
                         lastQueriedSeq = curAnchor;
                         zeroProgressIters = 0;
                         continue;
                     }
 
-                    if (newCount == 0 && pMinSeq >= curAnchor)
+                    if (pageStats.NewCount == 0 && pageStats.MinSeq >= curAnchor)
                     {
                         zeroProgressIters++;
                         if (zeroProgressIters >= 2)
@@ -1274,18 +1302,18 @@ internal static partial class Program
                     }
 
                     lastQueriedSeq = curAnchor;
-                    if (pMinSeq <= 0)
+                    if (pageStats.MinSeq <= 0)
                     {
                         if (curAnchor <= 1) { if (rangeStart == 0) cp.HitNoMoreFloor = true; return true; }
                         nextAnchorSeq = curAnchor - 1;
                     }
-                    else if (rawCount >= pageSize && pMinSeq < curAnchor)
+                    else if (pageStats.RawCount >= session.PageSize && pageStats.MinSeq < curAnchor)
                     {
-                        nextAnchorSeq = pMinSeq;
+                        nextAnchorSeq = pageStats.MinSeq;
                     }
                     else
                     {
-                        nextAnchorSeq = pMinSeq - 1;
+                        nextAnchorSeq = pageStats.MinSeq - 1;
                     }
                 }
                 if (!job.Cancel && !cp.HadFailure && nextAnchorSeq <= 0 && rangeStart == 0)
@@ -1303,9 +1331,9 @@ internal static partial class Program
                     if (string.Equals(nextAnchorMsgId, lastCursor, StringComparison.Ordinal)) break;
                     lastCursor = nextAnchorMsgId;
                     using var dmResp = InvokeBridgeWithRetry(
-                        bridgePort, ref historyMethod,
+                        session.BridgePort, ref session.HistoryMethod,
                         "MsgService.getMsgsIncludeSelf", "MsgApi.getMsgHistory",
-                        new object[] { peerObj, nextAnchorMsgId, pageSize, true },
+                        new object[] { session.PeerObj, nextAnchorMsgId, session.PageSize, true },
                         15000, job, out int dCode, out string dErr, out var msgs);
                     if (job.Cancel) return true;
                     if ((dmResp == null && dCode == 2004000) || msgs.Count == 0)
@@ -1314,21 +1342,16 @@ internal static partial class Program
                         return true;
                     }
 
-                    ProcessBridgePage(
-                        job, target, bridgePort, peerObj, state, cp, rangeStart, rangeEnd,
-                        coveredHighBoundary, msgs, pageSize, seenMsgIds, recleanseStaging,
-                        ref oldestCommittedTime, ref coveredHighBoundary, ref multiMsgMethod,
-                        out _, out _, out _, out _, out string pOldestUnseenId, out int rawCount, out int newCount, out bool stoppedAtWatermark,
-                        anchorMsgIdUsed: nextAnchorMsgId);
+                    ProcessBridgePage(session, msgs, out var dmStats, anchorMsgIdUsed: nextAnchorMsgId);
                     if (job.Cancel || cp.HadFailure) return true;
-                    if (stoppedAtWatermark) return true;
+                    if (dmStats.StoppedAtWatermark) return true;
 
-                    if (newCount == 0 || string.IsNullOrEmpty(pOldestUnseenId))
+                    if (dmStats.NewCount == 0 || string.IsNullOrEmpty(dmStats.OldestMsgId))
                     {
                         if (rangeStart == 0) cp.HitNoMoreFloor = true;
                         return true;
                     }
-                    nextAnchorMsgId = pOldestUnseenId;
+                    nextAnchorMsgId = dmStats.OldestMsgId;
                 }
                 return true;
             }
@@ -1336,46 +1359,24 @@ internal static partial class Program
         catch (BridgeDropException bdex)
         {
             fallbackReason = bdex.Message;
-            resumeFallbackEnd = oldestCommittedTime > 0 ? Math.Min(rangeEnd, oldestCommittedTime + 1) : rangeEnd;
+            resumeFallbackEnd = session.OldestCommittedTime > 0 ? Math.Min(rangeEnd, session.OldestCommittedTime + 1) : rangeEnd;
             return false;
         }
     }
 
     private static void ProcessBridgePage(
-        QceJob job,
-        QceTarget target,
-        int bridgePort,
-        Dictionary<string, object> peerObj,
-        QceExportStateData state,
-        ChunkRunProgress cp,
-        long rangeStart,
-        long rangeEnd,
-        long coveredHighBoundary,
+        BridgePullSession s,
         List<JsonElement> msgs,
-        int pageSize,
-        HashSet<string> seenMsgIds,
-        RecleanseStaging recleanseStaging,
-        ref long oldestCommittedTime,
-        ref long nextHighBoundary,
-        ref string multiMsgMethod,
-        out long pageMinSeq,
-        out long pageMaxSeq,
-        out long pageMinTime,
-        out long pageMaxTime,
-        out string pageOldestMsgId,
-        out int rawCount,
-        out int newCount,
-        out bool stoppedAtWatermark,
+        out BridgePageStats stats,
         string anchorMsgIdUsed = "")
     {
-        pageMinSeq = long.MaxValue;
-        pageMaxSeq = 0;
-        pageMinTime = long.MaxValue;
-        pageMaxTime = 0;
-        pageOldestMsgId = "";
-        rawCount = msgs.Count;
-        newCount = 0;
-        stoppedAtWatermark = false;
+        stats = new BridgePageStats
+        {
+            MinSeq = long.MaxValue,
+            MinTime = long.MaxValue,
+            OldestMsgId = "",
+            RawCount = msgs.Count
+        };
 
         // Detect list direction: NTQQ returns ascending [oldest..newest], but tolerate descending [newest..oldest].
         bool descending = false;
@@ -1401,9 +1402,8 @@ internal static partial class Program
         }
 
         var ordered = descending ? msgs.AsEnumerable().Reverse().ToList() : msgs;
-        var batchCtx = CreateBridgeBatchImport(target, cp.SelfUin);
+        var batchCtx = CreateBridgeBatchImport(s.Target, s.Cp.SelfUin);
         long batchMinTime = long.MaxValue;
-        long batchMaxTime = 0;
         long batchMinSeq = long.MaxValue;
         long batchMaxSeq = 0;
         int batchMsgs = 0;
@@ -1416,107 +1416,89 @@ internal static partial class Program
 
             if (mSeq > 0)
             {
-                if (mSeq < pageMinSeq) pageMinSeq = mSeq;
-                if (mSeq > pageMaxSeq) pageMaxSeq = mSeq;
+                if (mSeq < stats.MinSeq) stats.MinSeq = mSeq;
+                if (mSeq > stats.MaxSeq) stats.MaxSeq = mSeq;
             }
             if (IsValidChatUnixTime(mTime))
             {
-                if (mTime < pageMinTime) pageMinTime = mTime;
-                if (mTime > pageMaxTime) pageMaxTime = mTime;
+                if (mTime < stats.MinTime) stats.MinTime = mTime;
+                if (mTime > stats.MaxTime) stats.MaxTime = mTime;
             }
 
-            if (!string.IsNullOrEmpty(mid) && !seenMsgIds.Add(mid))
+            if (!string.IsNullOrEmpty(mid) && !s.SeenMsgIds.Add(mid))
                 continue;
 
-            newCount++;
-            if (string.IsNullOrEmpty(pageOldestMsgId) && !string.IsNullOrEmpty(mid))
-                pageOldestMsgId = mid;
+            stats.NewCount++;
+            if (string.IsNullOrEmpty(stats.OldestMsgId) && !string.IsNullOrEmpty(mid))
+                stats.OldestMsgId = mid;
 
             // Skip messages newer than rangeEnd (e.g. during older backfill windows)
-            if (rangeEnd > 0 && IsValidChatUnixTime(mTime) && mTime > rangeEnd)
+            if (s.RangeEnd > 0 && IsValidChatUnixTime(mTime) && mTime > s.RangeEnd)
                 continue;
 
             // If rangeStart > 0, stop ingesting messages older than rangeStart - 30s safety margin
-            if (rangeStart > 0 && IsValidChatUnixTime(mTime) && mTime < Math.Max(0, rangeStart - 30))
+            if (s.RangeStart > 0 && IsValidChatUnixTime(mTime) && mTime < Math.Max(0, s.RangeStart - 30))
                 continue;
 
             ExtractRawNtqqMessageToSourceImport(
-                batchCtx, target, bridgePort, peerObj, m, 0,
-                mid, null, 0, "", cp.SelfUin, ref multiMsgMethod);
+                batchCtx, s.Target, s.BridgePort, s.PeerObj, m, 0,
+                mid, null, 0, "", s.Cp.SelfUin, ref s.MultiMsgMethod);
             batchMsgs++;
             if (mSeq > 0)
             {
                 if (mSeq < batchMinSeq) batchMinSeq = mSeq;
                 if (mSeq > batchMaxSeq) batchMaxSeq = mSeq;
             }
-            if (IsValidChatUnixTime(mTime))
-            {
-                if (mTime < batchMinTime) batchMinTime = mTime;
-                if (mTime > batchMaxTime) batchMaxTime = mTime;
-            }
+            if (IsValidChatUnixTime(mTime) && mTime < batchMinTime)
+                batchMinTime = mTime;
         }
 
-        if (pageMinSeq == long.MaxValue) pageMinSeq = 0;
-        if (pageMinTime == long.MaxValue) pageMinTime = 0;
+        if (stats.MinSeq == long.MaxValue) stats.MinSeq = 0;
+        if (stats.MinTime == long.MaxValue) stats.MinTime = 0;
         if (batchMinSeq == long.MaxValue) batchMinSeq = 0;
         if (batchMinTime == long.MaxValue) batchMinTime = 0;
 
-        long commitLow = batchMinTime > 0 ? batchMinTime : (pageMinTime > 0 ? Math.Max(rangeStart, pageMinTime) : coveredHighBoundary);
-        long commitHigh = coveredHighBoundary;
+        long commitLow = batchMinTime > 0 ? batchMinTime : (stats.MinTime > 0 ? Math.Max(s.RangeStart, stats.MinTime) : s.CoveredHighBoundary);
+        long commitHigh = s.CoveredHighBoundary;
         if (commitLow > commitHigh) commitLow = commitHigh;
 
         bool hitWatermark = false;
-        if (rangeStart > 0 && pageMaxTime > 0 && pageMaxTime < rangeStart)
+        if (s.RangeStart > 0 && stats.MaxTime > 0 && stats.MaxTime < s.RangeStart)
             hitWatermark = true;
-        else if (rangeStart > 0 && pageMinTime > 0 && pageMinTime < Math.Max(0, rangeStart - 60) &&
-                 (cp.LatestSeq <= 0 || pageMinSeq <= cp.LatestSeq))
+        else if (s.RangeStart > 0 && stats.MinTime > 0 && stats.MinTime < Math.Max(0, s.RangeStart - 60) &&
+                 (s.Cp.LatestSeq <= 0 || stats.MinSeq <= s.Cp.LatestSeq))
             hitWatermark = true;
 
-        if (hitWatermark && rangeStart > 0 && commitLow > rangeStart && (batchMsgs > 0 || pageMaxTime < rangeStart))
-            commitLow = rangeStart;
+        if (hitWatermark && s.RangeStart > 0 && commitLow > s.RangeStart && (batchMsgs > 0 || stats.MaxTime < s.RangeStart))
+            commitLow = s.RangeStart;
 
         if (batchMsgs > 0 || hitWatermark)
         {
             if (!TryCommitBridgeBatch(
-                batchCtx, state, target, cp,
+                batchCtx, s.State, s.Target, s.Cp,
                 commitLow, commitHigh, batchMsgs,
-                batchMinSeq, batchMaxSeq, recleanseStaging))
+                batchMinSeq, batchMaxSeq, s.RecleanseStaging))
             {
                 return;
             }
-            if (batchMinTime > 0 && (oldestCommittedTime == 0 || batchMinTime < oldestCommittedTime))
-                oldestCommittedTime = batchMinTime;
-            if (commitLow > 0 && commitLow < nextHighBoundary)
-                nextHighBoundary = commitLow;
+            if (batchMinTime > 0 && (s.OldestCommittedTime == 0 || batchMinTime < s.OldestCommittedTime))
+                s.OldestCommittedTime = batchMinTime;
+            if (commitLow > 0 && commitLow < s.CoveredHighBoundary)
+                s.CoveredHighBoundary = commitLow;
         }
-        else if (pageMinTime > 0 && (oldestCommittedTime == 0 || pageMinTime < oldestCommittedTime))
+        else if (stats.MinTime > 0 && (s.OldestCommittedTime == 0 || stats.MinTime < s.OldestCommittedTime))
         {
-            oldestCommittedTime = pageMinTime;
+            s.OldestCommittedTime = stats.MinTime;
         }
 
-        SetJob(job, null, "正在直拉「" + target.DisplayName + "」（" + (job.Done + job.Failed + 1) + "/" + job.Total + " · " + cp.SessionMsgs + " 条）");
-        stoppedAtWatermark = hitWatermark;
+        SetJob(s.Job, null, "正在直拉「" + s.Target.DisplayName + "」（" + (s.Job.Done + s.Job.Failed + 1) + "/" + s.Job.Total + " · " + s.Cp.SessionMsgs + " 条）");
+        stats.StoppedAtWatermark = hitWatermark;
     }
 
     private static bool DrainSameSeqCongestion(
-        QceJob job,
-        QceTarget target,
-        int bridgePort,
-        Dictionary<string, object> peerObj,
-        QceExportStateData state,
-        ChunkRunProgress cp,
-        long rangeStart,
-        long rangeEnd,
-        int pageSize,
+        BridgePullSession s,
         long congestedSeq,
         string startMsgId,
-        HashSet<string> seenMsgIds,
-        RecleanseStaging recleanseStaging,
-        ref string historyMethod,
-        ref string multiMsgMethod,
-        ref long oldestCommittedTime,
-        ref long nextHighBoundary,
-        ref string oldestSeenMsgId,
         out long minSeqSeen,
         out bool hitFloor,
         out bool hitWatermark)
@@ -1525,62 +1507,59 @@ internal static partial class Program
         hitFloor = false;
         hitWatermark = false;
         string cursor = startMsgId;
+        int maxRounds = GetMacBridgeMaxCongestionRounds();
         int lastRawCount = 0;
-        for (int round = 0; round < BridgeMaxCongestionRounds && !job.Cancel && !cp.HadFailure; round++)
+        int lastNewCount = 0;
+        long lastPMinSeq = congestedSeq;
+        bool drainedPastCongestion = false;
+        for (int round = 0; round < maxRounds && !s.Job.Cancel && !s.Cp.HadFailure; round++)
         {
-            if (string.IsNullOrEmpty(cursor)) break;
+            if (string.IsNullOrEmpty(cursor)) { drainedPastCongestion = true; break; }
             using var resp = InvokeBridgeWithRetry(
-                bridgePort, ref historyMethod,
+                s.BridgePort, ref s.HistoryMethod,
                 "MsgService.getMsgsIncludeSelf", "MsgApi.getMsgHistory",
-                new object[] { peerObj, cursor, pageSize, true },
-                15000, job, out int code, out string err, out var msgs);
-            if (job.Cancel) return true;
+                new object[] { s.PeerObj, cursor, s.PageSize, true },
+                15000, s.Job, out int code, out string err, out var msgs);
+            if (s.Job.Cancel) return true;
             if ((resp == null && code == 2004000) || msgs.Count == 0)
             {
                 hitFloor = true;
                 return true;
             }
 
-            ProcessBridgePage(
-                job, target, bridgePort, peerObj, state, cp, rangeStart, rangeEnd,
-                nextHighBoundary, msgs, pageSize, seenMsgIds, recleanseStaging,
-                ref oldestCommittedTime, ref nextHighBoundary, ref multiMsgMethod,
-                out long pMinSeq, out _, out _, out _, out string pOldestId,
-                out int roundRawCount, out int newCount, out bool stoppedAtWatermark,
-                anchorMsgIdUsed: cursor);
-            lastRawCount = roundRawCount;
-            if (job.Cancel || cp.HadFailure) return true;
-            if (!string.IsNullOrEmpty(pOldestId)) oldestSeenMsgId = pOldestId;
-            if (pMinSeq > 0 && pMinSeq < minSeqSeen) minSeqSeen = pMinSeq;
-            if (stoppedAtWatermark) { hitWatermark = true; return true; }
-            if (newCount == 0 || string.IsNullOrEmpty(pOldestId) || string.Equals(pOldestId, cursor, StringComparison.Ordinal))
+            ProcessBridgePage(s, msgs, out var pageStats, anchorMsgIdUsed: cursor);
+            lastRawCount = pageStats.RawCount;
+            lastNewCount = pageStats.NewCount;
+            lastPMinSeq = pageStats.MinSeq > 0 ? pageStats.MinSeq : lastPMinSeq;
+            if (s.Job.Cancel || s.Cp.HadFailure) return true;
+            if (!string.IsNullOrEmpty(pageStats.OldestMsgId)) s.OldestSeenMsgId = pageStats.OldestMsgId;
+            if (pageStats.MinSeq > 0 && pageStats.MinSeq < minSeqSeen) minSeqSeen = pageStats.MinSeq;
+            if (pageStats.StoppedAtWatermark) { hitWatermark = true; return true; }
+            if (pageStats.NewCount == 0 || string.IsNullOrEmpty(pageStats.OldestMsgId) || string.Equals(pageStats.OldestMsgId, cursor, StringComparison.Ordinal))
+            {
+                drainedPastCongestion = true;
                 break;
-            cursor = pOldestId;
-            if (pMinSeq > 0 && pMinSeq < congestedSeq)
+            }
+            cursor = pageStats.OldestMsgId;
+            if (pageStats.MinSeq > 0 && pageStats.MinSeq < congestedSeq)
+            {
+                drainedPastCongestion = true;
                 break;
+            }
         }
-        if (lastRawCount >= pageSize && minSeqSeen > 1 && minSeqSeen < congestedSeq)
+        if (!s.Job.Cancel && !s.Cp.HadFailure && !drainedPastCongestion &&
+            lastRawCount >= s.PageSize && lastNewCount > 0 && lastPMinSeq >= congestedSeq)
+        {
+            throw new BridgeDropException("同序号刷屏超过窄游标安全上限，降级标准导出");
+        }
+        if (lastRawCount >= s.PageSize && minSeqSeen > 1 && minSeqSeen < congestedSeq)
             minSeqSeen++; // Caller subtracts 1 so we overlap cleanly on minSeqSeen in case it was split at page edge
         return true;
     }
 
     private static bool TryProbeAcrossSeqGapViaMsgId(
-        QceJob job,
-        QceTarget target,
-        int bridgePort,
-        Dictionary<string, object> peerObj,
-        QceExportStateData state,
-        ChunkRunProgress cp,
-        long rangeStart,
-        long rangeEnd,
-        int pageSize,
+        BridgePullSession s,
         string anchorMsgId,
-        HashSet<string> seenMsgIds,
-        RecleanseStaging recleanseStaging,
-        ref string historyMethod,
-        ref string multiMsgMethod,
-        ref long oldestCommittedTime,
-        ref long nextHighBoundary,
         out long recoveredMinSeq,
         out string recoveredOldestMsgId,
         out bool hitWatermark)
@@ -1595,10 +1574,10 @@ internal static partial class Program
         try
         {
             resp = InvokeBridgeWithRetry(
-                bridgePort, ref historyMethod,
+                s.BridgePort, ref s.HistoryMethod,
                 "MsgService.getMsgsIncludeSelf", "MsgApi.getMsgHistory",
-                new object[] { peerObj, anchorMsgId, pageSize, true },
-                8000, job, out code, out err, out msgs);
+                new object[] { s.PeerObj, anchorMsgId, s.PageSize, true },
+                8000, s.Job, out code, out err, out msgs);
         }
         catch (BridgeDropException ex)
         {
@@ -1607,19 +1586,14 @@ internal static partial class Program
         }
         using (resp)
         {
-            if (job.Cancel) return false;
+            if (s.Job.Cancel) return false;
             if ((resp == null && code == 2004000) || msgs.Count == 0) return false;
 
-            ProcessBridgePage(
-                job, target, bridgePort, peerObj, state, cp, rangeStart, rangeEnd,
-                nextHighBoundary, msgs, pageSize, seenMsgIds, recleanseStaging,
-                ref oldestCommittedTime, ref nextHighBoundary, ref multiMsgMethod,
-                out long pMinSeq, out _, out _, out _, out string pOldestId,
-                out _, out int newCount, out hitWatermark,
-                anchorMsgIdUsed: anchorMsgId);
-            recoveredMinSeq = pMinSeq;
-            if (!string.IsNullOrEmpty(pOldestId)) recoveredOldestMsgId = pOldestId;
-            return newCount > 0;
+            ProcessBridgePage(s, msgs, out var pageStats, anchorMsgIdUsed: anchorMsgId);
+            hitWatermark = pageStats.StoppedAtWatermark;
+            recoveredMinSeq = pageStats.MinSeq;
+            if (!string.IsNullOrEmpty(pageStats.OldestMsgId)) recoveredOldestMsgId = pageStats.OldestMsgId;
+            return pageStats.NewCount > 0;
         }
     }
 }

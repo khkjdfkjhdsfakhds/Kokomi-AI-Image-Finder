@@ -1145,17 +1145,47 @@ internal static partial class Program
             int start = 0;
             int end = span.Length;
             while (start < end && (span[start] == (byte)' ' || span[start] == (byte)'\t' || span[start] == (byte)'\r')) start++;
+            if (end - start >= 3 && span[start] == 0xEF && span[start + 1] == 0xBB && span[start + 2] == 0xBF)
+            {
+                start += 3;
+                while (start < end && (span[start] == (byte)' ' || span[start] == (byte)'\t' || span[start] == (byte)'\r')) start++;
+            }
             while (end > start && (span[end - 1] == (byte)' ' || span[end - 1] == (byte)'\t' || span[end - 1] == (byte)'\r')) end--;
+            if (end > start && span[end - 1] == (byte)',')
+            {
+                end--;
+                while (end > start && (span[end - 1] == (byte)' ' || span[end - 1] == (byte)'\t' || span[end - 1] == (byte)'\r')) end--;
+            }
             if (end <= start) return;
 
             var trimmed = span.Slice(start, end - start);
-            var machine = new QceStreamingJsonMachine(import);
-            var reader = new Utf8JsonReader(trimmed, isFinalBlock: true, new JsonReaderState(readerOpts));
-            while (reader.Read())
-                machine.OnToken(ref reader);
-            machine.VerifyComplete(requireStructuredRoot: true);
-            validLines++;
-            if (machine.HasChatInfo) hasStructuredHeader = true;
+            byte[] wrappedBuf = null;
+            if (trimmed.StartsWith("\"chatInfo\""u8))
+            {
+                int afterKey = "\"chatInfo\""u8.Length;
+                while (afterKey < trimmed.Length && (trimmed[afterKey] == (byte)' ' || trimmed[afterKey] == (byte)'\t')) afterKey++;
+                if (afterKey >= trimmed.Length || trimmed[afterKey] != (byte)':')
+                    throw new InvalidDataException("无效的 chatInfo 行");
+                wrappedBuf = ArrayPool<byte>.Shared.Rent(trimmed.Length + 2);
+                wrappedBuf[0] = (byte)'{';
+                trimmed.CopyTo(wrappedBuf.AsSpan(1));
+                wrappedBuf[trimmed.Length + 1] = (byte)'}';
+                trimmed = wrappedBuf.AsSpan(0, trimmed.Length + 2);
+            }
+            try
+            {
+                var machine = new QceStreamingJsonMachine(import);
+                var reader = new Utf8JsonReader(trimmed, isFinalBlock: true, new JsonReaderState(readerOpts));
+                while (reader.Read())
+                    machine.OnToken(ref reader);
+                machine.VerifyComplete(requireStructuredRoot: true);
+                validLines++;
+                if (machine.HasChatInfo) hasStructuredHeader = true;
+            }
+            finally
+            {
+                if (wrappedBuf != null) ArrayPool<byte>.Shared.Return(wrappedBuf);
+            }
         }
 
         while (true)
