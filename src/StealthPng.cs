@@ -34,23 +34,8 @@ namespace TiefseeFilterApp
                 // 先只解码前几十~120 行读签名（审查 P8）：两种签名都没有就不必整张解码。预判不了（隔行扫描、16 位、调色板等）时照旧整张解码。
                 if (PrecheckStealthSignature(filePath, !fastAlphaOnly) == 0) return chunks;
 
-#if !MACOS
                 byte[] buf; int w, h, stride; bool hasAlpha;
-                using (var bmp = new Bitmap(filePath))
-                {
-                    w = bmp.Width; h = bmp.Height;
-                    if (w * h > 4096 * 4096 || w * h < 64) return chunks;
-                    hasAlpha = Image.IsAlphaPixelFormat(bmp.PixelFormat);
-                    if (fastAlphaOnly && !hasAlpha) return chunks;
-                    var bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-                    try { stride = bd.Stride; if (stride <= 0) return chunks; buf = new byte[stride * h]; Marshal.Copy(bd.Scan0, buf, 0, buf.Length); }
-                    finally { bmp.UnlockBits(bd); }
-                }
-#else
-                if (!TryReadStealthPixels(filePath, out byte[] buf, out int w, out int h, out bool hasAlpha) ||
-                    (fastAlphaOnly && !hasAlpha)) return chunks;
-                int stride = w * 4;
-#endif
+                if (!LoadStealthBgra(filePath, fastAlphaOnly, out buf, out w, out h, out stride, out hasAlpha)) return chunks;
                 string payload = hasAlpha ? ExtractStealthPayload(buf, w, h, stride, true) : null;
                 if (string.IsNullOrEmpty(payload) && !fastAlphaOnly) payload = ExtractStealthPayload(buf, w, h, stride, false);
                 if (string.IsNullOrEmpty(payload)) return chunks;
@@ -74,6 +59,26 @@ namespace TiefseeFilterApp
             catch { }
             return chunks;
         }
+
+#if !KOKOMI_ANDROID && !MACOS
+        /// <summary>读出整张图的 32 位像素（内存顺序 B G R A，同 LockBits Format32bppArgb）。太大 / 太小、只查透明通道但没有透明通道时返回 false。
+        /// 安卓版（android 文件夹）与 macOS 版用自己的同名实现。</summary>
+        private static bool LoadStealthBgra(string filePath, bool fastAlphaOnly, out byte[] buf, out int w, out int h, out int stride, out bool hasAlpha)
+        {
+            buf = null; stride = 0;
+            using (var bmp = new Bitmap(filePath))
+            {
+                w = bmp.Width; h = bmp.Height;
+                hasAlpha = Image.IsAlphaPixelFormat(bmp.PixelFormat);
+                if (w * h > 4096 * 4096 || w * h < 64) return false;
+                if (fastAlphaOnly && !hasAlpha) return false;
+                var bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                try { stride = bd.Stride; if (stride <= 0) return false; buf = new byte[stride * h]; Marshal.Copy(bd.Scan0, buf, 0, buf.Length); }
+                finally { bmp.UnlockBits(bd); }
+            }
+            return true;
+        }
+#endif
 
         private static string CleanStealthText(string payload)
         {

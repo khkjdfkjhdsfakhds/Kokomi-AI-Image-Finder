@@ -94,6 +94,11 @@
   button.danger { color: var(--red); }
   button.danger:hover { background: var(--red); color: #fff; }
   button.qce { color: var(--violet); }
+  /* 顶栏「帮助」：米黄色问号，比别的按钮醒目，让人知道这里有说明、检查更新和下载地址 */
+  button.help-btn { color: var(--accent); background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-glow); }
+  button.help-btn:hover { background: var(--accent); color: var(--on-accent); }
+  .help-links { padding: 0 16px 10px; line-height: 1.75; }
+  .help-links b { color: var(--text); font-weight: 600; }
   button.active, button.on { background: var(--accent-soft); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent-glow); }
 
   .grow { flex: 1; min-width: 160px; }
@@ -164,6 +169,33 @@
   .grid.dense-grid .tomato-badge { top: 22px; right: 4px; font-size: 9.5px; padding: 0 4px; }
   .tomato-box { font-size: 12.5px; line-height: 1.7; color: var(--orange); background: color-mix(in srgb, var(--orange) 9%, transparent); border-radius: var(--radius); padding: 7px 10px; }
   .tomato-box a { color: var(--accent); margin-left: 8px; cursor: pointer; white-space: nowrap; }
+  /* 过滤图（占位元数据）：右栏提示、规则编辑窗口 */
+  .ph-box { font-size: 12.5px; line-height: 1.7; color: var(--yellow); background: color-mix(in srgb, var(--yellow) 9%, transparent); border-radius: var(--radius); padding: 7px 10px; }
+  .ph-box.exc { color: var(--dim); background: var(--card); }
+  .ph-box a { color: var(--accent); margin-left: 8px; cursor: pointer; white-space: nowrap; }
+  .ph-intro { font-size: 12.5px; color: var(--muted); line-height: 1.7; }
+  .ph-intro b { color: var(--text); }
+  .ph-list { display: flex; flex-direction: column; gap: 6px; }
+  .ph-rule { display: flex; align-items: flex-start; gap: 10px; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 9px 11px; }
+  .ph-rule.off { opacity: 0.55; }
+  .ph-rule .ph-main { flex: 1; min-width: 0; }
+  .ph-rule .ph-name { font-weight: 600; font-size: 13px; }
+  .ph-rule .ph-sum { font-size: 12px; color: var(--faint); line-height: 1.6; word-break: break-all; }
+  .ph-rule .ph-count { font-size: 12px; color: var(--yellow); white-space: nowrap; font-variant-numeric: tabular-nums; padding-top: 1px; }
+  .ph-rule .ph-btns { display: flex; gap: 4px; flex: none; }
+  .ph-rule .ph-btns button { padding: 3px 9px; font-size: 12px; }
+  .ph-cond { display: grid; grid-template-columns: 130px 170px 1fr auto; gap: 6px; align-items: start; }
+  .ph-cond select, .ph-cond input, .ph-cond textarea { width: 100%; min-width: 0; }
+  .ph-cond textarea { min-height: 64px; resize: vertical; font-size: 12.5px; line-height: 1.5; }
+  .ph-cond .ph-novalue { font-size: 12px; color: var(--faint); padding: 5px 2px; }
+  .ph-cond button { padding: 4px 8px; }
+  .ph-tip { font-size: 11.5px; color: var(--faint); line-height: 1.6; }
+  .ph-preview { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 9px 11px; display: flex; flex-direction: column; gap: 8px; }
+  .ph-preview .ph-pcount { font-size: 13px; font-weight: 600; }
+  .ph-preview .ph-pcount.err { color: var(--red); }
+  .ph-thumbs { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; }
+  .ph-thumbs img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: var(--radius-sm); background: var(--card); display: block; }
+  .ph-paste { width: 100%; min-height: 220px; font-family: Consolas, monospace; font-size: 12px; }
   .qq-badge { position: absolute; bottom: 6px; right: 6px; font-size: 11px; font-weight: 600; line-height: 1.6; background: var(--badge-bg); color: var(--blue); padding: 0 6px; border-radius: var(--radius-sm); max-width: calc(100% - 64px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-flex; align-items: center; gap: 3px; }
   .qq-badge:hover { background: var(--card); color: var(--text); }
   .qq-badge.is-fav { color: var(--accent); }
@@ -243,7 +275,7 @@
   .side-acts .side-dd.split > .split-arrow { flex: none; width: 24px; padding: 0; margin-left: 1px; border-top-left-radius: 0; border-bottom-left-radius: 0; }
   @container (max-width: 340px) { .side-acts button { padding-left: 6px; padding-right: 6px; gap: 4px; } .side-acts .side-dd.split > .split-arrow { width: 20px; } }
   @container (max-width: 300px) { .side-acts .split-main .lbl { display: none; } }
-  .side-acts > button.icon-only { flex: none; width: 36px; padding-left: 0; padding-right: 0; justify-content: center; }
+  .side-acts > button.icon-only { flex: none; width: 36px; padding-left: 0; padding-right: 0; justify-content: center; align-self: stretch; } /* 只有图标没有文字时按钮矮一截：和同一行的按钮一样高 */
   .side-pop { display: none; position: absolute; top: calc(100% + 4px); left: 0; min-width: 210px; z-index: 50; background: var(--elevated); border-radius: var(--radius); box-shadow: var(--shadow-pop); padding: 4px; flex-direction: column; gap: 2px; }
   .side-pop.right { left: auto; right: 0; }
   .side-dd.open .side-pop { display: flex; }
@@ -643,6 +675,10 @@
       <div class='ff-head'>相似图</div>
       <label class='chk' title='图库建好以后，在后台用很低的优先级给每张图算一个「指纹」，「找相似图」靠它。扫描时会自动暂停，不影响正常使用。&#10;关掉以后只在你找相似图时当场算那一张，没算过的图就找不到'><input type='checkbox' id='chkSimIndex' checked onchange='onSimIndexChange()' /> 后台建立相似图索引</label>
       <div class='opt-note' id='simIndexStatus'></div>
+      <div class='ff-head'>过滤图</div>
+      <label class='chk' title='有人把原来的元数据删掉，再写上 👻👻👻、Cleaned、19irl, 5olo 这类占位内容。&#10;打开后，命中过滤规则的图归到来源「过滤图」，其它地方（全部来源、NovelAI、模型筛选、搜索）都不再出现'><input type='checkbox' id='chkPhFilter' onchange='onPhFilterChange()' /> 过滤占位元数据图</label>
+      <div class='opt-thumb'><button onclick='openPhModal()' title='自己设定什么样的元数据算占位（黑名单）'><svg class='i'><use href='#i-sliders'/></svg><span>编辑过滤规则…</span></button></div>
+      <div class='opt-note' id='phStatus'></div>
       <div class='ff-head'>缩略图缓存</div>
       <div class='opt-thumb'>
         <button id='btnThumbCache' onclick='clearThumbCache()' title='缩略图缓存占用（点击清空）'><svg class='i'><use href='#i-trash'/></svg><span class='t' id='thumbCacheText'>缩略图 …</span></button>
@@ -659,7 +695,7 @@
     <button id='btnScan' onclick='startScan()' title='重新扫描当前目录（已读过的图秒过）'><svg class='i'><use href='#i-refresh'/></svg><span class='t'>扫描 / 刷新</span></button>
     <span class='sep'></span>
     <button onclick='pickTiefsee()' id='btnTiefsee' title='选择 Tiefsee.exe 的位置（看图软件 Tiefsee4）'><svg class='i'><use href='#i-sliders'/></svg><span class='t'>绑定 Tiefsee</span></button>
-    <button class='ghost icon' onclick='openHelp()' title='快捷键与使用说明（?）'><svg class='i'><use href='#i-keyboard'/></svg></button>
+    <button class='help-btn' onclick='openHelp()' title='帮助（?）：快捷键、检查更新、使用说明和下载地址（GitHub / Gitee）'><svg class='i'><use href='#i-help'/></svg><span class='t'>帮助</span></button>
     <button class='danger' onclick='shutdownApp()' title='清理临时视图并退出后台程序'><svg class='i'><use href='#i-power'/></svg><span class='t'>退出</span></button>
   </div>
   <div class='row' id='filterRow'>
@@ -673,6 +709,7 @@
       <option value='tomato'>小番茄混淆图</option>
       <option value='none'>无数据</option>
       <option value='anim'>动图（GIF / WebP）</option>
+      <option value='filtered'>过滤图</option>
     </select>
     <select id='modelFilter' onchange='resetPageAndQuery()' title='按模型系列筛选：只列出当前来源里出现过的系列（NovelAI 按大型号，其它按 Anima / Krea 2 / MOSS 等系列）'>
       <option value=''>全部模型</option>
@@ -850,6 +887,7 @@
       <span id='sideModelPill' class='model-pill' title='点击按此模型系列筛选' onclick='filterBySelectedModel()'></span>
     </div>
     <div id='sideTomato' class='tomato-box' style='display:none;'></div>
+    <div id='sidePh' class='ph-box' style='display:none;'></div>
     <div class='meta-line' id='sideMeta'>点击左侧图片查看详情，双击直接打开大图。</div>
     <div id='wfRow' class='row' style='display:none;'>
       <button id='btnExportWf' class='success' onclick='exportWorkflow()' title='导出后可直接拖进 ComfyUI 加载'><svg class='i'><use href='#i-download'/></svg>ComfyUI 工作流</button>
@@ -931,7 +969,7 @@
 </div>
 <div id='helpModal' class='modal-mask' style='display:none;' onmousedown='if (event.target === this) closeModal("helpModal")'>
   <div class='modal small'>
-    <div class='modal-head'><svg class='i'><use href='#i-keyboard'/></svg>快捷键<button class='x' onclick='closeModal("helpModal")' title='关闭'><svg class='i'><use href='#i-x'/></svg></button></div>
+    <div class='modal-head'><svg class='i'><use href='#i-help'/></svg>帮助 · 快捷键<button class='x' onclick='closeModal("helpModal")' title='关闭'><svg class='i'><use href='#i-x'/></svg></button></div>
     <div class='modal-body'>
       <div class='kbd-grid'>
         <span><kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd></span><span>移动选中（到页边自动翻页）；大图里 ← → 是上一张 / 下一张</span>
@@ -949,8 +987,15 @@
       </div>
     </div>
     <div id='updateBox' class='guide-tip' style='padding:0 16px 8px;'></div>
-    <div id='helpRepoTip' class='guide-tip' style='padding:0 16px 10px;'>完整使用说明、下载新版本：<a href='https://github.com/kokomichanchan/Kokomi-AI-Image-Finder' target='_blank' rel='noopener'>github.com/kokomichanchan/Kokomi-AI-Image-Finder</a></div>
+    <div id='helpRepoTip' class='guide-tip help-links'>完整使用说明、下载新版本：<br><b>GitHub</b>　<a href='https://github.com/kokomichanchan/Kokomi-AI-Image-Finder' target='_blank' rel='noopener'>github.com/kokomichanchan/Kokomi-AI-Image-Finder</a><br><b>Gitee</b>（国内镜像，GitHub 打不开时用）　<a href='https://gitee.com/kokomichan/Kokomi-AI-Image-Finder' target='_blank' rel='noopener'>gitee.com/kokomichan/Kokomi-AI-Image-Finder</a></div>
     <div class='modal-foot'><button class='primary' onclick='closeModal("helpModal")'>知道了</button></div>
+  </div>
+</div>
+<div id='phModal' class='modal-mask' style='display:none;' onmousedown='if (event.target === this) closePhModal()'>
+  <div class='modal'>
+    <div class='modal-head'><svg class='i'><use href='#i-sliders'/></svg><span id='phTitle'>过滤规则</span><button class='x' onclick='closePhModal()' title='关闭'><svg class='i'><use href='#i-x'/></svg></button></div>
+    <div class='modal-body' id='phBody'></div>
+    <div class='modal-foot' id='phFoot'></div>
   </div>
 </div>
 <div id='choiceModal' class='modal-mask' style='display:none;'>
@@ -1208,7 +1253,7 @@ function senderLabel(it) {
   if (f) return f.note || it.sender_name || it.sender_qq;
   return it.sender_name || ('QQ ' + it.sender_qq);
 }
-const SOURCE_LABEL = { all: '全部来源', ai: 'AI 图（含混淆/动图）', meta: '有元数据', novelai: 'NovelAI', comfyui: 'ComfyUI', other_ai: '其它AI', tomato: '小番茄混淆图', none: '无数据', anim: '动图（GIF / WebP）' };
+const SOURCE_LABEL = { all: '全部来源', ai: 'AI 图（含混淆/动图）', meta: '有元数据', novelai: 'NovelAI', comfyui: 'ComfyUI', other_ai: '其它AI', tomato: '小番茄混淆图', none: '无数据', anim: '动图（GIF / WebP）', filtered: '过滤图' };
 const ORIGIN_LABEL = { ori: 'Ori 原图', thumb: 'Thumb 缩略图', '': '其他目录' };
 function senderTip(it) {
   const f = findFav(it.sender_qq), nm = (f && f.note) || it.sender_name || '';
@@ -1291,29 +1336,16 @@ function captureScrollAnchor() {
     anchors.push({ id: el.dataset.id, off: r.top - wt });
     if (anchors.length >= 8) break; // 记几张备用：第一张被挤到下一页或删掉时用后面的
   }
-  return anchors.length ? { anchors } : null;
+  const maxS = Math.max(0, wrap.scrollHeight - wrap.clientHeight);
+  const fallbackTop = wrap.scrollTop;
+  const fallbackRatio = maxS > 0 ? fallbackTop / maxS : 0;
+  return anchors.length ? { anchors, fallbackRatio, fallbackTop } : { fallbackRatio, fallbackTop };
 }
 function applyScrollAnchor(a) {
   const wrap = document.querySelector('.gallery-wrap'), grid = $('grid');
   if (!a || !wrap || !grid) return;
   if (a.atTop) { wrap.scrollTop = 0; return; }
   const wt = wrap.getBoundingClientRect().top;
-  if (a.targetId !== undefined) {
-    const el = grid.querySelector(`.card[data-id='${a.targetId}']`);
-    if (!el) return;
-    const d = (el.getBoundingClientRect().top - wt) - a.off;
-    if (Math.abs(d) >= 1) {
-      const maxS = Math.max(0, wrap.scrollHeight - wrap.clientHeight);
-      wrap.scrollTop = Math.max(0, Math.min(maxS, wrap.scrollTop + d));
-    }
-    return;
-  }
-  if (a.fallbackRatio !== undefined) {
-    const maxS = Math.max(0, wrap.scrollHeight - wrap.clientHeight);
-    const target = a.fallbackRatio > 0 ? Math.round(a.fallbackRatio * maxS) : Math.min(maxS, a.fallbackTop || 0);
-    if (Math.abs(wrap.scrollTop - target) >= 1) wrap.scrollTop = Math.max(0, Math.min(maxS, target));
-    return;
-  }
   for (const k of (a.anchors || [])) {
     const el = grid.querySelector(`.card[data-id='${k.id}']`);
     if (!el) continue;
@@ -1321,13 +1353,18 @@ function applyScrollAnchor(a) {
     if (Math.abs(d) >= 1) wrap.scrollTop += d;
     return;
   }
+  if (a.fallbackRatio !== undefined) {
+    const maxS = Math.max(0, wrap.scrollHeight - wrap.clientHeight);
+    const target = a.fallbackRatio > 0 ? Math.round(a.fallbackRatio * maxS) : Math.min(maxS, a.fallbackTop || 0);
+    if (Math.abs(wrap.scrollTop - target) >= 1) wrap.scrollTop = Math.max(0, Math.min(maxS, target));
+  }
 }
 function keepScrollAfterRender(a) {
   scrollKeep = null; // 普通的重画（换筛选、翻页）也会结束上一次的对齐
   if (!a) return;
   applyScrollAnchor(a);
   const w = document.querySelector('.gallery-wrap');
-  if (w && (isMasonry() || a.targetId !== undefined || a.fallbackRatio !== undefined)) {
+  if (w && (isMasonry() || a.fallbackRatio !== undefined)) {
     scrollKeep = { a, until: Date.now() + 5000, top: w.scrollTop };
   }
 }
@@ -1451,13 +1488,7 @@ async function removeFav(idx) {
 function toggleFavFilter(idx) {
   const f = favQqs[idx]; if (!f) return;
   const inp = document.getElementById('qqInput');
-  const nextVal = (inp.value.trim() === f.qq) ? '' : f.qq;
-  const wasActive = isDrillActive('qq', prevDrillValues.qq);
-  const nowActive = isDrillActive('qq', nextVal);
-  if (!wasActive && nowActive && !drillSnapshots.qq) captureDrillSnapshot('qq', selectedItem);
-  else if (wasActive && !nowActive) pendingDrillExits.qq = true;
-  inp.value = nextVal;
-  prevDrillValues.qq = nextVal;
+  inp.value = (inp.value.trim() === f.qq) ? '' : f.qq;
   renderFavBar(); resetPageAndQuery();
 }
 
@@ -1641,6 +1672,7 @@ async function resumeOrScan(folder) {
   if (typeof st.unmatched_ai_count === 'number') { lastUnmatchedAiCount = st.unmatched_ai_count; updateQceSemiPill(); }
   if (st.fav_counts) favCounts = st.fav_counts;
   applyAnimStatus(st);
+  applyPhStatus(st);
   updateSourceCounts(st.stats || {}); renderFavBar(); await loadFacets();
   await firstLoadQuery();
 }
@@ -1722,6 +1754,7 @@ async function bgSyncCheck() {
     if (st.scan_error) setStatus(st.scan_error);
     if ('sim_total' in st) renderSimIndexStatus(st);
     applyAnimStatus(st);
+    applyPhStatus(st);
     if (typeof st.tomato_version === 'number' && st.tomato_version !== lastTomatoVersion) { lastTomatoVersion = st.tomato_version; refreshTomatoFlags(); }
     if (!st.scanning && st.folder) {
       const nextFolder = st.folder;
@@ -1734,7 +1767,7 @@ async function bgSyncCheck() {
           : (normPath(nextFolder) !== normPath(lastScannedFolder) || !sameRootsArray(nextRoots, currentRoots))
       );
       if (switchedExternally) {
-        clearAllDrillSnapshots();
+        forgetViews();
         lastScannedFolder = nextFolder;
         currentRoots = nextRoots;
         currentLibKind = nextKind;
@@ -1753,6 +1786,7 @@ async function bgSyncCheck() {
         if (typeof st.unmatched_ai_count === 'number') { lastUnmatchedAiCount = st.unmatched_ai_count; updateQceSemiPill(); }
         if (st.fav_counts) favCounts = st.fav_counts;
         applyAnimStatus(st);
+        applyPhStatus(st);
         updateSourceCounts(st.stats || {}); renderFavBar(); loadMonthFolders();
         await loadFacets();
         await firstLoadQuery();
@@ -2607,7 +2641,7 @@ async function startScan(opts) {
   if (switchedLibrary) {
     currentItems = []; totalMatched = 0; currentPage = 1;
     libSortNormal = ''; libSortStar = '';
-    clearAllDrillSnapshots();
+    forgetViews();
     $('grid').innerHTML = ''; $('pager').style.display = 'none'; $('selBar').style.display = 'none';
     $('emptyHint').style.display = 'block';
     $('emptyHint').textContent = prevFolder ? '正在切换并扫描图库，请稍候…' : '正在扫描图库，请稍候…';
@@ -2650,9 +2684,10 @@ async function pollScanStatus() {
   if (st.library_id !== undefined) currentLibId = resolveLibraryId(st.folder || lastScannedFolder, st.library_id);
   applyLibraryMode(st.qq_library);
   applyAnimStatus(st);
+  applyPhStatus(st);
   updateSourceCounts(st.stats || {}); renderFavBar(); loadMonthFolders();
   if (firstLoadPending) { await loadFacets(); await firstLoadQuery(); } // 打开页面后的第一次：保留还原的页码，载完后选中上次那张图
-  else { loadFacets(); currentPage = 1; await runQuery(); }
+  else { loadFacets(); forgetViews(); currentPage = 1; await runQuery(); } // 重新扫描后记录编号都变了，以前记下的位置作废
   if (st.scan_error) { setStatus(st.scan_error); toast(st.scan_error, 'err'); }
 }
 
@@ -2776,7 +2811,6 @@ function restoreLastStateEarly(lastFolder, switching = false, libraryId = '') {
   }
   currentPage = Math.max(1, parseInt(s.page, 10) || 1);
   pendingSelPath = s.selectedPath ?? s.sel ?? ''; famCheckPending = !!s.family; firstLoadPending = true;
-  syncPrevDrillValues();
 }
 // 第一次显示图库：用还原的条件和页码查询；还原的模型系列在新列表里已经没有了（升级后改名）就回到全部模型（审查 B15）
 async function firstLoadQuery() {
@@ -2792,7 +2826,6 @@ async function firstLoadQuery() {
     if (pendingSelPath) selectByPath(pendingSelPath);
     pendingSelPath = '';
   }
-  syncPrevDrillValues();
 }
 function selectByPath(path) {
   const idx = currentItems.findIndex(x => x.path === path);
@@ -2830,139 +2863,15 @@ function applyAnimStatus(st) {
   if (changed && !first && $('sourceFilter').value === 'anim' && !isScanning && !pageDragging) runQuery({ keepScroll: true });
 }
 
-const DRILL_DIMS = ['qq', 'model', 'group', 'similar'];
-const drillSnapshots = { qq: null, model: null, group: null, similar: null };
-let prevDrillValues = { qq: '', model: '', group: '', similar: false };
-let pendingDrillExits = { qq: false, model: false, group: false, similar: false };
-let pendingDrillRestore = null;
-
-function drillDimValue(dim) {
-  if (dim === 'qq') return $('qqInput').value.trim();
-  if (dim === 'model') return $('modelFilter').value;
-  if (dim === 'group') return $('groupFilter').value;
-  if (dim === 'similar') return !!similarState;
-  return '';
-}
-function isDrillActive(dim, val) {
-  return dim === 'similar' ? !!val : Boolean(val);
-}
-function drillLibraryId() {
-  return currentLibId || (currentLibKind + '|' + normPath(lastScannedFolder));
-}
-function drillBaseKey(dim) {
-  const dr = getDateRange();
-  return JSON.stringify({
-    source: $('sourceFilter').value,
-    family: dim === 'model' ? '' : $('modelFilter').value,
-    account: $('accountFilter').value,
-    group: dim === 'group' ? '' : $('groupFilter').value,
-    origin: $('originFilter').value,
-    subdir: $('subdirFilter').value,
-    date: $('dateFilter').value,
-    date_from: dr.date_from,
-    date_to: dr.date_to,
-    prompt: $('promptInput').value,
-    scope: $('scopeSelect').value,
-    qq: dim === 'qq' ? '' : $('qqInput').value.trim(),
-    fav: favOnly,
-    star: starOnly,
-    sort: $('sortSelect').value,
-    only_checked: onlyChecked ? Array.from(checkedIds).sort((a, b) => a - b) : [],
-    page_size: pageSize,
-    similar: dim === 'similar' ? '' : (similarState ? String(similarState.id) : '')
-  });
-}
-function pickDrillAnchorItem(preferredItem) {
-  if (preferredItem && !preferredItem.drop && currentItems.some(x => x.id === preferredItem.id)) return preferredItem;
-  if (selectedItem && !selectedItem.drop && currentItems.some(x => x.id === selectedItem.id)) return selectedItem;
-  const wrap = document.querySelector('.gallery-wrap'), grid = $('grid');
-  if (wrap && grid) {
-    const wt = wrap.getBoundingClientRect().top;
-    for (const el of grid.querySelectorAll('.card')) {
-      const r = el.getBoundingClientRect();
-      if (r.bottom > wt + 1) {
-        const it = cardItem(el);
-        if (it) return it;
-      }
-    }
-  }
-  return currentItems[0] || preferredItem || selectedItem || null;
-}
-function captureDrillSnapshot(dim, preferredItem) {
-  if (drillSnapshots[dim] || !lastScannedFolder) return;
-  const wrap = document.querySelector('.gallery-wrap');
-  const anchor = pickDrillAnchorItem(preferredItem);
-  const targetLogicalId = anchor && anchor.id ? anchor.id : 0;
-  const targetPath = anchor && anchor.path ? anchor.path : '';
-  let cardViewportOffset = null;
-  if (wrap && targetLogicalId) {
-    const el = document.querySelector(`#grid .card[data-id='${targetLogicalId}']`);
-    if (el) cardViewportOffset = el.getBoundingClientRect().top - wrap.getBoundingClientRect().top;
-  }
-  const fallbackScrollTop = wrap ? wrap.scrollTop : 0;
-  const maxScroll = wrap ? Math.max(0, wrap.scrollHeight - wrap.clientHeight) : 0;
-  const fallbackScrollRatio = maxScroll > 0 ? fallbackScrollTop / maxScroll : 0;
-  drillSnapshots[dim] = {
-    libraryId: drillLibraryId(),
-    baseKey: drillBaseKey(dim),
-    targetLogicalId,
-    targetPath,
-    fallbackPage: Math.max(1, currentPage),
-    cardViewportOffset,
-    fallbackScrollTop,
-    fallbackScrollRatio
-  };
-}
-function consumeDrillSnapshot(dim) {
-  const snap = drillSnapshots[dim];
-  drillSnapshots[dim] = null;
-  pendingDrillExits[dim] = false;
-  if (!snap) return null;
-  if (snap.libraryId !== drillLibraryId() || snap.baseKey !== drillBaseKey(dim)) return null;
-  return snap;
-}
-function syncPrevDrillValues() {
-  for (const dim of DRILL_DIMS) {
-    prevDrillValues[dim] = drillDimValue(dim);
-    pendingDrillExits[dim] = false;
-  }
-}
-function clearAllDrillSnapshots() {
-  pendingDrillRestore = null;
-  for (const dim of DRILL_DIMS) {
-    drillSnapshots[dim] = null;
-    prevDrillValues[dim] = drillDimValue(dim);
-    pendingDrillExits[dim] = false;
-  }
-}
-
-function filterByQq(qq, anchorItem) {
-  const nextVal = String(qq || '').trim();
-  if (!isDrillActive('qq', prevDrillValues.qq) && isDrillActive('qq', nextVal) && !drillSnapshots.qq) {
-    captureDrillSnapshot('qq', anchorItem);
-  }
-  document.getElementById('qqInput').value = nextVal;
-  prevDrillValues.qq = nextVal;
-  pendingDrillExits.qq = false;
+function filterByQq(qq) {
+  document.getElementById('qqInput').value = String(qq || '').trim();
   renderFavBar(); resetPageAndQuery();
 }
-function filterByCardQq(idx) { const it = currentItems[idx]; if (it && it.sender_qq) filterByQq(it.sender_qq, it); }
-function filterBySelectedQq() { if (selectedItem && selectedItem.sender_qq) filterByQq(selectedItem.sender_qq, selectedItem); }
-function filterByCardModel(idx) { const it = currentItems[idx]; if (it && it.family) setModelFilter(it.family, it); }
-function filterBySelectedModel() { if (selectedItem && selectedItem.family) setModelFilter(selectedItem.family, selectedItem); }
+function filterByCardQq(idx) { const it = currentItems[idx]; if (it && it.sender_qq) filterByQq(it.sender_qq); }
+function filterBySelectedQq() { if (selectedItem && selectedItem.sender_qq) filterByQq(selectedItem.sender_qq); }
+function filterByCardModel(idx) { const it = currentItems[idx]; if (it && it.family) setModelFilter(it.family); }
+function filterBySelectedModel() { if (selectedItem && selectedItem.family) setModelFilter(selectedItem.family); }
 function onQqInput() {
-  const nowVal = $('qqInput').value.trim();
-  const wasActive = isDrillActive('qq', prevDrillValues.qq);
-  const nowActive = isDrillActive('qq', nowVal);
-  if (!wasActive && nowActive && !drillSnapshots.qq) {
-    captureDrillSnapshot('qq');
-    pendingDrillExits.qq = false;
-  } else if (wasActive && !nowActive) {
-    pendingDrillExits.qq = true;
-  } else if (nowActive) {
-    pendingDrillExits.qq = false;
-  }
-  prevDrillValues.qq = nowVal;
   renderFavBar(); scheduleQuery();
 }
 // 输入框右边的 ×：清空后照常触发输入处理（重新查询、刷新 QQ 收藏栏），光标留在框里
@@ -2980,72 +2889,92 @@ function resetFilters() {
   onlyChecked = false;
   $('dateFilter').value = ''; lsSet('tf_date', ''); $('dateCustom').style.display = 'none';
   $('presetSelect').value = '';
-  similarState = null;
-  clearAllDrillSnapshots();
-  renderFavBar(); resetPageAndQuery();
+  renderFavBar(); resetPageAndQuery({ fresh: true }); // 「重置」是从头开始：回到第 1 页最上面，不还原以前看到的位置
 }
 function scheduleQuery() { if (queryTimer) clearTimeout(queryTimer); queryTimer = setTimeout(resetPageAndQuery, 220); }
-function resetPageAndQuery() {
-  const hadSimilar = !!similarState;
-  similarState = null;
-  let restoreSnap = null;
-  for (const dim of ['qq', 'model', 'group']) {
-    const curVal = drillDimValue(dim);
-    const prevVal = prevDrillValues[dim];
-    const wasActive = isDrillActive(dim, prevVal);
-    const nowActive = isDrillActive(dim, curVal);
-    if (!wasActive && nowActive && !drillSnapshots[dim]) {
-      captureDrillSnapshot(dim);
-      pendingDrillExits[dim] = false;
-    } else if ((wasActive && !nowActive) || (pendingDrillExits[dim] && !nowActive)) {
-      const candidate = consumeDrillSnapshot(dim);
-      if (candidate && !restoreSnap) restoreSnap = candidate;
-    }
-    prevDrillValues[dim] = curVal;
-    pendingDrillExits[dim] = false;
+// 改了筛选条件就退出「找相似图」；这组条件以前看过就回到当时的位置（见下面「返回上一步的位置」）
+function resetPageAndQuery(o) { rememberView(); similarState = null; queryNewView(o); }
+
+// ===== 返回上一步的位置：每组筛选条件（含只看星标 / 找相似图 / 只看已勾选）各记一份「看到哪里」 =====
+// 离开时记下页码、滚动位置、选中的图；之后回到同样的条件（退出只看星标、退出找相似图、清空搜索框、来源切回去……）就还原，
+// 以前一律回到第 1 页。只记在这个网页里（刷新页面、重新扫描后清空），最多记 40 组。
+const viewMemory = new Map(); // 条件 → { page, jumpId, anchor, boxes, sel }
+let shownViewKey = '';        // 网格里现在显示的结果对应的条件
+let pendingViewRestore = null;
+function buildQueryParams() {
+  const params = getFilterParams();
+  if (similarState) { params.similar_to = similarState.id; params.similar_scope = similarState.scope || 'all'; params.similar_threshold = similarState.threshold; params.similar_rot = similarState.rot; params.similar_flip = similarState.flip; }
+  return params;
+}
+function viewKeyOf(params) {
+  const p = Object.assign({}, params);
+  ['page', 'page_size', 'keep_ids', 'jump_date', 'jump_id'].forEach(k => delete p[k]); // keep_ids：只看星标时刚取消的图，不算换了条件
+  if (Array.isArray(p.only_ids)) p.only_ids = p.only_ids.slice().sort((a, b) => a - b).join(',');
+  return JSON.stringify([currentLibId || lastScannedFolder || '', runId || '', p]);
+}
+function rememberView() {
+  if (!shownViewKey || !currentItems.length) return;
+  const anchor = captureScrollAnchor(), boxes = {};
+  // 选中的图在视野里：优先按它对齐（期间新收了图、瀑布流排法变了时，至少选中的那张回到原来的屏幕位置）
+  if (anchor && anchor.anchors && selectedItem && !selectedItem.drop) {
+    const el = $('grid').querySelector(`.card[data-id='${selectedItem.id}']`), wrap = document.querySelector('.gallery-wrap');
+    if (el && wrap) { const wr = wrap.getBoundingClientRect(), r = el.getBoundingClientRect(); if (r.bottom > wr.top && r.top < wr.bottom) anchor.anchors.unshift({ id: String(selectedItem.id), off: r.top - wr.top }); }
   }
-  if (hadSimilar && drillSnapshots.similar) {
-    drillSnapshots.similar = null;
-    prevDrillValues.similar = false;
-    pendingDrillExits.similar = false;
-  }
-  if (restoreSnap) {
-    pendingDrillRestore = restoreSnap;
-    currentPage = restoreSnap.fallbackPage;
-    clearSelection();
-    runQuery({
-      resetAnchor: true,
-      jumpId: restoreSnap.targetLogicalId || undefined,
-      drillRestore: restoreSnap
-    });
-    return;
-  }
-  pendingDrillRestore = null;
-  currentPage = 1; clearSelection(); runQuery({ resetAnchor: true });
-} // 改了筛选条件就退出「找相似图」
+  // 瀑布流：记下每张卡片的比例，回来时直接按原来的高度排，不会先挤成一团再慢慢展开
+  if (isMasonry()) $('grid').querySelectorAll('.card').forEach(el => { const tb = el.querySelector('.thumb-box'); boxes[el.dataset.id] = { span: el.style.gridRowEnd || '', ar: (tb && tb.dataset.ar) || '' }; });
+  const first = anchor && anchor.anchors && anchor.anchors[0];
+  viewMemory.delete(shownViewKey);
+  viewMemory.set(shownViewKey, {
+    page: currentPage, anchor, boxes,
+    jumpId: first ? Number(first.id) : currentItems[0].id, // 按图找页码：期间新收了图、页码挪了也能回到同一张图
+    sel: selectedItem && !selectedItem.drop ? selectedItem.id : 0
+  });
+  while (viewMemory.size > 40) viewMemory.delete(viewMemory.keys().next().value);
+}
+function forgetViews() { viewMemory.clear(); shownViewKey = ''; pendingViewRestore = null; }
+// 换了条件后查询：以前看过这组条件就回到当时的页码、滚动位置和选中的图，否则从第 1 页最上面开始
+async function queryNewView(o) {
+  o = o || {};
+  const v = o.fresh ? null : viewMemory.get(viewKeyOf(buildQueryParams()));
+  shownViewKey = '';
+  clearSelection();
+  if (!v) { pendingViewRestore = null; currentPage = 1; return runQuery({ resetAnchor: true, anchor: { atTop: true } }); }
+  pendingViewRestore = v;
+  currentPage = v.page;
+  const res = await runQuery({ resetAnchor: true, jumpId: v.jumpId, anchor: v.anchor, boxes: v.boxes });
+  if (!res) return res;
+  if (pendingViewRestore === v) pendingViewRestore = null;
+  if (!v.sel) return res;
+  const i = currentItems.findIndex(x => x.id === v.sel);
+  if (i >= 0) selectCard(i, document.querySelector(`#grid .card[data-id='${v.sel}']`), true); // 不再滚动：位置已经按记下的还原
+  return res;
+}
 
 let querySeq = 0;
 // opts.jumpDate / opts.jumpId：让后台算出这一天 / 这张图在第几页
 async function runQuery(opts) {
   opts = opts || {};
-  if (!opts.drillRestore && pendingDrillRestore && opts.keepScroll) {
-    currentPage = pendingDrillRestore.fallbackPage;
-    opts = {
-      ...opts,
-      jumpId: opts.jumpId || pendingDrillRestore.targetLogicalId || undefined,
-      drillRestore: pendingDrillRestore
-    };
+  if (opts.keepScroll && !opts.anchor && pendingViewRestore) {
+    const pv = pendingViewRestore;
+    currentPage = pv.page;
+    opts = Object.assign({}, opts, {
+      resetAnchor: true,
+      jumpId: pv.jumpId,
+      anchor: pv.anchor,
+      boxes: pv.boxes,
+      viewRestore: pv
+    });
   }
   stopScrollKeep();
   const seq = ++querySeq;
-  const params = getFilterParams(); params.page = currentPage; params.page_size = pageSize;
-  if (similarState) { params.similar_to = similarState.id; params.similar_scope = similarState.scope || 'all'; params.similar_threshold = similarState.threshold; params.similar_rot = similarState.rot; params.similar_flip = similarState.flip; }
+  const params = buildQueryParams(); params.page = currentPage; params.page_size = pageSize;
   if (opts.jumpDate) params.jump_date = opts.jumpDate;
   if (opts.jumpId) params.jump_id = opts.jumpId;
   const res = await api('/api/query', params);
   if (seq !== querySeq) return null; // 快速连续改筛选时，丢弃先发后到的旧结果
   if (res.error) { setStatus('查询失败：' + res.error); return null; }
   if (res.run_id) runId = res.run_id;
+  shownViewKey = viewKeyOf(params);
   const prevPage = currentPage;
   totalMatched = res.total || 0; currentItems = res.items || [];
   if (res.page) currentPage = res.page; // 后台会把超出范围的页码夹回来（数据变少后不会停在空页，审查 F3）
@@ -3067,6 +2996,7 @@ async function runQuery(opts) {
         JSON.stringify(refreshed.account_labels || []) !== JSON.stringify(oldItem.account_labels || []);
       const promptChanged = refreshed.prompt !== oldItem.prompt || refreshed.prompt_len !== oldItem.prompt_len ||
         refreshed.source !== oldItem.source || refreshed.tomato !== oldItem.tomato;
+      const phChanged = (refreshed.ph || '') !== (oldItem.ph || '') || (refreshed.ph_exc || '') !== (oldItem.ph_exc || '');
       if (!fileChanged && oldItem._dims !== undefined) refreshed._dims = oldItem._dims;
       selectedItem = refreshed;
       if (titleChanged) $('sideTitle').textContent = refreshed.name;
@@ -3083,9 +3013,10 @@ async function runQuery(opts) {
         }
       }
       if (senderOrTimeChanged) updateSideQqPanel();
-      if (fileChanged || modelChanged || senderOrTimeChanged || promptChanged || titleChanged) {
+      if (fileChanged || modelChanged || senderOrTimeChanged || promptChanged || titleChanged || phChanged) {
         renderSideMeta(refreshed);
         renderSideTomato();
+        renderSidePh();
         updateStarButtons();
       }
       if (fileChanged) {
@@ -3109,6 +3040,14 @@ async function runQuery(opts) {
   setStatus(formatStatusCount(totalMatched));
   renderSimilarBar(res.similar || null);
   renderGrid(opts);
+  if (opts.viewRestore) {
+    const vr = opts.viewRestore;
+    if (pendingViewRestore === vr) pendingViewRestore = null;
+    if (vr.sel && !selectedItem) {
+      const i = currentItems.findIndex(x => x.id === vr.sel);
+      if (i >= 0) selectCard(i, document.querySelector(`#grid .card[data-id='${vr.sel}']`), true);
+    }
+  }
   updateBrowseTips();
   saveLastState();
   if (watchPendingChanges && currentPage === 1) dismissNotice(); // 已经刷新到第一页，新图已在眼前
@@ -3119,15 +3058,15 @@ function renderGrid(opts) {
   opts = opts || {};
   const grid = $('grid'), empty = $('emptyHint'), pager = $('pager');
   // keepScroll（新图自动刷新）：记下正在看的位置；瀑布流里已有的卡片沿用原来的跨行数和比例，重画时不会先被压扁
-  const anchor = opts.keepScroll ? captureScrollAnchor() : null;
-  const prevBox = {};
+  // opts.anchor / opts.boxes：回到以前看过的条件时，按当时记下的位置和卡片比例还原（queryNewView）
+  const anchor = opts.keepScroll ? captureScrollAnchor() : (opts.anchor || null);
+  const prevBox = Object.assign({}, opts.boxes || {});
   if (opts.keepScroll && isMasonry()) grid.querySelectorAll('.card').forEach(el => { const tb = el.querySelector('.thumb-box'); prevBox[el.dataset.id] = { span: el.style.gridRowEnd || '', ar: (tb && tb.dataset.ar) || '' }; });
   $('selBar').style.display = checkedIds.size > 0 ? 'flex' : 'none'; // 只有勾选了图片才显示，平时把空间让给图片
   if (currentItems.length === 0) {
     grid.innerHTML = ''; empty.style.display = 'block'; pager.style.display = 'none';
     empty.textContent = $('sourceFilter').value === 'anim' && animIncomplete() ? `后台正在识别动图（已检查 ${animInfo.done} / ${animInfo.total} 张），认出来的会自动出现在这里` : similarState ? '没有找到相似的图：可以在上方把「相似程度」改成「宽松」试试；后台相似图索引没建完时，没算到的图也找不到' : activeFilterList().length ? '没有符合筛选条件的图片（可以在上方关掉几个筛选条件，或点「重置」）'
       : (lastScannedFolder ? '这个文件夹里没有找到图片（图片在子文件夹里的话，勾上「包含子目录」再点「扫描 / 刷新」）' : '还没有选图库：点左上角「选择图库目录」开始，或者把图片拖进来查看元数据');
-    if (opts.drillRestore && pendingDrillRestore === opts.drillRestore) pendingDrillRestore = null;
     refreshCheckedUI(); return;
   }
   empty.style.display = 'none'; applyGridCols();
@@ -3164,25 +3103,8 @@ function renderGrid(opts) {
   const sortVal2 = $('sortSelect').value;
   $('jumpDate').disabled = !(sortVal2 === 'new' || sortVal2 === 'old');
   refreshCheckedUI();
-  let drillAnchor = null;
-  if (opts.drillRestore) {
-    const dr = opts.drillRestore;
-    let idx = dr.targetLogicalId ? currentItems.findIndex(x => x.id === dr.targetLogicalId) : -1;
-    if (idx < 0 && dr.targetPath) idx = currentItems.findIndex(x => x.path === dr.targetPath);
-    if (idx >= 0) {
-      const card = document.querySelector(`#grid .card[data-id='${currentItems[idx].id}']`);
-      selectCard(idx, card, { suppressScrollIntoView: true });
-      if (dr.cardViewportOffset !== null && dr.cardViewportOffset !== undefined) {
-        drillAnchor = { targetId: currentItems[idx].id, off: dr.cardViewportOffset };
-      }
-    } else {
-      currentPage = Math.max(1, Math.min(totalPages, currentPage));
-      drillAnchor = { fallbackRatio: dr.fallbackScrollRatio || 0, fallbackTop: dr.fallbackScrollTop || 0 };
-    }
-    if (pendingDrillRestore === dr) pendingDrillRestore = null;
-  }
   if (isMasonry()) layoutMasonry();
-  keepScrollAfterRender(drillAnchor || anchor);
+  keepScrollAfterRender(anchor);
 }
 // 双击卡片看大图；双击落在勾选框 / 星标 / 发送者 / 模型名上时不算（快速点两下勾选框以前会弹出大图，审查 F7）
 function onCardDblClick(e, idx, el) {
@@ -3190,7 +3112,7 @@ function onCardDblClick(e, idx, el) {
   openCardInLightbox(idx, el);
 }
 
-function selectCard(idx, cardEl, opts) {
+function selectCard(idx, cardEl, noScroll) {
   if (dropMode) { if (dropSaved) dropSaved.item = currentItems[idx] || null; return; } // 正在看拖进来的图：关大图后再显示这次选中的（审查 B13）
   const nextItem = currentItems[idx];
   if (activeNativeDrag && (!nextItem || activeNativeDrag.id !== nextItem.id)) cancelNativeDrag('selection-change');
@@ -3198,7 +3120,7 @@ function selectCard(idx, cardEl, opts) {
   document.querySelectorAll('.card.active').forEach(c => c.classList.remove('active'));
   if (cardEl) cardEl.classList.add('active');
   renderSidePanel(selectedItem);
-  if (cardEl && !(opts && opts.suppressScrollIntoView)) cardEl.scrollIntoView({ block: 'nearest' });
+  if (cardEl && !noScroll) cardEl.scrollIntoView({ block: 'nearest' });
   saveLastState();
   if (lbOpen) lbRender();
 }
@@ -3255,6 +3177,7 @@ function renderSidePanel(it) {
   renderSideMeta(it);
   loadItemDims(it);
   renderSideTomato();
+  renderSidePh();
   const dn = $('sideDropNote');
   if (it.drop) {
     dn.style.display = 'block';
@@ -3285,14 +3208,14 @@ function gotoPage(n) {
   if (!(n >= 1)) { $('pageInput').value = String(currentPage); return; }
   n = Math.min(total, Math.max(1, Math.floor(n)));
   if (n === currentPage) { $('pageInput').value = String(currentPage); return; }
-  pendingDrillRestore = null;
+  pendingViewRestore = null;
   cancelNativeDrag('page-change');
   currentPage = n; runQuery(); document.querySelector('.gallery-wrap').scrollTop = 0;
 }
 async function jumpToDate() {
   const d = $('jumpDate').value;
   if (!d) return;
-  pendingDrillRestore = null;
+  pendingViewRestore = null;
   const res = await runQuery({ jumpDate: d });
   if (!res) return;
   document.querySelector('.gallery-wrap').scrollTop = 0;
@@ -3377,7 +3300,7 @@ function renderModelOptions(keep) {
   const srcRaw = document.getElementById('sourceFilter').value, src = (srcRaw === 'meta' || srcRaw === 'anim' || srcRaw === 'ai') ? 'all' : (srcRaw === 'tomato' ? 'none' : srcRaw); // 有元数据 / 动图 / AI 图：模型列表同全部来源；小番茄无模型
   const list = (facets && facets.families) || [];
   let html = `<option value=''>全部模型</option>`;
-  if (src === 'none') { sel.innerHTML = html; sel.value = ''; sel.disabled = true; return; }
+  if (src === 'none' || src === 'filtered') { sel.innerHTML = html; sel.value = ''; sel.disabled = true; return; } // 无数据 / 过滤图：没有可选的模型
   sel.disabled = false;
   const merge = items => {
     const m = new Map();
@@ -3421,16 +3344,11 @@ function renderModelOptions(keep) {
 }
 // 切换来源：模型列表跟着换；原来选的系列在新来源里没有就回到「全部模型」
 function onSourceChange() { renderModelOptions(); resetPageAndQuery(); }
-function setModelFilter(family, anchorItem) {
+function setModelFilter(family) {
   const sel = document.getElementById('modelFilter');
-  if (!isDrillActive('model', prevDrillValues.model) && family && !drillSnapshots.model && !sel.disabled) {
-    captureDrillSnapshot('model', anchorItem);
-  }
   if (sel.disabled) { document.getElementById('sourceFilter').value = 'all'; }
   renderModelOptions(family);
   sel.value = family;
-  prevDrillValues.model = sel.value;
-  pendingDrillExits.model = false;
   resetPageAndQuery();
 }
 
@@ -3637,23 +3555,31 @@ async function inspectDroppedFiles(files) {
   if (fails.length) toast(`有 ${fails.length} 张没读出来：\n` + fails.slice(0, 5).join('\n') + (fails.length > 5 ? '\n…' : ''), 'err', { timeout: 8000 });
 }
 function openDropLightbox(idx) {
-  if (!dropMode) dropSaved = { item: selectedItem, detail: currentDetail };
+  // lb：拖进来时正开着大图，记下那张的信息栏开关和缩放位置，关掉拖入的图时回到它（closeLightbox → returnFromDropToLightbox）
+  if (!dropMode) dropSaved = { item: selectedItem, detail: currentDetail, lb: lbOpen && selectedItem ? { info: lbInfoOn, view: { scale: lbView.scale, tx: lbView.tx, ty: lbView.ty, fit: lbView.fit } } : null };
   dropMode = true; dropIdx = idx; selectedItem = dropList[idx];
   $('lightbox').classList.add('drop-mode');
   if (lbOpen) { applyDropInfoRule(); lbRender(); } else openLightbox();
 }
-// 拖入的图：有元数据一律展开右边信息栏；没有元数据也默认展开，用户在看无元数据的拖入图时关掉了，就记住（localStorage tf_drop_nometa_info=0），
-// 下次拖入无元数据的图也不展开，改为在信息按钮下面提示「无元数据」1 秒后淡出。不改平时大图的设置（tf_lb_info）
+// 大图信息栏开不开（用户定的规则）：有元数据的图（图库的、拖入的都一样）打开 / 翻到时一律打开信息栏；
+// 只有无元数据的图记住开关（localStorage tf_nometa_info，默认打开）：在无元数据的图上关掉就记成 0，下次打开 / 翻到 / 拖入无元数据的图保持关闭，
+// 并在信息按钮下面提示「无元数据」。在有元数据的图上手动开关只管当前这张，不记住。
 function dropHasMeta(it) { return !!(it && it.source && it.source !== 'none'); }
-function dropInfoDefault(it) { return dropHasMeta(it) || lsGet('tf_drop_nometa_info') !== '0'; }
-function applyDropInfoRule() {
-  if (!dropMode) return;
-  const on = dropInfoDefault(selectedItem);
-  if (on !== lbInfoOn) { lbInfoOn = on; $('lightbox').classList.toggle('with-info', on); }
+(function migrateNoMetaInfo() {
+  if (lsGet('tf_nometa_info')) return;
+  const old = lsGet('tf_drop_nometa_info') || lsGet('tf_lb_info'); // 旧版：拖入的图 / 图库大图各记一份；用户关过的沿用为「无元数据的图关着」
+  if (old === '0' || old === '1') lsSet('tf_nometa_info', old);
+})();
+function infoDefaultFor(it) { return dropHasMeta(it) || lsGet('tf_nometa_info') !== '0'; }
+function applyInfoRule() {
+  if (!selectedItem) return;
+  const on = infoDefaultFor(selectedItem);
+  if (on !== lbInfoOn) { lbInfoOn = on; $('lightbox').classList.toggle('with-info', on); $('lbInfoBtn').classList.toggle('active', on); }
   maybeNoMetaHint();
 }
+function applyDropInfoRule() { applyInfoRule(); }
 let noMetaHintTimer = 0;
-// 大图里换到一张无元数据的图（打开、翻页、拖入）且信息栏关着时提示；图库的图按平时记住的开关（tf_lb_info），拖入的图按 tf_drop_nometa_info
+// 大图里换到一张无元数据的图（打开、翻页、拖入）且信息栏关着时提示
 function maybeNoMetaHint() {
   if (lbOpen && !lbInfoOn && selectedItem && !dropHasMeta(selectedItem)) showNoMetaHint(); else hideNoMetaHint(); // 直接算位置（getBoundingClientRect 会同步排版），不用 rAF：窗口被挡住时 rAF 会暂停
 }
@@ -3715,7 +3641,7 @@ function refreshCheckedUI() {
 }
 function onGlobalKey(e) {
   if (isModalOpen()) {
-    if (e.key === 'Escape' && $('choiceModal').style.display === 'none') { if ($('qceModal').style.display !== 'none') closeQceSettings(); ['healthModal', 'helpModal', 'guideModal'].forEach(closeModal); }
+    if (e.key === 'Escape' && $('choiceModal').style.display === 'none') { if ($('qceModal').style.display !== 'none') closeQceSettings(); if ($('phModal').style.display !== 'none') { if (phView === 'list') closePhModal(); else renderPhList(); } ['healthModal', 'helpModal', 'guideModal'].forEach(closeModal); }
     return;
   }
   if (e.key === 'Escape' && isQceMenuOpen()) { closeQceMenu(); e.preventDefault(); return; }
@@ -3878,13 +3804,8 @@ async function loadSources(it) {
 }
 function filterByGroup(id) {
   const sel = document.getElementById('groupFilter');
-  if (!isDrillActive('group', prevDrillValues.group) && id && !drillSnapshots.group) {
-    captureDrillSnapshot('group', selectedItem);
-  }
   if (!Array.from(sel.options).some(o => o.value === id)) { const o = document.createElement('option'); o.value = id; o.text = id; sel.add(o); }
   sel.value = id;
-  prevDrillValues.group = sel.value;
-  pendingDrillExits.group = false;
   resetPageAndQuery();
 }
 
@@ -4074,9 +3995,7 @@ function openLightbox() {
   hideScanGuide(); closeFolderFavMenu(); closeOptMenu(); closeSideDd(); if (isQceMenuOpen()) closeQceMenu(); // 气泡和下拉菜单不能浮在大图上（审查 B14）
   lbOpen = true;
   if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); // 焦点留在下面的按钮上时 Enter 会误触它
-  // v1.6 前默认不显示、旧版记下的「关」是在旧默认下存的：升级后清掉一次，改成默认显示
-  if (!lsGet('tf_lb_info_v2')) { lsSet('tf_lb_info', ''); lsSet('tf_lb_info_v2', '1'); }
-  lbInfoOn = dropMode ? dropInfoDefault(selectedItem) : lsGet('tf_lb_info') !== '0'; // 默认显示信息栏；用户关掉（I 键 / 信息按钮）后记住，下次打开大图也保持关闭（拖入的图另算，见 applyDropInfoRule）
+  lbInfoOn = infoDefaultFor(selectedItem); // 有元数据一律打开；无元数据按记住的开关（见 applyInfoRule）
   const box = $('lightbox');
   box.classList.toggle('with-info', lbInfoOn);
   box.style.display = 'block';
@@ -4087,20 +4006,36 @@ function openLightbox() {
 let swallowClicksUntil = 0;
 document.addEventListener('click', e => { if (Date.now() < swallowClicksUntil) { e.stopPropagation(); e.preventDefault(); } }, true);
 document.addEventListener('dblclick', e => { if (Date.now() < swallowClicksUntil) { e.stopPropagation(); e.preventDefault(); } }, true);
-function closeLightbox(fromClick) {
+// force：一定关掉（拖入的图里点「在图库里找原图 / 相似图」时用），不回到拖入前的大图
+function closeLightbox(fromClick, force) {
+  if (fromClick) swallowClicksUntil = Date.now() + 450;
+  if (dropMode && !force && returnFromDropToLightbox()) return;
   lbOpen = false; lbView.drag = null;
   const box = $('lightbox');
   box.style.display = 'none'; box.classList.remove('dragging');
-  if (fromClick) swallowClicksUntil = Date.now() + 450;
   hideNoMetaHint();
   if (dropMode) leaveDropMode();
   mountSideInLightbox(false);
 }
+// 看大图时拖进来图片，关掉拖入的图：回到原来那张大图（信息栏开关、缩放位置照旧），而不是直接回到图库；再关一次才回图库
+let lbViewRestore = null; // { id, scale, tx, ty }：原图加载完后按它摆放，不按窗口适应
+function returnFromDropToLightbox() {
+  const lb = dropSaved && dropSaved.lb;
+  if (!lb) return false;
+  leaveDropMode();
+  if (!selectedItem) return false; // 原来那张已经不在当前列表里：照常关闭
+  lbView.drag = null; $('lightbox').classList.remove('dragging');
+  hideNoMetaHint();
+  lbViewRestore = lb.view.fit ? null : { id: String(selectedItem.id), scale: lb.view.scale, tx: lb.view.tx, ty: lb.view.ty };
+  lbRender();
+  if (lbInfoOn !== lb.info) { lbInfoOn = lb.info; $('lightbox').classList.toggle('with-info', lbInfoOn); $('lbInfoBtn').classList.toggle('active', lbInfoOn); renderLbSide(); }
+  maybeNoMetaHint();
+  return true;
+}
 // 大图右侧信息栏（I 键）：提示词、发送者、群、模型（审查功能建议 7）
 function lbToggleInfo() {
   lbInfoOn = !lbInfoOn;
-  if (!dropMode) lsSet('tf_lb_info', lbInfoOn ? '1' : '0'); // 看拖入的图时不改平时的设置
-  else if (!dropHasMeta(selectedItem)) lsSet('tf_drop_nometa_info', lbInfoOn ? '1' : '0'); // 拖入无元数据的图：记住开关，下次拖入无元数据的图照这个来
+  if (!dropHasMeta(selectedItem)) lsSet('tf_nometa_info', lbInfoOn ? '1' : '0'); // 只有无元数据的图记住开关；有元数据的图手动开关只管当前这张
   if (lbInfoOn) hideNoMetaHint();
   $('lightbox').classList.toggle('with-info', lbInfoOn);
   if (lbView.fit) lbFit();
@@ -4173,7 +4108,13 @@ function lbZoomBy(f, cx, cy) { lbZoomTo(lbView.scale * f, cx, cy); }
 function initLightboxViewer() {
   const box = document.getElementById('lightbox'), stage = document.getElementById('lbStage'), img = document.getElementById('lbImg');
   const loading = document.getElementById('lbLoading');
-  img.addEventListener('load', () => { lbView.natW = img.naturalWidth; lbView.natH = img.naturalHeight; $('lbRes').textContent = img.naturalWidth + ' × ' + img.naturalHeight; lbFit(); img.style.visibility = 'visible'; loading.style.display = 'none'; });
+  img.addEventListener('load', () => {
+    lbView.natW = img.naturalWidth; lbView.natH = img.naturalHeight; $('lbRes').textContent = img.naturalWidth + ' × ' + img.naturalHeight;
+    const rv = lbViewRestore; lbViewRestore = null;
+    if (rv && rv.id === img.dataset.id) { lbView.scale = rv.scale; lbView.tx = rv.tx; lbView.ty = rv.ty; lbView.fit = false; lbApply(); } // 从拖入的图回来：恢复原来的缩放位置
+    else lbFit();
+    img.style.visibility = 'visible'; loading.style.display = 'none';
+  });
   img.addEventListener('error', () => { loading.textContent = '原图加载失败（文件可能已被移动或删除）'; loading.style.display = 'block'; });
   stage.addEventListener('wheel', e => {
     if (!lbOpen) return;
@@ -4273,7 +4214,7 @@ function lbRender() {
     loading.style.display = 'block';
     img.dataset.id = String(selectedItem.id);
     img.src = imgUrl(selectedItem);
-    maybeNoMetaHint(); // 换了一张图：无元数据且信息栏关着时提示
+    applyInfoRule(); // 换了一张图：有元数据打开信息栏，无元数据按记住的开关（关着时提示）
   } else if (lbView.fit) lbFit();
   const tail = ` · ${selectedItem.name} · ${selectedItem.date || ''}${selectedItem.model ? ' · ' + selectedItem.model : ''}${selectedItem.untomato ? ' · 已解除小番茄混淆' : ''}${selectedItem.tomato && !selectedItem.drop ? ' · 小番茄混淆图（已自动还原）' : ''}`;
   if (dropMode) $('lbInfo').textContent = `拖入的图片 ${dropIdx + 1} / ${dropList.length}` + tail;
@@ -4320,39 +4261,18 @@ async function copySelectedImage() {
 let similarState = null; // { id, name, level }
 function startSimilar(it) {
   if (!it) return;
-  if (lbOpen) closeLightbox();
-  const anchorTarget = it.drop ? pickDrillAnchorItem(null) : it;
-  if (!similarState && !drillSnapshots.similar) {
-    captureDrillSnapshot('similar', anchorTarget);
-  }
+  if (lbOpen) closeLightbox(false, true); // 一定关掉大图（拖入的图里点找相似图时，不回到拖入前的大图）
+  rememberView(); // 退出找相似图时回到这里
   similarState = { id: it.id, name: it.name, scope: (similarState && similarState.scope) || 'all', ...similarPrefs() };
-  prevDrillValues.similar = true;
-  pendingDrillExits.similar = false;
+  shownViewKey = '';
   currentPage = 1; clearSelection();
-  runQuery({ resetAnchor: true }).then(() => { // 选中「本图」，右边信息栏显示它
+  runQuery({ resetAnchor: true, anchor: { atTop: true } }).then(() => { // 选中「本图」，右边信息栏显示它
     const i = currentItems.findIndex(x => x.is_target);
     if (i >= 0) selectCard(i, document.querySelector(`#grid .card[data-id='${currentItems[i].id}']`));
   });
-  const g = document.querySelector('.gallery-wrap'); if (g) g.scrollTop = 0;
 }
-function exitSimilar() {
-  if (!similarState) return;
-  similarState = null;
-  prevDrillValues.similar = false;
-  pendingDrillExits.similar = false;
-  const restoreSnap = consumeDrillSnapshot('similar');
-  if (restoreSnap) {
-    currentPage = restoreSnap.fallbackPage;
-    clearSelection();
-    runQuery({
-      resetAnchor: true,
-      jumpId: restoreSnap.targetLogicalId || undefined,
-      drillRestore: restoreSnap
-    });
-    return;
-  }
-  currentPage = 1; runQuery({ resetAnchor: true });
-}
+// 退出找相似图：回到进来之前的页码、滚动位置和选中的图
+function exitSimilar() { if (!similarState) return; rememberView(); similarState = null; queryNewView(); }
 // 相似度阈值（百分比，默认 90）和「查找已旋转 / 已翻转」（默认勾选）：记在本机浏览器里
 function similarPrefs() {
   const t = parseInt(lsGet('tf_sim_threshold') || '90', 10);
@@ -4517,7 +4437,7 @@ let qceQrShownVer = 0, qceQrAutoOpened = false, qceQrLastAutoVer = 0;
 let qceStatus = null, qceBusy = '', qceJobSeen = null, qceGroups = [], qceGroupChecked = new Set(), qceGroupsApiUp = false, qceGroupsLoaded = false;
 let qceFriends = [], qceFriendChecked = new Set(), qceFriendsLoaded = false, qceModalAccountUin = '', lastUnmatchedAiCount = 0;
 
-function isModalOpen() { return ['qceModal', 'choiceModal', 'healthModal', 'helpModal', 'guideModal'].some(id => $(id).style.display !== 'none'); }
+function isModalOpen() { return ['qceModal', 'choiceModal', 'healthModal', 'helpModal', 'guideModal', 'phModal'].some(id => $(id).style.display !== 'none'); }
 function closeModal(id) { const m = $(id); if (m) m.style.display = 'none'; }
 function openHelp() { $('helpModal').style.display = 'flex'; renderUpdateBox(); }
 
@@ -5125,6 +5045,228 @@ function fmtPrompt(t) {
     .replace(/\u0006([^\u0007]*)\u0007/g, `<span class='artist'>$1</span>`);
 }
 
+// ===== 过滤图（占位元数据）：用户自己定规则（黑名单），命中的图归到来源「过滤图」 =====
+// 一条规则 = 若干条件，全部满足才算命中；多条规则之间任一命中即算。规则、总开关存在配置里（后台 PlaceholderFilter.cs / PlaceholderRules.cs）
+const PH_FIELDS = {
+  source:    { label: '来源', ops: { eq: '是' }, kind: 'source' },
+  model:     { label: '模型名', ops: { eq_any: '等于（任一行）', contains_any: '包含（任一行）', empty: '是空的', regex: '符合正则' } },
+  positive:  { label: '正向提示词', ops: { eq_any: '等于（任一行）', contains_any: '包含（任一行）', symbols_only: '只有 emoji / 符号', empty: '是空的', regex: '符合正则' } },
+  negative:  { label: '负向提示词', ops: { empty: '是空的', contains_any: '包含（任一行）' } },
+  pos_tags:  { label: '正向标签数', ops: { lt: '少于', eq: '等于' }, kind: 'num' },
+  pos_chars: { label: '正向字数', ops: { lt: '少于' }, kind: 'num' },
+  all_chars: { label: '所有提示词总字数', ops: { lt: '少于' }, kind: 'num' },
+  chars:     { label: 'NAI 角色词个数', ops: { eq: '等于', lt: '少于' }, kind: 'num' },
+  size:      { label: '参数尺寸', ops: { zero: '宽或高为 0', min_lt: '宽或高小于', mismatch: '和图片实际比例对不上' }, param: true },
+  steps:     { label: '步数', ops: { eq: '等于', lt: '少于' }, kind: 'num', param: true },
+  cfg:       { label: 'CFG', ops: { eq: '等于', lt: '少于' }, kind: 'num', param: true },
+  seed:      { label: '种子', ops: { eq_any: '等于（任一行）' }, param: true },
+  software:  { label: '软件', ops: { eq_any: '等于（任一行）', contains_any: '包含（任一行）', not_any: '不是（每一行都不是）', empty: '是空的' }, param: true },
+  sampler:   { label: '采样器', ops: { eq_any: '等于（任一行）', empty: '是空的' }, param: true },
+};
+const PH_NOVALUE = ['empty', 'symbols_only', 'zero', 'mismatch'];
+const PH_SRC = { novelai: 'NovelAI', comfyui: 'ComfyUI', other_ai: '其它AI' };
+let phData = null, phEdit = null, phEditIdx = -1, phPreviewTimer = 0, phPreviewSeq = 0, phView = 'list';
+let phInfo = { version: -1, filter: false, done: 0, total: 0, running: false };
+function phParamsIncomplete() { return phInfo.total > 0 && phInfo.done < phInfo.total; }
+function phRuleNeedsParams(r) { return (r.conditions || []).some(c => PH_FIELDS[c.field] && PH_FIELDS[c.field].param); }
+function phCondText(c) {
+  const f = PH_FIELDS[c.field]; if (!f) return '（不认识的条件）';
+  const op = f.ops[c.op] || c.op;
+  if (PH_NOVALUE.includes(c.op)) return `${f.label}${op}`;
+  if (f.kind === 'source') return `${f.label}是 ${PH_SRC[c.value] || c.value}`;
+  const lines = String(c.value || '').split('\n').map(x => x.trim()).filter(Boolean);
+  const shown = lines.slice(0, 4).join(' / ') + (lines.length > 4 ? ` 等 ${lines.length} 行` : '');
+  return `${f.label}${op.replace('（任一行）', '').replace('（每一行都不是）', '')} ${shown}`;
+}
+function phStripRule(r) { return { id: r.id || '', name: r.name || '', enabled: r.enabled !== false, conditions: (r.conditions || []).map(c => ({ field: c.field, op: c.op, value: c.value || '' })) }; }
+function phRulesForSave() { return ((phData && phData.rules) || []).map(phStripRule); }
+
+// ---------- 后台状态（/api/scan_status 每次轮询都会带上） ----------
+function applyPhStatus(st, force) {
+  if (!('ph_version' in st)) return;
+  const changed = st.ph_version !== phInfo.version;
+  phInfo = { version: st.ph_version, filter: !!st.ph_filter, done: st.ph_params_done || 0, total: st.ph_params_total || 0, running: !!st.ph_params_running };
+  $('chkPhFilter').checked = phInfo.filter;
+  const n = (st.stats && st.stats.filtered) || 0;
+  $('phStatus').textContent = `命中 ${n} 张` + (phParamsIncomplete() ? ` · 参数读取中 ${Math.floor(phInfo.done * 100 / phInfo.total)}%` : '') + (phInfo.filter ? '' : '（总开关关着：只在「过滤图」里列出，其它地方照常显示）');
+  if ((changed || force) && !st.scanning) {
+    updateSourceCounts(st.stats || {});
+    // 正在看「过滤图」：命中的图变了（读到新参数 / 改了规则），列表跟着刷新
+    if (!force && $('sourceFilter').value === 'filtered') runQuery({ keepScroll: true });
+  }
+}
+async function afterPhChange() {
+  const st = await api('/api/scan_status');
+  if (!st.error) applyPhStatus(st, true);
+  await loadFacets();
+  runQuery({ keepScroll: true });
+}
+async function onPhFilterChange() {
+  const on = $('chkPhFilter').checked;
+  const r = await api('/api/ph_rules', { filter_on: on });
+  if (r.error) { toast(r.error, 'err'); $('chkPhFilter').checked = !on; return; }
+  phData = r;
+  toast(on ? `已打开：命中规则的 ${r.matched} 张图归到「过滤图」` : '已关闭：所有图照常显示', 'ok', { timeout: 3000 });
+  afterPhChange();
+}
+
+// ---------- 右栏 / 大图信息栏：命中了哪条规则 ----------
+function renderSidePh() {
+  const box = $('sidePh'), it = selectedItem;
+  if (!it || it.drop || (!it.ph && !it.ph_exc)) { box.style.display = 'none'; box.innerHTML = ''; return; }
+  box.style.display = 'block';
+  box.classList.toggle('exc', !it.ph);
+  box.innerHTML = it.ph
+    ? `${ico('alert', 'sm')} 命中过滤规则「${esc(it.ph)}」：元数据看起来是占位内容${phInfo.filter ? '，已归到「过滤图」' : ''}。<a onclick='phMarkException(true)' title='以后不再按规则过滤这张图'>这张不是占位图</a><a onclick='openPhModal()'>规则…</a>`
+    : `已标为「不是占位图」（本来会命中「${esc(it.ph_exc)}」）。<a onclick='phMarkException(false)'>撤销</a>`;
+}
+async function phMarkException(add) {
+  const it = selectedItem; if (!it) return;
+  const r = await api('/api/ph_exception', { id: it.id, add });
+  if (r.error) return toast(r.error, 'err');
+  it.ph = r.ph || undefined; it.ph_exc = r.ph_exc || undefined;
+  renderSidePh();
+  toast(add ? '已标为不是占位图，不再过滤它' : '已撤销，按规则判断', 'ok', { timeout: 2500 });
+  afterPhChange();
+}
+
+// ---------- 规则编辑窗口 ----------
+async function openPhModal() {
+  closeOptMenu();
+  $('phModal').style.display = 'flex';
+  $('phBody').innerHTML = `<div class='ph-intro'>读取中…</div>`; $('phFoot').innerHTML = '';
+  const r = await api('/api/ph_rules');
+  if (r.error) { $('phBody').innerHTML = `<div class='ph-intro'>${esc(r.error)}</div>`; return; }
+  phData = r; phView = 'list'; renderPhList();
+}
+function closePhModal() { $('phModal').style.display = 'none'; clearTimeout(phPreviewTimer); phEdit = null; }
+function renderPhList() {
+  phView = 'list';
+  $('phTitle').textContent = '过滤规则';
+  const rules = phData.rules || [];
+  const pinc = phParamsIncomplete();
+  let h = `<div class='ph-intro'>有人把原来的元数据删掉，再写上 👻👻👻、Cleaned、19irl, 5olo 这类占位内容，图看起来带元数据，其实没有。在这里设定<b>什么样的元数据算占位</b>：
+    一条规则里的条件<b>全部满足</b>才算命中，<b>任一条</b>启用的规则命中就归到「过滤图」。<br>
+    总开关在「选项」里（现在：<b>${phData.filter_on ? '开' : '关'}</b>）。关着时命中的图只在来源「过滤图」里列出，其它地方照常显示。
+    ${pinc ? `<br>尺寸 / 步数 / CFG / 种子 / 软件 / 采样器要先从图片里读出来，后台正在读（${Math.floor(phInfo.done * 100 / phInfo.total)}%），读完前这类规则命中的会偏少。` : ''}</div>`;
+  h += `<div class='ph-list'>` + (rules.length ? rules.map((r, i) => `
+    <div class='ph-rule ${r.enabled ? '' : 'off'}'>
+      <input type='checkbox' ${r.enabled ? 'checked' : ''} onchange='phToggle(${i}, this.checked)' title='启用 / 停用这条规则' style='margin-top:3px' />
+      <div class='ph-main'><div class='ph-name'>${esc(r.name)}</div><div class='ph-sum'>${(r.conditions || []).map(c => esc(phCondText(c))).join('　并且　')}</div></div>
+      <span class='ph-count'>${r.enabled ? `命中 ${r.count} 张` : '已停用'}${r.needs_params && pinc ? '（参数读取中）' : ''}</span>
+      <span class='ph-btns'><button onclick='phEditRule(${i})'>编辑</button><button onclick='phDelete(${i})' title='删除这条规则'>${ico('trash', 'sm')}</button></span>
+    </div>`).join('') : `<div class='ph-intro'>还没有规则。可以点「新建规则」，或「恢复默认规则」。</div>`) + `</div>`;
+  h += `<div class='ph-tip'>${phData.exceptions ? `已有 ${phData.exceptions} 张图被标为「不是占位图」（在右栏点「撤销」可以恢复）。` : ''}${phData.using_defaults ? '现在用的是内置默认规则。' : ''}</div>`;
+  $('phBody').innerHTML = h;
+  $('phFoot').innerHTML = `<button onclick='phEditRule(-1)'>${ico('plus', 'sm')}新建规则</button><button onclick='phReset()'>${ico('reset', 'sm')}恢复默认规则</button><button onclick='phCopy()'>${ico('copy', 'sm')}复制规则</button><button onclick='phPasteView()'>${ico('import', 'sm')}粘贴规则</button><span style='flex:1'></span><button class='primary' onclick='closePhModal()'>完成</button>`;
+}
+async function phSave(rules) {
+  const r = await api('/api/ph_rules', { rules });
+  if (r.error) { toast(r.error, 'err'); return false; }
+  phData = r;
+  afterPhChange();
+  return true;
+}
+async function phToggle(i, on) { const rules = phRulesForSave(); rules[i].enabled = on; if (await phSave(rules)) renderPhList(); }
+async function phDelete(i) {
+  const rule = phData.rules[i]; if (!rule) return;
+  const c = await uiChoice('删除规则', `删除「${esc(rule.name)}」？`, [{ key: '', label: '取消' }, { key: 'del', label: '删除', cls: 'danger' }]);
+  if (c !== 'del') return;
+  const rules = phRulesForSave(); rules.splice(i, 1);
+  if (await phSave(rules)) renderPhList();
+}
+async function phReset() {
+  const c = await uiChoice('恢复默认规则', '把规则恢复成内置的默认规则（你自己加的规则会被替换掉，例外名单保留）？', [{ key: '', label: '取消' }, { key: 'ok', label: '恢复默认', cls: 'primary' }]);
+  if (c !== 'ok') return;
+  const r = await api('/api/ph_reset', {});
+  if (r.error) return toast(r.error, 'err');
+  phData = r; renderPhList(); afterPhChange();
+}
+function phCopy() {
+  const text = JSON.stringify({ kokomi_ph_rules: 1, rules: phRulesForSave().map(r => ({ name: r.name, enabled: r.enabled, conditions: r.conditions })) }, null, 1);
+  navigator.clipboard.writeText(text).then(() => toast('已复制全部规则，可以粘贴给别人导入', 'ok'), () => toast('复制失败', 'err'));
+}
+function phPasteView() {
+  phView = 'paste';
+  $('phTitle').textContent = '粘贴规则';
+  $('phBody').innerHTML = `<div class='ph-intro'>把别人用「复制规则」复制出来的内容粘贴到下面。导入的规则会加在现有规则后面，重名的自动改名。</div><textarea id='phPasteText' class='ph-paste' placeholder='{"kokomi_ph_rules":1,"rules":[…]}'></textarea><div class='fld-err' id='phPasteErr'></div>`;
+  $('phFoot').innerHTML = `<button onclick='renderPhList()'>返回</button><button class='primary' onclick='phPasteApply()'>导入</button>`;
+  setTimeout(() => $('phPasteText').focus(), 30);
+}
+async function phPasteApply() {
+  let data;
+  try { data = JSON.parse($('phPasteText').value); } catch (e) { $('phPasteErr').textContent = '内容不是有效的规则（JSON 格式不对）'; return; }
+  const list = Array.isArray(data) ? data : (data && Array.isArray(data.rules) ? data.rules : null);
+  if (!list || !list.length) { $('phPasteErr').textContent = '没有找到规则'; return; }
+  const rules = phRulesForSave(), names = new Set(rules.map(r => r.name.toLowerCase()));
+  for (const x of list) {
+    if (!x || !Array.isArray(x.conditions)) continue;
+    let name = String(x.name || '导入的规则').slice(0, 50), k = 2;
+    while (names.has(name.toLowerCase())) name = `${String(x.name || '导入的规则').slice(0, 46)} (${k++})`;
+    names.add(name.toLowerCase());
+    rules.push({ id: '', name, enabled: x.enabled !== false, conditions: x.conditions.map(c => ({ field: String(c.field || ''), op: String(c.op || ''), value: String(c.value == null ? '' : c.value) })) });
+  }
+  if (await phSave(rules)) { toast(`已导入 ${list.length} 条规则`, 'ok'); renderPhList(); }
+}
+function phEditRule(i) {
+  phEditIdx = i;
+  phEdit = i >= 0 ? phStripRule(phData.rules[i]) : { id: '', name: '', enabled: true, conditions: [{ field: 'positive', op: 'eq_any', value: '' }] };
+  renderPhEditor();
+}
+function phCondRow(c, i) {
+  const f = PH_FIELDS[c.field] || PH_FIELDS.positive;
+  const fieldSel = `<select onchange='phSetField(${i}, this.value)'>` + Object.entries(PH_FIELDS).map(([k, v]) => `<option value='${k}' ${k === c.field ? 'selected' : ''}>${v.label}${v.param ? ' *' : ''}</option>`).join('') + `</select>`;
+  const opSel = `<select onchange='phSetOp(${i}, this.value)'>` + Object.entries(f.ops).map(([k, v]) => `<option value='${k}' ${k === c.op ? 'selected' : ''}>${v}</option>`).join('') + `</select>`;
+  let val;
+  if (PH_NOVALUE.includes(c.op)) val = `<div class='ph-novalue'>（不用填）</div>`;
+  else if (f.kind === 'source') val = `<select oninput='phSetVal(${i}, this.value)'>` + Object.entries(PH_SRC).map(([k, v]) => `<option value='${k}' ${k === c.value ? 'selected' : ''}>${v}</option>`).join('') + `</select>`;
+  else if (f.kind === 'num' || c.op === 'min_lt') val = `<input type='number' value='${esc(c.value)}' oninput='phSetVal(${i}, this.value)' placeholder='数字' />`;
+  else if (c.op.endsWith('_any')) val = `<textarea oninput='phSetVal(${i}, this.value)' placeholder='每行写一个，命中任一行就算'>${esc(c.value)}</textarea>`;
+  else val = `<input type='text' value='${esc(c.value)}' oninput='phSetVal(${i}, this.value)' placeholder='${c.op === 'regex' ? '正则表达式，不分大小写' : ''}' />`;
+  return `<div class='ph-cond'>${fieldSel}${opSel}${val}<button onclick='phDelCond(${i})' title='删掉这个条件'>${ico('x', 'sm')}</button></div>`;
+}
+function renderPhEditor() {
+  phView = 'edit';
+  $('phTitle').textContent = phEditIdx >= 0 ? '编辑规则' : '新建规则';
+  const e = phEdit;
+  $('phBody').innerHTML = `<div><div class='fld-label'>规则名称</div><input type='text' id='phName' maxlength='60' value='${esc(e.name)}' placeholder='比如：Cleaned 占位' style='width:100%' oninput='phEdit.name = this.value' /></div>
+    <div><div class='fld-label'>条件（全部满足才算命中）</div><div id='phConds' style='display:flex;flex-direction:column;gap:6px'>${e.conditions.map(phCondRow).join('')}</div>
+    <button style='margin-top:6px' onclick='phAddCond()'>${ico('plus', 'sm')}添加条件</button></div>
+    <div class='ph-tip'>「等于」不分大小写，也不管首尾空格和末尾的省略号、感叹号；「正向标签数」按逗号分开数，不算 {} [] 1.2:: 这些权重写法；「所有提示词总字数」= 正向 + 所有角色提示词，不算负向，空格不算字；带 * 的条件要从图片里读参数，后台读完之前命中的会偏少。</div>
+    <div class='ph-preview' id='phPreview'><div class='ph-pcount'>预览：计算中…</div></div>`;
+  $('phFoot').innerHTML = `<button onclick='renderPhList()'>返回</button><button class='primary' onclick='phSaveEdit()'>保存</button>`;
+  phSchedulePreview(0);
+}
+function phSetField(i, field) { const f = PH_FIELDS[field]; const c = phEdit.conditions[i]; c.field = field; c.op = Object.keys(f.ops)[0]; c.value = f.kind === 'source' ? 'novelai' : ''; phRerenderConds(); }
+function phSetOp(i, op) { phEdit.conditions[i].op = op; if (PH_NOVALUE.includes(op)) phEdit.conditions[i].value = ''; phRerenderConds(); }
+function phSetVal(i, v) { phEdit.conditions[i].value = v; phSchedulePreview(); }
+function phAddCond() { phEdit.conditions.push({ field: 'model', op: 'eq_any', value: '' }); phRerenderConds(); }
+function phDelCond(i) { phEdit.conditions.splice(i, 1); phRerenderConds(); }
+function phRerenderConds() { $('phConds').innerHTML = phEdit.conditions.map(phCondRow).join(''); phSchedulePreview(); }
+function phSchedulePreview(delay) { clearTimeout(phPreviewTimer); phPreviewTimer = setTimeout(phRunPreview, delay === undefined ? 400 : delay); }
+async function phRunPreview() {
+  if (phView !== 'edit' || !phEdit) return;
+  const box = $('phPreview'); if (!box) return;
+  const seq = ++phPreviewSeq;
+  const rule = Object.assign({}, phEdit, { name: (phEdit.name || '').trim() || '预览' });
+  const r = await api('/api/ph_preview', { rule });
+  if (seq !== phPreviewSeq || phView !== 'edit') return;
+  if (!r.ok) { box.innerHTML = `<div class='ph-pcount err'>${esc(r.error || '规则还不完整')}</div>`; return; }
+  const pinc = r.needs_params && phParamsIncomplete();
+  box.innerHTML = `<div class='ph-pcount'>当前图库命中 ${r.count} 张${pinc ? '（参数还在读，读完可能更多）' : ''}${r.count > 12 ? '，下面是最新的 12 张' : ''}</div>` +
+    (r.samples && r.samples.length ? `<div class='ph-thumbs'>${r.samples.map(it => `<img src='${thumbUrl(it)}' loading='lazy' title='${esc(it.name)}${it.model ? ' · ' + esc(it.model) : ''}' alt='' />`).join('')}</div>` : '');
+}
+async function phSaveEdit() {
+  const e = phEdit; if (!e) return;
+  e.name = (e.name || '').trim();
+  if (!e.name) { toast('给规则起个名字', 'err'); $('phName').focus(); return; }
+  if (!e.conditions.length) { toast('至少要有一个条件', 'err'); return; }
+  const rules = phRulesForSave();
+  if (rules.some((r, i) => i !== phEditIdx && r.name.toLowerCase() === e.name.toLowerCase())) { toast('已经有同名的规则了，换个名字', 'err'); return; }
+  if (phEditIdx >= 0) rules[phEditIdx] = phStripRule(e); else rules.push(phStripRule(e));
+  if (await phSave(rules)) { toast('规则已保存', 'ok', { timeout: 2000 }); renderPhList(); }
+}
+
 // ===== 当前生效的筛选条件（批量复制 / 移动的确认框里列出、空结果时的提示用）=====
 function selText(id) { const s = $(id); return s.options[s.selectedIndex] ? s.options[s.selectedIndex].text.replace(/\s*\(\d+\)$/, '').trim() : s.value; }
 function activeFilterList() {
@@ -5198,8 +5340,7 @@ async function onPresetSelect() {
   if (p.sort && (starOnly || p.sort.indexOf('star_') !== 0)) { restoreSelect('sortSelect', p.sort); lsSet(starOnly ? 'tf_sort_star' : 'tf_sort', $('sortSelect').value); }
   if (qqLibMode === false) { $('qqInput').value = ''; $('accountFilter').value = ''; $('groupFilter').value = ''; $('originFilter').value = 'all'; favOnly = false; } // 非 QQ 图库：隐藏的条件不套用
   similarState = null;
-  clearAllDrillSnapshots();
-  renderFavBar(); resetPageAndQuery();
+  renderFavBar(); resetPageAndQuery({ fresh: true });
   toast(`已套用「${p.name}」`, 'ok', { timeout: 2000 });
 }
 

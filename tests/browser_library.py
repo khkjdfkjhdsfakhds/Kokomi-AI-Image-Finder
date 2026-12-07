@@ -547,6 +547,43 @@ def test_t10_item17_18(binary):
             )
 
 
+def test_placeholder_ui(binary):
+    if os.environ.get("KOKOMI_SKIP_BROWSER") == "1":
+        print("SKIP placeholder filter Chrome UI check (no local Chromium executable)")
+        return
+    with tempfile.TemporaryDirectory(prefix="kokomi-ph-ui-") as temp:
+        home = Path(temp).resolve()
+        lib = home / "lib"
+        data = home / "state"
+        lib.mkdir()
+        data.mkdir()
+
+        png(lib / "cleaned_model.png", {"Software": "NovelAI", "Source": "Cleaned", "Description": "1girl"})
+        png(lib / "emoji_only.png", {"Software": "NovelAI", "Source": "NovelAI Diffusion V5", "Description": "\U0001f47b\U0001f47b"})
+        png(lib / "zero_size.png", {"parameters": "girl\nSteps: 20, Size: 0x512, Seed: 7"})
+        png(lib / "real_nai.png", {"Software": "NovelAI", "Source": "NovelAI Diffusion V5", "Description": "1girl, blue sky, solo"})
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "ai_only": False,
+            "last_folder": str(lib), "last_recursive": True,
+        }))
+        with backend(binary, home, data) as (_, url, _):
+            wait_for(
+                lambda: (st := request(url, "/api/scan_status"))
+                and st.get("folder")
+                and not st["scanning"]
+                and not st.get("reconciling")
+                and st.get("ph_params_total") == 4
+                and st.get("ph_params_done") == 4
+                and not st.get("ph_params_running"),
+                seconds=15,
+            )
+            subprocess.run(
+                ["node", str(Path(__file__).with_name("library-browser.mjs")), url, str(home), "--placeholder-ui"],
+                timeout=60,
+                check=True,
+            )
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     if sys.argv[2:] == ["--qq-privacy"]:
@@ -565,6 +602,8 @@ if __name__ == "__main__":
         test_t9_timeline_ui(binary)
     elif sys.argv[2:] == ["--t10-item17-18"]:
         test_t10_item17_18(binary)
+    elif sys.argv[2:] == ["--placeholder-ui"]:
+        test_placeholder_ui(binary)
     else:
         if os.environ.get("KOKOMI_SKIP_BROWSER") != "1":
             test_qq_privacy(binary)
@@ -576,4 +615,5 @@ if __name__ == "__main__":
             test_t5_live_appear_during_reconcile(binary)
             test_t9_timeline_ui(binary)
             test_t10_item17_18(binary)
+            test_placeholder_ui(binary)
         test(binary)

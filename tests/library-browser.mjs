@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { withChrome } from './chrome.mjs';
 
 const [url, home, scrollLibOrSlice, newImageSrc, extraArg, arg5, arg6, arg7] = process.argv.slice(2);
-const slice = (scrollLibOrSlice === '--qq-privacy' || scrollLibOrSlice === '--multi-account' || scrollLibOrSlice === '--per-library-filters' || scrollLibOrSlice === '--return-position' || scrollLibOrSlice === '--option-a-ui' || scrollLibOrSlice === '--t4-multi-ui' || scrollLibOrSlice === '--t5-slice4-p1' || scrollLibOrSlice === '--t5-slice4-p2' || scrollLibOrSlice === '--t9-timeline-ui' || scrollLibOrSlice === '--t10-item17-18') ? scrollLibOrSlice : '';
+const slice = (scrollLibOrSlice === '--qq-privacy' || scrollLibOrSlice === '--multi-account' || scrollLibOrSlice === '--per-library-filters' || scrollLibOrSlice === '--return-position' || scrollLibOrSlice === '--option-a-ui' || scrollLibOrSlice === '--t4-multi-ui' || scrollLibOrSlice === '--t5-slice4-p1' || scrollLibOrSlice === '--t5-slice4-p2' || scrollLibOrSlice === '--t9-timeline-ui' || scrollLibOrSlice === '--t10-item17-18' || scrollLibOrSlice === '--placeholder-ui') ? scrollLibOrSlice : '';
 const scrollLib = slice ? '' : scrollLibOrSlice;
 const singleFolderArg = slice === '--multi-account' ? newImageSrc : '';
 const libBArg = slice === '--per-library-filters' ? extraArg : '';
@@ -21,17 +21,20 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
       document.querySelector('#colsSelect').value = '3';
       document.querySelector('#colsSelect').dispatchEvent(new Event('change'));
     })()`);
-    const scrollToTargetOnPage = async (pageNum, name) => {
+    const scrollToTargetOnPage = async (pageNum, name, withSelect = true) => {
       await evaluate(`gotoPage(${pageNum})`);
       await wait(`currentPage === ${pageNum} && currentItems.some(x => x.name === ${JSON.stringify(name)}) && document.querySelectorAll("#grid .card").length === currentItems.length`, `page ${pageNum} rendered`);
       await wait(`Array.from(document.querySelectorAll('#grid .card img')).every(img => img.complete)`, 'page images loaded');
       const pos = await evaluate(`(() => {
         layoutMasonry();
         const wrap = document.querySelector('.gallery-wrap');
-        const it = currentItems.find(x => x.name === ${JSON.stringify(name)});
-        if (!it) return null;
+        const idx = currentItems.findIndex(x => x.name === ${JSON.stringify(name)});
+        if (idx < 0) return null;
+        const it = currentItems[idx];
         const el = document.querySelector('#grid .card[data-id="' + it.id + '"]');
         if (!el) return null;
+        if (${withSelect ? 'true' : 'false'}) selectCard(idx, el, true);
+        else clearSelection();
         const wt = wrap.getBoundingClientRect().top;
         const targetOffset = 140;
         const curTop = el.getBoundingClientRect().top - wt;
@@ -120,6 +123,47 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
     await click('#similarBar .sb-exit');
     await assertRestored(2, pos, 'Similar search + exit');
 
+    // 5b. Star-only toggle on/off (with and without selection)
+    pos = await scrollToTargetOnPage(2, targetName);
+    await click(`#grid .card[data-id="${pos.id}"] .star-badge`);
+    await wait(`selectedItem && selectedItem.id === ${pos.id} && selectedItem.starred === true`, 'starred target card');
+    await click('#btnStarOnly');
+    await wait('starOnly === true && currentPage === 1 && currentItems.some(x => x.id === ' + pos.id + ')', 'star-only enabled');
+    await click('#btnStarOnly');
+    await assertRestored(2, pos, 'Star-only toggle on + off');
+
+    // No-selection scroll-only restore across Star-only
+    pos = await scrollToTargetOnPage(2, targetName, false);
+    await click('#btnStarOnly');
+    await wait('starOnly === true && currentPage === 1');
+    await click('#btnStarOnly');
+    await wait(`starOnly === false && currentPage === 2 && !selectedItem && document.querySelector('#grid .card[data-id="${pos.id}"]')`, 'no-selection star-only return');
+    await wait(`Array.from(document.querySelectorAll('#grid .card img')).every(img => img.complete)`);
+    await evaluate('layoutMasonry()');
+    const noSelOff = await evaluate(`document.querySelector('#grid .card[data-id="${pos.id}"]').getBoundingClientRect().top - document.querySelector('.gallery-wrap').getBoundingClientRect().top`);
+    assert.ok(Math.abs(noSelOff - pos.off) <= 4, `no-selection viewport offset expected=${pos.off}, actual=${noSelOff}`);
+
+    // 5c. Search prompt type + clear
+    pos = await scrollToTargetOnPage(2, targetName);
+    await evaluate(`(() => {
+      const inp = document.querySelector('#promptInput');
+      inp.value = 'prompt_5';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await wait('document.querySelector("#promptInput").value === "prompt_5" && currentPage === 1 && currentItems.length > 0 && currentItems.length < 24', 'search prompt filtered');
+    await click('#promptInput + .clr-x');
+    await assertRestored(2, pos, 'Search prompt type + clear');
+
+    // 5d. Checked-only enter + exit
+    pos = await scrollToTargetOnPage(2, targetName);
+    await click(`#grid .card[data-id="${pos.id}"] .sel-box`);
+    await wait(`checkedIds.has(${pos.id}) && document.querySelector('#selBar').style.display !== 'none'`);
+    await evaluate('toggleOnlyChecked()');
+    await wait(`onlyChecked === true && currentPage === 1 && currentItems.length === 1 && currentItems[0].id === ${pos.id}`, 'checked-only active');
+    await evaluate('toggleOnlyChecked()');
+    await assertRestored(2, pos, 'Checked-only enter + exit');
+    await evaluate('clearChecked()');
+
     // 6. Background new-image insertion during drill shifts target from Page 2 to Page 3, jump_id finds Page 3!
     pos = await scrollToTargetOnPage(2, targetName);
     const verBeforeInsert = await evaluate('lastDataVersion');
@@ -151,6 +195,7 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
       return { scrollTop: wrap.scrollTop, maxS, ratio: maxS > 0 ? wrap.scrollTop / maxS : 0 };
     })()`);
     assert.ok(p4Anchor.scrollTop > 10, 'Page 4 scrolled before drill');
+    await evaluate(`(() => { const idx = currentItems.findIndex(x => x.id === ${p4Target.id}); selectCard(idx, document.querySelector('#grid .card[data-id="${p4Target.id}"]'), true); })()`);
     await click(`#grid .card[data-id="${p4Target.id}"] .qq-badge`);
     await wait('document.querySelector("#qqInput").value !== "" && currentPage === 1', 'drilled from Page 4');
     const verBeforeDelete = await evaluate('lastDataVersion');
@@ -329,6 +374,7 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
     }
     assert.doesNotMatch(macUiCopy.helpText, /\bCtrl\b/, 'helpModal must show ⌘ instead of Ctrl on macOS');
     assert.match(macUiCopy.helpHtml, /khkjdfkjhdsfakhds\/Kokomi-AI-Image-Finder/, 'helpModal must link to macOS fork repository');
+    assert.ok(await evaluate('!!document.querySelector("button.help-btn")'), 'prominent help button present');
     assert.doesNotMatch(macUiCopy.bannerText, /开始菜单/, 'offline banner must not tell macOS users to open Start Menu');
     console.log('PASS Chrome per-library filter retention across switch, Page.reload, and macOS copy cleanup');
     return;
@@ -506,6 +552,43 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
     const finalIds = await evaluate('Array.from(document.querySelectorAll("#grid .card")).map(e => Number(e.dataset.id))');
     assert.deepEqual(finalIds, beforeIds, 'reconcile completion must not disrupt Page 2');
     console.log(`PASS Chrome Page 2 notice bar without disruption during active reconcile in ${elapsedMs}ms`);
+    return;
+  }
+  if (slice === '--placeholder-ui') {
+    await wait('!isScanning && currentItems.length === 4 && lastSourceStats.filtered === 3', 'initial 4 images scanned with 3 placeholder hits');
+    await click('#optTrigger');
+    await wait('document.querySelector("#optPop").style.display !== "none" && document.querySelector("#phStatus").textContent.includes("命中 3 张")', 'options menu shows placeholder hit count');
+    await click('#chkPhFilter');
+    await wait('phInfo.filter === true && currentItems.length === 1 && currentItems[0].name === "real_nai.png"', 'enabling ph_filter hides placeholder images from all');
+    await evaluate(`(() => { const s = document.querySelector('#sourceFilter'); s.value = 'filtered'; s.dispatchEvent(new Event('change')); })()`);
+    await wait('currentItems.length === 3 && document.querySelector("#modelFilter").disabled === true', 'filtered source lists 3 placeholder hits and disables model filter');
+    const cleanedId = await evaluate('currentItems.find(x => x.name === "cleaned_model.png").id');
+    await click(`#grid .card[data-id="${cleanedId}"]`);
+    await wait('document.querySelector("#sidePh").style.display === "block" && document.querySelector("#sidePh").textContent.includes("Cleaned 占位")', 'sidebar shows matched placeholder rule');
+    await click('#sidePh a[onclick*="phMarkException(true)"]');
+    await wait('lastSourceStats.filtered === 2 && lastSourceStats.all === 2 && currentItems.length === 2', 'marking not-placeholder updates filtered list and counts');
+    await evaluate(`(() => { const s = document.querySelector('#sourceFilter'); s.value = 'all'; s.dispatchEvent(new Event('change')); })()`);
+    await wait(`currentItems.length === 2 && currentItems.some(x => x.id === ${cleanedId})`, 'exception image visible in all');
+    await click(`#grid .card[data-id="${cleanedId}"]`);
+    await wait('document.querySelector("#sidePh").classList.contains("exc") && document.querySelector("#sidePh").textContent.includes("撤销")', 'sidebar shows exception notice with undo');
+
+    // Open rule editor modal, create a rule, verify live preview, save, then verify modal list updates
+    await evaluate('openPhModal()');
+    await wait('document.querySelector("#phModal").style.display === "flex" && document.querySelectorAll("#phBody .ph-rule").length >= 6', 'placeholder rules modal lists rules');
+    await click('#phFoot button[onclick="phEditRule(-1)"]');
+    await wait('!!document.querySelector("#phName")', 'rule editor opened');
+    await evaluate(`(() => {
+      const nm = document.querySelector('#phName'); nm.value = 'UiTestBlue'; nm.dispatchEvent(new Event('input'));
+      const sel = document.querySelector('#phConds select:nth-child(2)'); sel.value = 'contains_any'; sel.dispatchEvent(new Event('change'));
+    })()`);
+    await evaluate(`(() => {
+      const ta = document.querySelector('#phConds textarea'); ta.value = 'blue sky'; ta.dispatchEvent(new Event('input'));
+    })()`);
+    await wait('document.querySelector("#phPreview").textContent.includes("当前图库命中 1 张") && document.querySelectorAll("#phPreview .ph-thumbs img").length === 1', 'live preview matches 1 image with thumbnail');
+    await click('#phFoot button.primary');
+    await wait('document.querySelector("#phBody").textContent.includes("UiTestBlue") && currentItems.length === 1', 'saved custom rule hides matched image in UI');
+    await click('#phFoot button[onclick="closePhModal()"]');
+    console.log('PASS Chrome placeholder filter UI, filtered source, exception mark/undo, rule editor and live preview');
     return;
   }
   if (slice === '--t10-item17-18') {

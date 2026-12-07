@@ -64,6 +64,17 @@ internal static partial class Program
         [DllImport(LibSqlite, CallingConvention = CallingConvention.Cdecl, EntryPoint = "sqlite3_bind_int")]
         internal static extern int BindInt(IntPtr stmt, int index, int val);
 
+        [DllImport(LibSqlite, CallingConvention = CallingConvention.Cdecl, EntryPoint = "sqlite3_bind_double")]
+        internal static extern int BindDouble(IntPtr stmt, int index, double val);
+
+        [DllImport(LibSqlite, CallingConvention = CallingConvention.Cdecl, EntryPoint = "sqlite3_bind_null")]
+        internal static extern int BindNull(IntPtr stmt, int index);
+
+        [DllImport(LibSqlite, CallingConvention = CallingConvention.Cdecl, EntryPoint = "sqlite3_column_type")]
+        internal static extern int ColumnType(IntPtr stmt, int col);
+
+        internal const int TypeNull = 5;
+
         [DllImport(LibSqlite, CallingConvention = CallingConvention.Cdecl, EntryPoint = "sqlite3_column_text")]
         private static extern IntPtr ColumnTextPtr(IntPtr stmt, int col);
 
@@ -75,6 +86,9 @@ internal static partial class Program
 
         [DllImport(LibSqlite, CallingConvention = CallingConvention.Cdecl, EntryPoint = "sqlite3_column_int")]
         internal static extern int ColumnInt(IntPtr stmt, int col);
+
+        [DllImport(LibSqlite, CallingConvention = CallingConvention.Cdecl, EntryPoint = "sqlite3_column_double")]
+        internal static extern double ColumnDouble(IntPtr stmt, int col);
 
         [DllImport(LibSqlite, CallingConvention = CallingConvention.Cdecl, EntryPoint = "sqlite3_changes")]
         internal static extern int Changes(IntPtr db);
@@ -350,7 +364,17 @@ internal static partial class Program
                 tomato_src_path TEXT NOT NULL DEFAULT '',
                 sim_state INTEGER NOT NULL DEFAULT -1,
                 sim_p INTEGER NOT NULL DEFAULT 0,
-                sim_d INTEGER NOT NULL DEFAULT 0
+                sim_d INTEGER NOT NULL DEFAULT 0,
+                prm_state INTEGER NOT NULL DEFAULT -1,
+                prm_w INTEGER NOT NULL DEFAULT -1,
+                prm_h INTEGER NOT NULL DEFAULT -1,
+                prm_aw INTEGER NOT NULL DEFAULT -1,
+                prm_ah INTEGER NOT NULL DEFAULT -1,
+                prm_steps REAL,
+                prm_cfg REAL,
+                prm_seed TEXT NOT NULL DEFAULT '',
+                prm_sampler TEXT NOT NULL DEFAULT '',
+                prm_software TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS library_image (
@@ -374,6 +398,9 @@ internal static partial class Program
                 anim_kind TEXT NOT NULL DEFAULT '',
                 accounts_csv TEXT NOT NULL DEFAULT '',
                 proj_gen INTEGER NOT NULL DEFAULT 0,
+                ph_rule TEXT NOT NULL DEFAULT '',
+                ph_exc_rule TEXT NOT NULL DEFAULT '',
+                ph_ver INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(library_key, logical_key)
             );
             CREATE INDEX IF NOT EXISTS idx_libimg_key_dt ON library_image(library_key, display_time DESC, id DESC);
@@ -471,6 +498,55 @@ internal static partial class Program
             CREATE INDEX idx_source_sighting_grp ON source_sighting(grp);
             CREATE INDEX idx_source_sighting_qq_kind ON source_sighting(qq, kind, md5);
         ");
+        EnsureSchemaV2PlaceholderColumnsLocked(db);
+    }
+
+    private static void EnsureSchemaV2PlaceholderColumnsLocked(IntPtr db)
+    {
+        var faCols = GetTableColumnsLocked(db, "file_analysis");
+        EnsureColumnLocked(db, "file_analysis", faCols, "prm_state", "INTEGER NOT NULL DEFAULT -1");
+        EnsureColumnLocked(db, "file_analysis", faCols, "prm_w", "INTEGER NOT NULL DEFAULT -1");
+        EnsureColumnLocked(db, "file_analysis", faCols, "prm_h", "INTEGER NOT NULL DEFAULT -1");
+        EnsureColumnLocked(db, "file_analysis", faCols, "prm_aw", "INTEGER NOT NULL DEFAULT -1");
+        EnsureColumnLocked(db, "file_analysis", faCols, "prm_ah", "INTEGER NOT NULL DEFAULT -1");
+        EnsureColumnLocked(db, "file_analysis", faCols, "prm_steps", "REAL");
+        EnsureColumnLocked(db, "file_analysis", faCols, "prm_cfg", "REAL");
+        EnsureColumnLocked(db, "file_analysis", faCols, "prm_seed", "TEXT NOT NULL DEFAULT ''");
+        EnsureColumnLocked(db, "file_analysis", faCols, "prm_sampler", "TEXT NOT NULL DEFAULT ''");
+        EnsureColumnLocked(db, "file_analysis", faCols, "prm_software", "TEXT NOT NULL DEFAULT ''");
+
+        var liCols = GetTableColumnsLocked(db, "library_image");
+        EnsureColumnLocked(db, "library_image", liCols, "ph_rule", "TEXT NOT NULL DEFAULT ''");
+        EnsureColumnLocked(db, "library_image", liCols, "ph_exc_rule", "TEXT NOT NULL DEFAULT ''");
+        EnsureColumnLocked(db, "library_image", liCols, "ph_ver", "INTEGER NOT NULL DEFAULT 0");
+
+        SqliteNative.ExecOrThrow(db, @"
+            CREATE INDEX IF NOT EXISTS idx_libimg_key_ph ON library_image(library_key, ph_rule, source);
+            CREATE INDEX IF NOT EXISTS idx_libimg_key_phver ON library_image(library_key, ph_ver) WHERE source != 'none';
+        ");
+    }
+
+    private static HashSet<string> GetTableColumnsLocked(IntPtr db, string tableName)
+    {
+        var cols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        IntPtr stmt = SqliteNative.PrepareOrThrow(db, "PRAGMA table_info(" + tableName + ");");
+        try
+        {
+            while (SqliteNative.Step(stmt) == SqliteNative.Row)
+            {
+                string name = SqliteNative.ColText(stmt, 1);
+                if (!string.IsNullOrEmpty(name)) cols.Add(name);
+            }
+        }
+        finally { SqliteNative.Finalize(stmt); }
+        return cols;
+    }
+
+    private static void EnsureColumnLocked(IntPtr db, string tableName, HashSet<string> existingCols, string colName, string colDef)
+    {
+        if (existingCols.Contains(colName)) return;
+        SqliteNative.ExecOrThrow(db, "ALTER TABLE " + tableName + " ADD COLUMN " + colName + " " + colDef + ";");
+        existingCols.Add(colName);
     }
 
     private static long _sqliteSavepointSeq;

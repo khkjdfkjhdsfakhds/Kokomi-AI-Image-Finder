@@ -384,7 +384,15 @@ internal static partial class Program
                 is_tomato = excluded.is_tomato,
                 anim_kind = excluded.anim_kind,
                 accounts_csv = excluded.accounts_csv,
-                proj_gen = excluded.proj_gen
+                proj_gen = excluded.proj_gen,
+                ph_ver = CASE
+                    WHEN library_image.rep_file_id != excluded.rep_file_id
+                      OR library_image.rep_path != excluded.rep_path
+                      OR library_image.rep_mtime != excluded.rep_mtime
+                      OR library_image.source != excluded.source
+                      OR library_image.model != excluded.model THEN 0
+                    ELSE library_image.ph_ver
+                END
             RETURNING id;
         ");
     }
@@ -626,12 +634,604 @@ internal static partial class Program
         }
     }
 
+    // ---------- Placeholder Filter & Param Index (SQLite v2) ----------
+    private static PhParams ReadPhParamsFromStmt(
+        IntPtr stmt, int stateCol, int wCol, int hCol, int awCol, int ahCol,
+        int stepsCol, int cfgCol, int seedCol, int samplerCol, int softwareCol)
+    {
+        if (SqliteNative.ColumnInt(stmt, stateCol) != 1) return null;
+        return new PhParams
+        {
+            W = SqliteNative.ColumnType(stmt, wCol) == SqliteNative.TypeNull ? -1 : SqliteNative.ColumnInt(stmt, wCol),
+            H = SqliteNative.ColumnType(stmt, hCol) == SqliteNative.TypeNull ? -1 : SqliteNative.ColumnInt(stmt, hCol),
+            AW = SqliteNative.ColumnType(stmt, awCol) == SqliteNative.TypeNull ? -1 : SqliteNative.ColumnInt(stmt, awCol),
+            AH = SqliteNative.ColumnType(stmt, ahCol) == SqliteNative.TypeNull ? -1 : SqliteNative.ColumnInt(stmt, ahCol),
+            Steps = SqliteNative.ColumnType(stmt, stepsCol) == SqliteNative.TypeNull ? double.NaN : SqliteNative.ColumnDouble(stmt, stepsCol),
+            Cfg = SqliteNative.ColumnType(stmt, cfgCol) == SqliteNative.TypeNull ? double.NaN : SqliteNative.ColumnDouble(stmt, cfgCol),
+            Seed = SqliteNative.ColText(stmt, seedCol),
+            Sampler = SqliteNative.ColText(stmt, samplerCol),
+            Software = SqliteNative.ColText(stmt, softwareCol)
+        };
+    }
+
+    private static string PhKeyForParts(string qqMediaKey, string repPath)
+    {
+        return !string.IsNullOrEmpty(qqMediaKey)
+            ? "m:" + qqMediaKey.ToLowerInvariant()
+            : "p:" + (repPath ?? "").ToLowerInvariant();
+    }
+
+    private static bool EnsureLibraryPhEvaluatedLocked(IntPtr db, string libraryKey, out int updatedCount)
+    {
+        updatedCount = 0;
+        if (string.IsNullOrEmpty(libraryKey)) return false;
+
+        EnsurePhRulesSnapshot(out var rules, out var exc, out int curVer, out string curSig);
+        string metaSig = GetMetaTextLocked(db, "ph_sig:" + libraryKey);
+        string metaVerRaw = GetMetaTextLocked(db, "ph_ver:" + libraryKey);
+        int.TryParse(metaVerRaw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int metaVer);
+        bool fullReeval = !string.Equals(metaSig, curSig, StringComparison.Ordinal) || metaVer <= 0;
+
+        if (!fullReeval && metaVer != curVer)
+        {
+            using var alignStmt = new SqliteStmtScope(db,
+                "UPDATE library_image SET ph_ver = ?2 WHERE library_key = ?1 AND source != 'none' AND ph_ver = ?3;");
+            SqliteNative.BindText(alignStmt.Stmt, 1, libraryKey);
+            SqliteNative.BindInt(alignStmt.Stmt, 2, curVer);
+            SqliteNative.BindInt(alignStmt.Stmt, 3, metaVer);
+            SqliteNative.StepDoneOrThrow(db, alignStmt.Stmt);
+            SetMetaTextLocked(db, "ph_ver:" + libraryKey, curVer.ToString(CultureInfo.InvariantCulture));
+        }
+
+        string whereSql = fullReeval
+            ? "li.library_key = ?1 AND li.source != 'none'"
+            : "li.library_key = ?1 AND li.source != 'none' AND li.ph_ver != ?2";
+
+        var updates = new List<(long Id, string PhRule, string PhExcRule)>();
+        bool anyRuleHitChanged = false;
+        using (var stmt = new SqliteStmtScope(db, $@"
+            SELECT li.id, li.rep_path, li.qq_media_key, li.source, li.model, COALESCE(fp.prompt, ''),
+                   COALESCE(fa.prm_state, -1), fa.prm_w, fa.prm_h, fa.prm_aw, fa.prm_ah,
+                   fa.prm_steps, fa.prm_cfg, COALESCE(fa.prm_seed, ''), COALESCE(fa.prm_sampler, ''), COALESCE(fa.prm_software, ''),
+                   li.ph_rule, li.ph_exc_rule
+            FROM library_image li
+            LEFT JOIN file_payload fp ON fp.file_id = li.rep_file_id
+            LEFT JOIN file_analysis fa ON fa.file_id = li.rep_file_id AND fa.mtime = li.rep_mtime AND fa.size = li.rep_size
+            WHERE {whereSql};"))
+        {
+            SqliteNative.BindText(stmt.Stmt, 1, libraryKey);
+            if (!fullReeval) SqliteNative.BindInt(stmt.Stmt, 2, curVer);
+            while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+            {
+                long id = SqliteNative.ColumnInt64(stmt.Stmt, 0);
+                string repPath = SqliteNative.ColText(stmt.Stmt, 1);
+                string qmk = SqliteNative.ColText(stmt.Stmt, 2);
+                string src = SqliteNative.ColText(stmt.Stmt, 3);
+                string mdl = SqliteNative.ColText(stmt.Stmt, 4);
+                string prompt = SqliteNative.ColText(stmt.Stmt, 5);
+                PhParams prm = ReadPhParamsFromStmt(stmt.Stmt, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+                string oldRule = SqliteNative.ColText(stmt.Stmt, 16);
+                string oldExc = SqliteNative.ColText(stmt.Stmt, 17);
+
+                string hit = rules.Count == 0 ? null : MatchPhRules(rules, BuildPhInput(src, mdl, prompt, prm));
+                bool isExc = hit != null && exc.Contains(PhKeyForParts(qmk, repPath));
+                string newRule = isExc ? "" : (hit ?? "");
+                string newExc = isExc ? hit : "";
+                if (!string.Equals(oldRule, newRule, StringComparison.Ordinal) ||
+                    !string.Equals(oldExc, newExc, StringComparison.Ordinal))
+                    anyRuleHitChanged = true;
+                updates.Add((id, newRule, newExc));
+            }
+        }
+
+        if (updates.Count > 0 || fullReeval)
+        {
+            bool isSavepoint = BeginSqliteTxOrSavepointLocked(db, "pheval", out string spName);
+            bool committed = false;
+            try
+            {
+                if (fullReeval)
+                {
+                    using var clrNone = new SqliteStmtScope(db,
+                        "UPDATE library_image SET ph_rule = '', ph_exc_rule = '', ph_ver = 0 WHERE library_key = ?1 AND source = 'none' AND (ph_rule != '' OR ph_exc_rule != '' OR ph_ver != 0);");
+                    SqliteNative.BindText(clrNone.Stmt, 1, libraryKey);
+                    SqliteNative.StepDoneOrThrow(db, clrNone.Stmt);
+                    if (SqliteNative.Changes(db) > 0) anyRuleHitChanged = true;
+                }
+                if (updates.Count > 0)
+                {
+                    using var updStmt = new SqliteStmtScope(db,
+                        "UPDATE library_image SET ph_rule = ?1, ph_exc_rule = ?2, ph_ver = ?3 WHERE id = ?4;");
+                    foreach (var u in updates)
+                    {
+                        SqliteNative.Reset(updStmt.Stmt);
+                        SqliteNative.ClearBindings(updStmt.Stmt);
+                        SqliteNative.BindText(updStmt.Stmt, 1, u.PhRule);
+                        SqliteNative.BindText(updStmt.Stmt, 2, u.PhExcRule);
+                        SqliteNative.BindInt(updStmt.Stmt, 3, curVer);
+                        SqliteNative.BindInt64(updStmt.Stmt, 4, u.Id);
+                        SqliteNative.StepDoneOrThrow(db, updStmt.Stmt);
+                    }
+                    updatedCount = updates.Count;
+                }
+                if (fullReeval || metaVer != curVer)
+                {
+                    SetMetaTextLocked(db, "ph_sig:" + libraryKey, curSig);
+                    SetMetaTextLocked(db, "ph_ver:" + libraryKey, curVer.ToString(CultureInfo.InvariantCulture));
+                }
+                CommitSqliteTxOrSavepointLocked(db, isSavepoint, spName);
+                committed = true;
+            }
+            finally
+            {
+                if (!committed) RollbackSqliteTxOrSavepointLocked(db, isSavepoint, spName);
+            }
+        }
+        return anyRuleHitChanged;
+    }
+
+    private static void EnsureLibraryPhEvaluatedLocked(IntPtr db, string libraryKey)
+    {
+        EnsureLibraryPhEvaluatedLocked(db, libraryKey, out _);
+    }
+
+    private static void RefreshCurrentLibraryPhAndStatsMac()
+    {
+        CaptureLibraryStateSnapshotMac(null, out string libKey, out _, out string curFolder, out string libKind, out var roots);
+        if (string.IsNullOrEmpty(libKey)) return;
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            EnsureLibraryPhEvaluatedLocked(db, libKey);
+            InvalidateMacRecordCache();
+            int.TryParse(GetMetaTextLocked(db, "proj_deduped:" + libKey), NumberStyles.Integer, CultureInfo.InvariantCulture, out int deduped);
+            RefreshLibraryStatsFromSqliteLocked(db, libKey, roots, deduped, curFolder, libKind);
+        }
+    }
+
+    private static Dictionary<string, object> GetPhRulesPayloadMac()
+    {
+        var rules = CurrentPhRules();
+        var compiled = rules.Select(r => CompilePhRule(r)).ToList();
+        var counts = new int[rules.Count];
+        int matched = 0;
+
+        EnsurePhRulesSnapshot(out _, out var exc, out _, out _);
+        string libKey = GetCurrentLibraryKeyMac();
+        if (!string.IsNullOrEmpty(libKey))
+        {
+            lock (_cacheFileLock)
+            {
+                IntPtr db = EnsureCacheDbOpenedLocked();
+                EnsureLibraryPhEvaluatedLocked(db, libKey);
+                using var stmt = new SqliteStmtScope(db, @"
+                    SELECT li.rep_path, li.qq_media_key, li.source, li.model, COALESCE(fp.prompt, ''),
+                           COALESCE(fa.prm_state, -1), fa.prm_w, fa.prm_h, fa.prm_aw, fa.prm_ah,
+                           fa.prm_steps, fa.prm_cfg, COALESCE(fa.prm_seed, ''), COALESCE(fa.prm_sampler, ''), COALESCE(fa.prm_software, ''),
+                           li.ph_rule
+                    FROM library_image li
+                    LEFT JOIN file_payload fp ON fp.file_id = li.rep_file_id
+                    LEFT JOIN file_analysis fa ON fa.file_id = li.rep_file_id AND fa.mtime = li.rep_mtime AND fa.size = li.rep_size
+                    WHERE li.library_key = ?1 AND li.source != 'none';");
+                SqliteNative.BindText(stmt.Stmt, 1, libKey);
+                while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                {
+                    string repPath = SqliteNative.ColText(stmt.Stmt, 0);
+                    string qmk = SqliteNative.ColText(stmt.Stmt, 1);
+                    string src = SqliteNative.ColText(stmt.Stmt, 2);
+                    string mdl = SqliteNative.ColText(stmt.Stmt, 3);
+                    string prompt = SqliteNative.ColText(stmt.Stmt, 4);
+                    PhParams prm = ReadPhParamsFromStmt(stmt.Stmt, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14);
+                    string phRule = SqliteNative.ColText(stmt.Stmt, 15);
+                    if (phRule.Length > 0) matched++;
+                    string pk = PhKeyForParts(qmk, repPath);
+                    if (exc.Contains(pk)) continue;
+                    PhInput inp = null;
+                    for (int i = 0; i < compiled.Count; i++)
+                    {
+                        if (compiled[i] == null) continue;
+                        if (inp == null) inp = BuildPhInput(src, mdl, prompt, prm);
+                        if (MatchPhRule(compiled[i], inp)) counts[i]++;
+                    }
+                }
+            }
+        }
+
+        List<ImageRecord> transSnap;
+        lock (_stateLock) { transSnap = new List<ImageRecord>(_macTransientRecords); }
+        foreach (var r in transSnap)
+        {
+            if (r == null || r.source == "none") continue;
+            if (!exc.Contains(PhKey(r)))
+            {
+                PhInput inp = null;
+                for (int i = 0; i < compiled.Count; i++)
+                {
+                    if (compiled[i] == null) continue;
+                    if (inp == null) inp = PhInputOf(r);
+                    if (MatchPhRule(compiled[i], inp)) counts[i]++;
+                }
+            }
+            if (PhRuleOf(r) != null) matched++;
+        }
+
+        return new Dictionary<string, object>
+        {
+            { "ok", true }, { "filter_on", _config.ph_filter }, { "matched", matched }, { "exceptions", exc.Count },
+            { "using_defaults", _config.ph_rules == null },
+            { "rules", rules.Select((r, i) => (object)PhRuleJson(r, counts[i])).ToList() },
+            { "params", PhParamsStatus() }
+        };
+    }
+
+    private static Dictionary<string, object> PreviewPhRuleMac(PhRule rule, PhCompiledRule cr)
+    {
+        EnsurePhRulesSnapshot(out _, out var exc, out _, out _);
+        string libKey = GetCurrentLibraryKeyMac();
+        int totalHits = 0;
+        var hitRows = new List<(int Id, long Mtime)>();
+        var dbRecs = new List<ImageRecord>();
+        var previews = new Dictionary<int, (string Preview, int PromptLen)>();
+
+        if (!string.IsNullOrEmpty(libKey))
+        {
+            lock (_cacheFileLock)
+            {
+                IntPtr db = EnsureCacheDbOpenedLocked();
+                EnsureLibraryPhEvaluatedLocked(db, libKey);
+                using (var stmt = new SqliteStmtScope(db, @"
+                    SELECT li.id, li.rep_mtime, li.rep_path, li.qq_media_key, li.source, li.model, COALESCE(fp.prompt, ''),
+                           COALESCE(fa.prm_state, -1), fa.prm_w, fa.prm_h, fa.prm_aw, fa.prm_ah,
+                           fa.prm_steps, fa.prm_cfg, COALESCE(fa.prm_seed, ''), COALESCE(fa.prm_sampler, ''), COALESCE(fa.prm_software, '')
+                    FROM library_image li
+                    LEFT JOIN file_payload fp ON fp.file_id = li.rep_file_id
+                    LEFT JOIN file_analysis fa ON fa.file_id = li.rep_file_id AND fa.mtime = li.rep_mtime AND fa.size = li.rep_size
+                    WHERE li.library_key = ?1 AND li.source != 'none';"))
+                {
+                    SqliteNative.BindText(stmt.Stmt, 1, libKey);
+                    while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                    {
+                        int id = SqliteNative.ColumnInt(stmt.Stmt, 0);
+                        long mtime = SqliteNative.ColumnInt64(stmt.Stmt, 1);
+                        string repPath = SqliteNative.ColText(stmt.Stmt, 2);
+                        string qmk = SqliteNative.ColText(stmt.Stmt, 3);
+                        string src = SqliteNative.ColText(stmt.Stmt, 4);
+                        string mdl = SqliteNative.ColText(stmt.Stmt, 5);
+                        string prompt = SqliteNative.ColText(stmt.Stmt, 6);
+                        PhParams prm = ReadPhParamsFromStmt(stmt.Stmt, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
+                        if (!exc.Contains(PhKeyForParts(qmk, repPath)) && MatchPhRule(cr, BuildPhInput(src, mdl, prompt, prm)))
+                        {
+                            totalHits++;
+                            hitRows.Add((id, mtime));
+                        }
+                    }
+                }
+                if (hitRows.Count > 0)
+                {
+                    hitRows.Sort((a, b) => b.Mtime.CompareTo(a.Mtime));
+                    var topIds = hitRows.Take(12).Select(x => x.Id).ToList();
+                    dbRecs = FetchHydratedPageByIdsLocked(db, libKey, topIds, previews);
+                }
+            }
+        }
+
+        List<ImageRecord> transSnap;
+        lock (_stateLock) { transSnap = new List<ImageRecord>(_macTransientRecords); }
+        var transHits = new List<ImageRecord>();
+        foreach (var r in transSnap)
+        {
+            if (r != null && r.source != "none" && !exc.Contains(PhKey(r)) && MatchPhRule(cr, PhInputOf(r)))
+            {
+                totalHits++;
+                transHits.Add(r);
+            }
+        }
+
+        var combined = new List<ImageRecord>(dbRecs.Count + transHits.Count);
+        combined.AddRange(dbRecs);
+        combined.AddRange(transHits);
+        combined = combined.OrderByDescending(x => x.mtime).Take(12).ToList();
+
+        var starSnap = GetStarKeysSnapshot();
+        Dictionary<string, string> acctLabels;
+        lock (_stateLock)
+        {
+            acctLabels = new Dictionary<string, string>(_currentAccounts.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (var a in _currentAccounts) if (!string.IsNullOrEmpty(a.Id) && !acctLabels.ContainsKey(a.Id)) acctLabels[a.Id] = a.Label;
+        }
+        var md5s = new List<string>(combined.Count);
+        foreach (var r in combined)
+        {
+            if (!string.IsNullOrEmpty(r.md5) && r.md5.Length == 32) md5s.Add(r.md5);
+            else if (!string.IsNullOrEmpty(r.content_md5) && r.content_md5.Length == 32) md5s.Add(r.content_md5);
+        }
+        var fetchedSources = SqliteQuerySourcesForMd5sMac(md5s, out int archGen, out bool srcFailed);
+        var samples = new List<object>(combined.Count);
+        lock (_srcLock)
+        {
+            MergeFetchedSourcesIntoMemLocked(fetchedSources, md5s, archGen, false, srcFailed);
+            foreach (var r in combined)
+            {
+                HydrateSourceDisplayFieldsLocked(r);
+                samples.Add(ItemJsonWithPreviewLocked(r, starSnap, acctLabels,
+                    previews.TryGetValue(r.id, out var pv) ? pv.Preview : PromptPreview(r.prompt),
+                    previews.TryGetValue(r.id, out pv) ? pv.PromptLen : (r.prompt ?? "").Length));
+            }
+        }
+
+        return new Dictionary<string, object>
+        {
+            { "ok", true }, { "count", totalHits }, { "samples", samples },
+            { "needs_params", PhRuleNeedsParams(rule) }, { "params", PhParamsStatus() }
+        };
+    }
+
+    private static void HydratePhParamsFromTsvOnceLocked(IntPtr db)
+    {
+        if (HasMetaFlagLocked(db, "prm_tsv_hydrated")) return;
+        if (!File.Exists(PhParamsPath))
+        {
+            SetMetaTextLocked(db, "prm_tsv_hydrated", "1");
+            return;
+        }
+        try
+        {
+            var entries = new Dictionary<string, PhParams>(StringComparer.Ordinal);
+            foreach (string line in File.ReadLines(PhParamsPath, Encoding.UTF8))
+            {
+                var f = line.Split('\t');
+                if (f.Length < 10 || f[0].Length == 0) continue;
+                var p = new PhParams { Seed = f[7], Sampler = f[8], Software = f[9] };
+                if (int.TryParse(f[1], out int n)) p.W = n;
+                if (int.TryParse(f[2], out n)) p.H = n;
+                if (int.TryParse(f[3], out n)) p.AW = n;
+                if (int.TryParse(f[4], out n)) p.AH = n;
+                if (double.TryParse(f[5], NumberStyles.Float, CultureInfo.InvariantCulture, out double x)) p.Steps = x;
+                if (double.TryParse(f[6], NumberStyles.Float, CultureInfo.InvariantCulture, out x)) p.Cfg = x;
+                entries[f[0]] = p;
+            }
+            if (entries.Count > 0)
+            {
+                SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+                bool committed = false;
+                try
+                {
+                    using var fStmt = new SqliteStmtScope(db, "SELECT file_id, path, mtime, size FROM file;");
+                    using var upStmt = new SqliteStmtScope(db, @"
+                        INSERT INTO file_analysis(file_id, mtime, size, prm_state, prm_w, prm_h, prm_aw, prm_ah, prm_steps, prm_cfg, prm_seed, prm_sampler, prm_software)
+                        VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                        ON CONFLICT(file_id) DO UPDATE SET
+                            mtime = excluded.mtime, size = excluded.size,
+                            prm_state = 1, prm_w = excluded.prm_w, prm_h = excluded.prm_h,
+                            prm_aw = excluded.prm_aw, prm_ah = excluded.prm_ah,
+                            prm_steps = excluded.prm_steps, prm_cfg = excluded.prm_cfg,
+                            prm_seed = excluded.prm_seed, prm_sampler = excluded.prm_sampler, prm_software = excluded.prm_software;");
+                    while (SqliteNative.Step(fStmt.Stmt) == SqliteNative.Row)
+                    {
+                        long fid = SqliteNative.ColumnInt64(fStmt.Stmt, 0);
+                        string path = SqliteNative.ColText(fStmt.Stmt, 1);
+                        long mtime = SqliteNative.ColumnInt64(fStmt.Stmt, 2);
+                        long size = SqliteNative.ColumnInt64(fStmt.Stmt, 3);
+                        string key = (path ?? "").ToLowerInvariant() + "|" + mtime + "|" + size;
+                        if (!entries.TryGetValue(key, out var p)) continue;
+                        SqliteNative.Reset(upStmt.Stmt);
+                        SqliteNative.ClearBindings(upStmt.Stmt);
+                        BindPhParamRow(upStmt.Stmt, fid, mtime, size, p);
+                        SqliteNative.StepDoneOrThrow(db, upStmt.Stmt);
+                    }
+                    SetMetaTextLocked(db, "prm_tsv_hydrated", "1");
+                    SqliteNative.ExecOrThrow(db, "COMMIT;");
+                    committed = true;
+                }
+                finally
+                {
+                    if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
+                }
+            }
+            else
+            {
+                SetMetaTextLocked(db, "prm_tsv_hydrated", "1");
+            }
+        }
+        catch (Exception ex)
+        {
+            LogWarn("导入图片参数索引失败：" + ex.Message);
+        }
+    }
+
+    private static void BindPhParamRow(IntPtr stmt, long fileId, long mtime, long size, PhParams p)
+    {
+        SqliteNative.BindInt64(stmt, 1, fileId);
+        SqliteNative.BindInt64(stmt, 2, mtime);
+        SqliteNative.BindInt64(stmt, 3, size);
+        SqliteNative.BindInt(stmt, 4, p.W);
+        SqliteNative.BindInt(stmt, 5, p.H);
+        SqliteNative.BindInt(stmt, 6, p.AW);
+        SqliteNative.BindInt(stmt, 7, p.AH);
+        if (double.IsNaN(p.Steps)) SqliteNative.BindNull(stmt, 8);
+        else SqliteNative.BindDouble(stmt, 8, p.Steps);
+        if (double.IsNaN(p.Cfg)) SqliteNative.BindNull(stmt, 9);
+        else SqliteNative.BindDouble(stmt, 9, p.Cfg);
+        SqliteNative.BindText(stmt, 10, p.Seed ?? "");
+        SqliteNative.BindText(stmt, 11, p.Sampler ?? "");
+        SqliteNative.BindText(stmt, 12, p.Software ?? "");
+    }
+
+    private static bool SqliteBatchSavePrmResultsMac(
+        string curLib, List<(long FileId, long Mtime, long Size, PhParams Params)> batch)
+    {
+        if (batch == null || batch.Count == 0 || string.IsNullOrEmpty(curLib)) return false;
+        CaptureLibraryStateSnapshotMac(null, out string activeLib, out _, out string curFolder, out string libKind, out var roots);
+        bool anyPhChanged = false;
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+            bool committed = false;
+            try
+            {
+                using (var faStmt = new SqliteStmtScope(db, @"
+                    INSERT INTO file_analysis(file_id, mtime, size, prm_state, prm_w, prm_h, prm_aw, prm_ah, prm_steps, prm_cfg, prm_seed, prm_sampler, prm_software)
+                    VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                    ON CONFLICT(file_id) DO UPDATE SET
+                        mtime = excluded.mtime, size = excluded.size,
+                        prm_state = 1, prm_w = excluded.prm_w, prm_h = excluded.prm_h,
+                        prm_aw = excluded.prm_aw, prm_ah = excluded.prm_ah,
+                        prm_steps = excluded.prm_steps, prm_cfg = excluded.prm_cfg,
+                        prm_seed = excluded.prm_seed, prm_sampler = excluded.prm_sampler, prm_software = excluded.prm_software;"))
+                using (var liStmt = new SqliteStmtScope(db,
+                    "UPDATE library_image SET ph_ver = 0 WHERE rep_file_id = ?1 AND rep_mtime = ?2 AND rep_size = ?3;"))
+                {
+                    foreach (var it in batch)
+                    {
+                        SqliteNative.Reset(faStmt.Stmt); SqliteNative.ClearBindings(faStmt.Stmt);
+                        BindPhParamRow(faStmt.Stmt, it.FileId, it.Mtime, it.Size, it.Params);
+                        SqliteNative.StepDoneOrThrow(db, faStmt.Stmt);
+
+                        SqliteNative.Reset(liStmt.Stmt); SqliteNative.ClearBindings(liStmt.Stmt);
+                        SqliteNative.BindInt64(liStmt.Stmt, 1, it.FileId);
+                        SqliteNative.BindInt64(liStmt.Stmt, 2, it.Mtime);
+                        SqliteNative.BindInt64(liStmt.Stmt, 3, it.Size);
+                        SqliteNative.StepDoneOrThrow(db, liStmt.Stmt);
+                    }
+                }
+                anyPhChanged = EnsureLibraryPhEvaluatedLocked(db, curLib, out _);
+                SqliteNative.ExecOrThrow(db, "COMMIT;");
+                committed = true;
+                if (anyPhChanged && string.Equals(activeLib, curLib, StringComparison.Ordinal))
+                {
+                    InvalidateMacRecordCache();
+                    int.TryParse(GetMetaTextLocked(db, "proj_deduped:" + curLib), NumberStyles.Integer, CultureInfo.InvariantCulture, out int deduped);
+                    RefreshLibraryStatsFromSqliteLocked(db, curLib, roots, deduped, curFolder, libKind);
+                }
+            }
+            finally
+            {
+                if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
+            }
+        }
+        return anyPhChanged;
+    }
+
+    private static void RunPrmIndexMac(int my)
+    {
+        string curLib;
+        lock (_stateLock)
+        {
+            if (_scanning || _reconciling || (_currentRoots.Count == 0 && string.IsNullOrEmpty(_currentFolder))) return;
+            curLib = _currentLibraryKey;
+        }
+        if (string.IsNullOrEmpty(curLib)) return;
+
+        var todo = new List<ImageRecord>();
+        int totalAi = 0, alreadyDone = 0;
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            HydratePhParamsFromTsvOnceLocked(db);
+            bool preEvalChanged = EnsureLibraryPhEvaluatedLocked(db, curLib, out _);
+            using var stmt = new SqliteStmtScope(db, @"
+                SELECT li.id, li.rep_file_id, li.rep_path, li.rep_mtime, li.rep_size,
+                       li.source, li.model, li.qq_media_key, li.content_md5,
+                       COALESCE(fp.prompt, ''), COALESCE(fa.prm_state, -1)
+                FROM library_image li
+                LEFT JOIN file_payload fp ON fp.file_id = li.rep_file_id
+                LEFT JOIN file_analysis fa ON fa.file_id = li.rep_file_id AND fa.mtime = li.rep_mtime AND fa.size = li.rep_size
+                WHERE li.library_key = ?1 AND li.source != 'none'
+                ORDER BY li.rep_mtime DESC;");
+            SqliteNative.BindText(stmt.Stmt, 1, curLib);
+            while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+            {
+                totalAi++;
+                if (SqliteNative.ColumnInt(stmt.Stmt, 10) == 1) { alreadyDone++; continue; }
+                string p = SqliteNative.ColText(stmt.Stmt, 2);
+                string src = SqliteNative.ColText(stmt.Stmt, 5);
+                string mdl = SqliteNative.ColText(stmt.Stmt, 6);
+                todo.Add(new ImageRecord
+                {
+                    id = SqliteNative.ColumnInt(stmt.Stmt, 0),
+                    _fileId = SqliteNative.ColumnInt64(stmt.Stmt, 1),
+                    path = p,
+                    name = Path.GetFileName(p) ?? "",
+                    mtime = SqliteNative.ColumnInt64(stmt.Stmt, 3),
+                    size = SqliteNative.ColumnInt64(stmt.Stmt, 4),
+                    source = string.IsNullOrEmpty(src) ? "none" : src,
+                    model = mdl,
+                    md5 = SqliteNative.ColText(stmt.Stmt, 7),
+                    content_md5 = SqliteNative.ColText(stmt.Stmt, 8),
+                    prompt = SqliteNative.ColText(stmt.Stmt, 9),
+                    _payloadLoaded = true
+                });
+            }
+            if (preEvalChanged) Interlocked.Increment(ref _phVer);
+        }
+        _prmTotal = totalAi;
+        _prmDone = alreadyDone;
+        if (todo.Count == 0) return;
+
+        _prmRunning = true;
+        var sw = Stopwatch.StartNew();
+        long lastFlush = 0;
+        int readNow = 0;
+        var batch = new List<(long FileId, long Mtime, long Size, PhParams Params)>(64);
+        try
+        {
+            bool logIt = todo.Count >= 20;
+            if (logIt) LogInfo("过滤图：开始在后台读取 " + todo.Count + " 张图的参数（已读 " + _prmDone + " 张）");
+            for (int i = 0; i < todo.Count; i++)
+            {
+                if (my != _prmToken || !_running) break;
+                bool busy;
+                lock (_stateLock) { busy = _scanning || _reconciling || !string.Equals(curLib, _currentLibraryKey, StringComparison.Ordinal); }
+                if (busy) break;
+
+                var r = todo[i];
+                PhParams p;
+                try
+                {
+                    var det = BuildPromptDetail(r);
+                    int aw, ah;
+                    if (!TryReadImageDims(r.path, out aw, out ah)) { aw = -1; ah = -1; }
+                    p = PhParamsFromDetail(det.ContainsKey("params") ? det["params"] as IEnumerable<object[]> : null, aw, ah);
+                }
+                catch (Exception) { continue; }
+
+                batch.Add((r._fileId, r.mtime, r.size, p));
+                Interlocked.Increment(ref _prmDone);
+                readNow++;
+                if (batch.Count >= 64 || sw.ElapsedMilliseconds - lastFlush > 1500)
+                {
+                    if (SqliteBatchSavePrmResultsMac(curLib, batch))
+                        Interlocked.Increment(ref _phVer);
+                    batch.Clear();
+                    lastFlush = sw.ElapsedMilliseconds;
+                }
+                if ((i & 31) == 31) Thread.Sleep(2);
+            }
+            if (batch.Count > 0)
+            {
+                if (SqliteBatchSavePrmResultsMac(curLib, batch))
+                    Interlocked.Increment(ref _phVer);
+                batch.Clear();
+            }
+            if (logIt) LogInfo("过滤图：这次读了 " + readNow + " 张图的参数，用时 " + sw.Elapsed.TotalSeconds.ToString("F0") + " 秒" + (readNow < todo.Count ? "（中途停下，之后接着读）" : ""));
+        }
+        finally
+        {
+            _prmRunning = false;
+            Interlocked.Increment(ref _phVer);
+        }
+    }
+
     private static void RefreshLibraryStatsFromSqliteLocked(
         IntPtr db, string libraryKey, IReadOnlyList<string> roots, int dedupedCount, string curFolder, string libKind,
         ScanStartSnapshot snap = null)
     {
+        EnsureLibraryPhEvaluatedLocked(db, libraryKey);
         var stats = NewEmptyStats();
         var qqCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var phBySrc = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        int phTotal = 0;
         int ntqq = 0;
         int animCount = 0;
         int tomatoCount = 0;
@@ -640,10 +1240,10 @@ internal static partial class Program
 #endif
 
         using (var stmt = new SqliteStmtScope(db, @"
-            SELECT source, is_tomato, CASE WHEN anim_kind IN ('g','w') THEN 1 ELSE 0 END, COUNT(*)
+            SELECT source, is_tomato, CASE WHEN anim_kind IN ('g','w') THEN 1 ELSE 0 END, ph_rule, COUNT(*)
             FROM library_image
             WHERE library_key = ?1
-            GROUP BY 1, 2, 3;"))
+            GROUP BY 1, 2, 3, 4;"))
         {
             SqliteNative.BindText(stmt.Stmt, 1, libraryKey);
             while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
@@ -652,7 +1252,8 @@ internal static partial class Program
                 if (string.IsNullOrEmpty(src)) src = "none";
                 int isTom = SqliteNative.ColumnInt(stmt.Stmt, 1);
                 int isAnim = SqliteNative.ColumnInt(stmt.Stmt, 2);
-                int cnt = SqliteNative.ColumnInt(stmt.Stmt, 3);
+                string phRule = SqliteNative.ColText(stmt.Stmt, 3);
+                int cnt = SqliteNative.ColumnInt(stmt.Stmt, 4);
 
                 stats["all"] = stats["all"] + cnt;
                 stats.TryGetValue(src, out int cur);
@@ -666,6 +1267,12 @@ internal static partial class Program
                 }
                 if (isAnim == 1)
                     animCount += cnt;
+                if (!string.IsNullOrEmpty(phRule))
+                {
+                    phTotal += cnt;
+                    phBySrc.TryGetValue(src, out int pc);
+                    phBySrc[src] = pc + cnt;
+                }
             }
         }
 
@@ -709,6 +1316,12 @@ internal static partial class Program
                 qqCounts[r.sender_qq] = qc + 1;
             }
             if (!string.IsNullOrEmpty(r.origin_tag) || !string.IsNullOrEmpty(r.md5)) ntqq++;
+            if (PhRuleOf(r) != null)
+            {
+                phTotal++;
+                phBySrc.TryGetValue(s, out int pc);
+                phBySrc[s] = pc + 1;
+            }
         }
 
         bool isQqExplicit = IsQqLibraryKind(libKind)
@@ -793,6 +1406,23 @@ internal static partial class Program
             }
         }
 
+        int prmTotal = 0, prmDone = 0;
+        using (var stmt = new SqliteStmtScope(db, @"
+            SELECT COUNT(*),
+                   SUM(CASE WHEN fa.prm_state = 1 THEN 1 ELSE 0 END)
+            FROM library_image li
+            LEFT JOIN file_analysis fa ON fa.file_id = li.rep_file_id AND fa.mtime = li.rep_mtime AND fa.size = li.rep_size
+            WHERE li.library_key = ?1
+              AND li.source != 'none';"))
+        {
+            SqliteNative.BindText(stmt.Stmt, 1, libraryKey);
+            if (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+            {
+                prmTotal = SqliteNative.ColumnInt(stmt.Stmt, 0);
+                prmDone = SqliteNative.ColumnInt(stmt.Stmt, 1);
+            }
+        }
+
         lock (_stateLock)
         {
             if (snap != null && !MatchesActiveScanSnapshotLocked(snap)) return;
@@ -801,6 +1431,8 @@ internal static partial class Program
             _macStatsNtqqCount = ntqq;
             _macStatsIsQqExplicit = isQqExplicit;
             _stats = stats;
+            _macPhFilteredTotal = phTotal;
+            _macPhFilteredBySrc = phBySrc;
             _qqCounts = qqCounts;
             _unmatchedAiCount = unmatched;
             _isQqLibrary = isQqLib;
@@ -811,6 +1443,8 @@ internal static partial class Program
             _tomatoTotal = tomatoTotal;
             _tomatoDone = tomatoDone;
             _tomatoCount = tomatoCount;
+            _prmTotal = prmTotal;
+            _prmDone = prmDone;
         }
         Interlocked.Increment(ref _animVersion);
     }
@@ -820,7 +1454,7 @@ internal static partial class Program
         IntPtr stmt, int idCol, int fileIdCol, int pathCol, int mtimeCol, int sizeCol,
         int displayTimeCol, int chatTimeCol, int sourceCol, int modelCol, int familyCol,
         int originCol, int senderQqCol, int qqMkCol, int isTomatoCol, int animKindCol, int acctsCsvCol,
-        int contentMd5Col = -1)
+        int contentMd5Col = -1, int phRuleCol = -1, int phExcRuleCol = -1, int phVerCol = -1)
     {
         int id = SqliteNative.ColumnInt(stmt, idCol);
         long fileId = SqliteNative.ColumnInt64(stmt, fileIdCol);
@@ -839,6 +1473,9 @@ internal static partial class Program
         string animStr = SqliteNative.ColText(stmt, animKindCol);
         string acctsCsv = SqliteNative.ColText(stmt, acctsCsvCol);
         string cmd5 = contentMd5Col >= 0 ? SqliteNative.ColText(stmt, contentMd5Col) : "";
+        string phRuleStr = phRuleCol >= 0 ? SqliteNative.ColText(stmt, phRuleCol) : "";
+        string phExcStr = phExcRuleCol >= 0 ? SqliteNative.ColText(stmt, phExcRuleCol) : "";
+        int phVer = phVerCol >= 0 ? SqliteNative.ColumnInt(stmt, phVerCol) : 0;
 
         ParseAccountsCsv(acctsCsv, out string primaryAcct, out string[] extraAccts);
         char animCh = '\0';
@@ -866,7 +1503,10 @@ internal static partial class Program
             account = primaryAcct,
             extra_accounts = extraAccts,
             _isTomato = isTom,
-            anim = animCh
+            anim = animCh,
+            phRule = phRuleStr.Length > 0 ? phRuleStr : null,
+            phExcRule = phExcStr.Length > 0 ? phExcStr : null,
+            phVer = phVer
         };
         return rec;
     }
@@ -913,12 +1553,13 @@ internal static partial class Program
         lock (_cacheFileLock)
         {
             IntPtr db = EnsureCacheDbOpenedLocked();
+            EnsureLibraryPhEvaluatedLocked(db, libKey);
             using (var stmt = new SqliteStmtScope(db, @"
                 SELECT li.id, li.rep_file_id, li.rep_path, li.rep_mtime, li.rep_size, li.display_time, li.rep_chat_time,
                        li.source, li.model, li.family, li.origin_tag, li.sender_qq, li.qq_media_key,
                        li.is_tomato, li.anim_kind, li.accounts_csv,
                        COALESCE(fa.anim_kind, ''), COALESCE(fa.tomato_state, -1), COALESCE(fa.tomato_dir, 0), COALESCE(fa.tomato_src_path, ''),
-                       li.content_md5
+                       li.content_md5, li.ph_rule, li.ph_exc_rule, li.ph_ver
                 FROM library_image li
                 LEFT JOIN file_analysis fa ON fa.file_id = li.rep_file_id AND fa.mtime = li.rep_mtime AND fa.size = li.rep_size
                 WHERE li.id = ?1 AND li.library_key = ?2
@@ -928,7 +1569,7 @@ internal static partial class Program
                 SqliteNative.BindText(stmt.Stmt, 2, libKey);
                 if (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
                 {
-                    rec = HydrateRecordFromLibRow(stmt.Stmt, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 20);
+                    rec = HydrateRecordFromLibRow(stmt.Stmt, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 20, 21, 22, 23);
                     string faAnim = SqliteNative.ColText(stmt.Stmt, 16);
                     if (faAnim.Length > 0 && rec.anim == '\0') rec.anim = faAnim[0];
                     int faTom = SqliteNative.ColumnInt(stmt.Stmt, 17);
@@ -1354,18 +1995,24 @@ internal static partial class Program
             }
         }
 
-        if (ctx.NormSrc == "anim")
-            clauses.Add("li.anim_kind IN ('g','w')");
-        else if (ctx.NormSrc == "ai")
-            clauses.Add("(li.source != 'none' OR li.is_tomato = 1 OR li.anim_kind IN ('g','w'))");
-        else if (ctx.NormSrc == "tomato")
-            clauses.Add("(li.source = 'none' AND li.is_tomato = 1)");
-        else if (ctx.NormSrc == "meta")
-            clauses.Add("li.source != 'none'");
-        else if (ctx.NormSrc != "all")
+        if (ctx.NormSrc == "filtered")
+            clauses.Add("li.ph_rule != ''");
+        else
         {
-            parms.Add(SqlBindParam.Str(ctx.NormSrc));
-            clauses.Add("li.source = ?" + parms.Count);
+            if (_config.ph_filter) clauses.Add("li.ph_rule = ''");
+            if (ctx.NormSrc == "anim")
+                clauses.Add("li.anim_kind IN ('g','w')");
+            else if (ctx.NormSrc == "ai")
+                clauses.Add("(li.source != 'none' OR li.is_tomato = 1 OR li.anim_kind IN ('g','w'))");
+            else if (ctx.NormSrc == "tomato")
+                clauses.Add("(li.source = 'none' AND li.is_tomato = 1)");
+            else if (ctx.NormSrc == "meta")
+                clauses.Add("li.source != 'none'");
+            else if (ctx.NormSrc != "all")
+            {
+                parms.Add(SqlBindParam.Str(ctx.NormSrc));
+                clauses.Add("li.source = ?" + parms.Count);
+            }
         }
 
         if (ctx.Origin == "ori") clauses.Add("li.origin_tag = 'ori'");
@@ -1590,7 +2237,8 @@ internal static partial class Program
             SELECT li.id, li.rep_file_id, li.rep_path, li.rep_mtime, li.rep_size, li.display_time, li.rep_chat_time,
                    li.source, li.model, li.family, li.origin_tag, li.sender_qq, li.qq_media_key,
                    li.is_tomato, li.anim_kind, li.accounts_csv,
-                   substr(COALESCE(fp.prompt, ''), 1, 241), length(COALESCE(fp.prompt, '')), li.content_md5
+                   substr(COALESCE(fp.prompt, ''), 1, 241), length(COALESCE(fp.prompt, '')), li.content_md5,
+                   li.ph_rule, li.ph_exc_rule, li.ph_ver
             FROM library_image li
             LEFT JOIN file_payload fp ON fp.file_id = li.rep_file_id
             WHERE li.library_key = ?1 AND li.id IN ({string.Join(",", idMarks)});";
@@ -1600,7 +2248,7 @@ internal static partial class Program
             for (int i = 0; i < pageIds.Count; i++) SqliteNative.BindInt(stmt.Stmt, i + 2, pageIds[i]);
             while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
             {
-                var rec = HydrateRecordFromLibRow(stmt.Stmt, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 18);
+                var rec = HydrateRecordFromLibRow(stmt.Stmt, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 18, 19, 20, 21);
                 if (outPreviews != null)
                 {
                     string pv = SqliteNative.ColText(stmt.Stmt, 16);
@@ -1664,6 +2312,7 @@ internal static partial class Program
             lock (_cacheFileLock)
             {
                 IntPtr db = EnsureCacheDbOpenedLocked();
+                EnsureLibraryPhEvaluatedLocked(db, ctx.LibraryKey);
                 bool canFastPage = !ctx.NeedCSharpVerify && string.IsNullOrEmpty(jumpDate) && jumpId <= 0 && transMatches.Count == 0;
 
                 if (canFastPage)
@@ -1682,7 +2331,8 @@ internal static partial class Program
                         SELECT li.id, li.rep_file_id, li.rep_path, li.rep_mtime, li.rep_size, li.display_time, li.rep_chat_time,
                                li.source, li.model, li.family, li.origin_tag, li.sender_qq, li.qq_media_key,
                                li.is_tomato, li.anim_kind, li.accounts_csv,
-                               substr(COALESCE(fp.prompt, ''), 1, 241), length(COALESCE(fp.prompt, '')), li.content_md5
+                               substr(COALESCE(fp.prompt, ''), 1, 241), length(COALESCE(fp.prompt, '')), li.content_md5,
+                               li.ph_rule, li.ph_exc_rule, li.ph_ver
                         FROM library_image li
                         LEFT JOIN file_payload fp ON fp.file_id = li.rep_file_id
                         WHERE {whereSql}
@@ -1693,7 +2343,7 @@ internal static partial class Program
                         BindParams(stmt.Stmt, parms);
                         while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
                         {
-                            var rec = HydrateRecordFromLibRow(stmt.Stmt, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 18);
+                            var rec = HydrateRecordFromLibRow(stmt.Stmt, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 18, 19, 20, 21);
                             string pv = SqliteNative.ColText(stmt.Stmt, 16);
                             int plen = SqliteNative.ColumnInt(stmt.Stmt, 17);
                             previews[rec.id] = (PromptPreview(pv), plen);
@@ -1906,6 +2556,10 @@ internal static partial class Program
         };
         if (r.source == "none" && (preTomato ?? IsTomatoRecord(r))) d["tomato"] = true;
         if (IsAnimRecord(r)) d["anim"] = r.anim == 'w' ? "webp" : "gif";
+        bool isLocalSqlite = r._fileId > 0 && ForeignLibName(r.id) == null && r.origin_tag != "drop";
+        string ph = isLocalSqlite ? (string.IsNullOrEmpty(r.phRule) ? null : r.phRule) : PhRuleOf(r);
+        if (ph != null) d["ph"] = ph;
+        else if (!string.IsNullOrEmpty(r.phExcRule)) d["ph_exc"] = r.phExcRule;
         return d;
     }
 
@@ -1947,6 +2601,7 @@ internal static partial class Program
         var fetchedSources = SqliteQuerySourcesForMd5sMac(md5s, out int archGen, out bool srcFailed);
         // Resolve payload and tomato status BEFORE _srcLock so we never acquire _cacheFileLock inside _srcLock.
         var preTomatoMap = new Dictionary<ImageRecord, bool>(slice.Count);
+        var localPhIds = new List<int>();
         foreach (var r in slice)
         {
             if (r == null) continue;
@@ -1955,7 +2610,41 @@ internal static partial class Program
                 bool isLocalCached = r._fileId > 0 && ForeignLibName(r.id) == null;
                 preTomatoMap[r] = isLocalCached ? r._isTomato : (SqliteGetTomatoStateMac(r) == 1);
             }
+            if (r._fileId > 0 && ForeignLibName(r.id) == null && r.origin_tag != "drop" && r.source != "none")
+                localPhIds.Add(r.id);
             EnsureRecordPayloadLoadedMac(r);
+        }
+        if (localPhIds.Count > 0)
+        {
+            string curLibKey = GetCurrentLibraryKeyMac();
+            if (!string.IsNullOrEmpty(curLibKey))
+            {
+                var byId = slice.Where(x => x != null && x._fileId > 0 && ForeignLibName(x.id) == null && x.origin_tag != "drop")
+                    .GroupBy(x => x.id).ToDictionary(g => g.Key, g => g.First());
+                lock (_cacheFileLock)
+                {
+                    IntPtr db = EnsureCacheDbOpenedLocked();
+                    EnsureLibraryPhEvaluatedLocked(db, curLibKey);
+                    var idMarks = new List<string>(localPhIds.Count);
+                    for (int i = 0; i < localPhIds.Count; i++) idMarks.Add("?" + (i + 2));
+                    using var phStmt = new SqliteStmtScope(db,
+                        $"SELECT id, ph_rule, ph_exc_rule, ph_ver FROM library_image WHERE library_key = ?1 AND id IN ({string.Join(",", idMarks)});");
+                    SqliteNative.BindText(phStmt.Stmt, 1, curLibKey);
+                    for (int i = 0; i < localPhIds.Count; i++) SqliteNative.BindInt(phStmt.Stmt, i + 2, localPhIds[i]);
+                    while (SqliteNative.Step(phStmt.Stmt) == SqliteNative.Row)
+                    {
+                        int rid = SqliteNative.ColumnInt(phStmt.Stmt, 0);
+                        if (byId.TryGetValue(rid, out var lr))
+                        {
+                            string pr = SqliteNative.ColText(phStmt.Stmt, 1);
+                            string px = SqliteNative.ColText(phStmt.Stmt, 2);
+                            lr.phRule = pr.Length > 0 ? pr : null;
+                            lr.phExcRule = px.Length > 0 ? px : null;
+                            lr.phVer = SqliteNative.ColumnInt(phStmt.Stmt, 3);
+                        }
+                    }
+                }
+            }
         }
         var items = new List<Dictionary<string, object>>(slice.Count);
         lock (_srcLock)
@@ -1968,6 +2657,11 @@ internal static partial class Program
                 var item = ItemJsonCoreLocked(r, starSnap, acctLabels);
                 if (r.source == "none" && preTomatoMap.TryGetValue(r, out bool isTom) && isTom)
                     item["tomato"] = true;
+                if (IsAnimRecord(r)) item["anim"] = r.anim == 'w' ? "webp" : "gif";
+                bool isLocalSqlite = r._fileId > 0 && ForeignLibName(r.id) == null && r.origin_tag != "drop";
+                string ph = isLocalSqlite ? (string.IsNullOrEmpty(r.phRule) ? null : r.phRule) : PhRuleOf(r);
+                if (ph != null) item["ph"] = ph;
+                else if (!string.IsNullOrEmpty(r.phExcRule)) item["ph_exc"] = r.phExcRule;
                 if (simDist.TryGetValue(r.id, out int sd))
                 {
                     item["sim"] = (int)Math.Round((64 - sd) * 100.0 / 64);
@@ -2216,8 +2910,12 @@ internal static partial class Program
         lock (_cacheFileLock)
         {
             IntPtr db = EnsureCacheDbOpenedLocked();
+            EnsureLibraryPhEvaluatedLocked(db, libKey);
+            bool phOn = _config.ph_filter;
+            string phFilterSql = phOn ? " AND ph_rule = ''" : "";
+            string liPhFilterSql = phOn ? " AND li.ph_rule = ''" : "";
             using (var stmt = new SqliteStmtScope(db,
-                "SELECT origin_tag, COUNT(*) FROM library_image WHERE library_key = ?1 GROUP BY origin_tag;"))
+                $"SELECT origin_tag, COUNT(*) FROM library_image WHERE library_key = ?1{phFilterSql} GROUP BY origin_tag;"))
             {
                 SqliteNative.BindText(stmt.Stmt, 1, libKey);
                 while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
@@ -2231,7 +2929,7 @@ internal static partial class Program
             }
 
             using (var stmt = new SqliteStmtScope(db,
-                "SELECT source, model, family, COUNT(*) FROM library_image WHERE library_key = ?1 AND source != 'none' GROUP BY source, model, family;"))
+                $"SELECT source, model, family, COUNT(*) FROM library_image WHERE library_key = ?1 AND source != 'none'{phFilterSql} GROUP BY source, model, family;"))
             {
                 SqliteNative.BindText(stmt.Stmt, 1, libKey);
                 while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
@@ -2252,11 +2950,11 @@ internal static partial class Program
                 }
             }
 
-            using (var stmt = new SqliteStmtScope(db, @"
+            using (var stmt = new SqliteStmtScope(db, $@"
                 SELECT m.account_id, COUNT(DISTINCT m.library_image_id)
                 FROM library_image_member m
                 JOIN library_image li ON li.id = m.library_image_id
-                WHERE li.library_key = ?1 AND m.account_id != ''
+                WHERE li.library_key = ?1 AND m.account_id != ''{liPhFilterSql}
                 GROUP BY m.account_id;"))
             {
                 SqliteNative.BindText(stmt.Stmt, 1, libKey);
@@ -2273,7 +2971,7 @@ internal static partial class Program
             }
 
             using (var stmt = new SqliteStmtScope(db,
-                "SELECT qq_media_key, content_md5, rep_size, rep_path FROM library_image WHERE library_key = ?1;"))
+                $"SELECT qq_media_key, content_md5, rep_size, rep_path FROM library_image WHERE library_key = ?1{phFilterSql};"))
             {
                 SqliteNative.BindText(stmt.Stmt, 1, libKey);
                 while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
@@ -2526,7 +3224,15 @@ internal static partial class Program
                 origin_tag = excluded.origin_tag, sender_qq = excluded.sender_qq,
                 qq_media_key = excluded.qq_media_key, content_md5 = excluded.content_md5,
                 is_tomato = excluded.is_tomato, anim_kind = excluded.anim_kind,
-                accounts_csv = excluded.accounts_csv, proj_gen = excluded.proj_gen
+                accounts_csv = excluded.accounts_csv, proj_gen = excluded.proj_gen,
+                ph_ver = CASE
+                    WHEN library_image.rep_file_id != excluded.rep_file_id
+                      OR library_image.rep_path != excluded.rep_path
+                      OR library_image.rep_mtime != excluded.rep_mtime
+                      OR library_image.source != excluded.source
+                      OR library_image.model != excluded.model THEN 0
+                    ELSE library_image.ph_ver
+                END
             RETURNING id;");
         using var delLibStmt = new SqliteStmtScope(db, "DELETE FROM library_image WHERE library_key = ?1 AND logical_key = ?2;");
         using var delMemStmt = new SqliteStmtScope(db, "DELETE FROM library_image_member WHERE library_image_id = ?1;");
@@ -2593,6 +3299,8 @@ internal static partial class Program
         public int MemberCount;
         public string FaAnimKind;
         public int FaTomatoState;
+        public int FaPrmState;
+        public string PhRule;
     }
 
     private static Dictionary<string, WatchRowSnap> ReadWatchRowSnapsLocked(
@@ -2606,7 +3314,9 @@ internal static partial class Program
                    li.accounts_csv,
                    (SELECT COUNT(*) FROM library_image_member m WHERE m.library_image_id = li.id),
                    COALESCE(fa.anim_kind, ''),
-                   COALESCE(fa.tomato_state, -1)
+                   COALESCE(fa.tomato_state, -1),
+                   COALESCE(fa.prm_state, -1),
+                   li.ph_rule
             FROM library_image li
             LEFT JOIN file_analysis fa ON fa.file_id = li.rep_file_id AND fa.mtime = li.rep_mtime AND fa.size = li.rep_size
             WHERE li.library_key = ?1 AND li.logical_key = ?2
@@ -2638,7 +3348,9 @@ internal static partial class Program
                     AccountsCsv = SqliteNative.ColText(stmt.Stmt, 12),
                     MemberCount = Math.Max(1, SqliteNative.ColumnInt(stmt.Stmt, 13)),
                     FaAnimKind = SqliteNative.ColText(stmt.Stmt, 14),
-                    FaTomatoState = SqliteNative.ColumnInt(stmt.Stmt, 15)
+                    FaTomatoState = SqliteNative.ColumnInt(stmt.Stmt, 15),
+                    FaPrmState = SqliteNative.ColumnInt(stmt.Stmt, 16),
+                    PhRule = SqliteNative.ColText(stmt.Stmt, 17)
                 };
             }
         }
@@ -2653,8 +3365,8 @@ internal static partial class Program
     {
         if (affectedLogicalKeys == null || affectedLogicalKeys.Count > 500) return false;
 
-        Dictionary<string, int> curStats, curQq;
-        int curNtqq, curTomatoTotal, curTomatoDone, curTomatoCount, curUnmatched;
+        Dictionary<string, int> curStats, curQq, curPhBySrc;
+        int curNtqq, curTomatoTotal, curTomatoDone, curTomatoCount, curUnmatched, curPhTotal, curPrmTotal, curPrmDone;
         bool curIsQqLib, curIsQqExplicit;
         lock (_stateLock)
         {
@@ -2664,6 +3376,8 @@ internal static partial class Program
                 return false;
             curStats = new Dictionary<string, int>(_stats, StringComparer.Ordinal);
             curQq = new Dictionary<string, int>(_qqCounts, StringComparer.OrdinalIgnoreCase);
+            curPhTotal = _macPhFilteredTotal;
+            curPhBySrc = new Dictionary<string, int>(_macPhFilteredBySrc ?? new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase), StringComparer.OrdinalIgnoreCase);
             curNtqq = _macStatsNtqqCount;
             curIsQqLib = _isQqLibrary;
             curIsQqExplicit = _macStatsIsQqExplicit;
@@ -2671,6 +3385,8 @@ internal static partial class Program
             curTomatoTotal = _tomatoTotal;
             curTomatoDone = _tomatoDone;
             curTomatoCount = _tomatoCount;
+            curPrmTotal = _prmTotal;
+            curPrmDone = _prmDone;
         }
 
         int animDoneDelta = 0;
@@ -2685,6 +3401,19 @@ internal static partial class Program
             curStats["all"] = curAll + sign;
             curStats.TryGetValue(src, out int curSrc);
             curStats[src] = curSrc + sign;
+            if (src != "none")
+            {
+                curPrmTotal += sign;
+                if (row.FaPrmState == 1) curPrmDone += sign;
+            }
+            if (!string.IsNullOrEmpty(row.PhRule))
+            {
+                curPhTotal += sign;
+                curPhBySrc.TryGetValue(src, out int ps);
+                int nps = ps + sign;
+                if (nps <= 0) curPhBySrc.Remove(src);
+                else curPhBySrc[src] = nps;
+            }
 
             bool isAnim = row.AnimKind == "g" || row.AnimKind == "w";
             bool isTom = row.IsTomato != 0;
@@ -2737,7 +3466,7 @@ internal static partial class Program
         }
 
         int newAll = curStats.TryGetValue("all", out int aVal) ? aVal : 0;
-        if (newAll < 0 || curNtqq < 0 || curTomatoTotal < 0 || curTomatoDone < 0 || curTomatoCount < 0)
+        if (newAll < 0 || curNtqq < 0 || curTomatoTotal < 0 || curTomatoDone < 0 || curTomatoCount < 0 || curPhTotal < 0 || curPrmTotal < 0 || curPrmDone < 0)
             return false;
         foreach (int sv in curStats.Values)
             if (sv < 0) return false;
@@ -2783,6 +3512,8 @@ internal static partial class Program
                 return false;
             _macStatsNtqqCount = curNtqq;
             _stats = curStats;
+            _macPhFilteredTotal = curPhTotal;
+            _macPhFilteredBySrc = curPhBySrc;
             _qqCounts = curQq;
             _unmatchedAiCount = curUnmatched;
             _dedupedCount = dedupedCount;
@@ -2800,6 +3531,8 @@ internal static partial class Program
             _tomatoTotal = curTomatoTotal;
             _tomatoDone = curTomatoDone;
             _tomatoCount = curTomatoCount;
+            _prmTotal = curPrmTotal;
+            _prmDone = curPrmDone;
         }
         Interlocked.Increment(ref _animVersion);
 #if KOKOMI_HOST_TESTING
@@ -2911,6 +3644,7 @@ internal static partial class Program
 
                 // 4) Reproject affected logical keys (preserving library_image.id!)
                 ReprojectLogicalKeysLocked(db, libKey, rootsCopy, accounts, recursive, dedupe, affectedLogicalKeys);
+                EnsureLibraryPhEvaluatedLocked(db, libKey);
 
                 // 5) Compute added/upgraded/removed counts + O(|affectedLogicalKeys|) deduped delta
                 afterSnapshots = ReadWatchRowSnapsLocked(db, libKey, affectedLogicalKeys);

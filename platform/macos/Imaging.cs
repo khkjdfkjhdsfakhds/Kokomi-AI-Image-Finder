@@ -112,6 +112,17 @@ internal static partial class Program
         catch (InvalidDataException) { return null; }
     }
 
+    private static bool LoadStealthBgra(string filePath, bool fastAlphaOnly, out byte[] buf, out int w, out int h, out int stride, out bool hasAlpha)
+    {
+        buf = null;
+        stride = 0;
+        if (!TryReadStealthPixels(filePath, out buf, out w, out h, out hasAlpha)) return false;
+        if ((long)w * h > 4096L * 4096L || (long)w * h < 64) return false;
+        if (fastAlphaOnly && !hasAlpha) return false;
+        stride = w * 4;
+        return true;
+    }
+
     private static bool TryReadStealthPixels(string path, out byte[] pixels, out int width, out int height, out bool alpha)
     {
         width = height = 0;

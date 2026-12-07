@@ -537,6 +537,122 @@ def test_disguised_multi_idat_png_metadata(binary):
         print("PASS disguised 128-IDAT PNG sequential metadata, >2.5MB single-IDAT seek fallback, and truncated PNG safety")
 
 
+def test_placeholder_filter(binary):
+    from PIL.PngImagePlugin import PngInfo
+
+    def save_png(path, meta):
+        info = PngInfo()
+        for k, v in meta.items():
+            info.add_itxt(k, v)
+        picture().save(path, pnginfo=info)
+
+    with tempfile.TemporaryDirectory(prefix="kokomi-placeholder-") as temp:
+        home = Path(temp)
+        lib = home / "lib"
+        state = home / "state"
+        lib.mkdir()
+        state.mkdir()
+
+        save_png(lib / "cleaned_model.png", {
+            "Software": "NovelAI",
+            "Source": "Cleaned",
+            "Description": "1girl, solo",
+            "Comment": json.dumps({"prompt": "1girl, solo", "seed": 11}),
+        })
+        save_png(lib / "emoji_only.png", {
+            "Software": "NovelAI",
+            "Source": "NovelAI Diffusion V5",
+            "Description": "\U0001f47b\U0001f47b\U0001f47b",
+            "Comment": json.dumps({"prompt": "\U0001f47b\U0001f47b\U0001f47b", "seed": 22}),
+        })
+        save_png(lib / "zero_size.png", {
+            "parameters": "masterpiece, girl\nNegative prompt: lowres\nSteps: 20, Sampler: Euler a, CFG scale: 7, Seed: 33, Size: 0x512, Model: demoModel",
+        })
+        save_png(lib / "real_nai.png", {
+            "Software": "NovelAI",
+            "Source": "NovelAI Diffusion V5",
+            "Description": "1girl, blue sky, solo, detailed eyes",
+            "Comment": json.dumps({"prompt": "1girl, blue sky, solo, detailed eyes", "steps": 28, "scale": 5, "seed": 44}),
+        })
+
+        with backend(binary, home, state) as (_, url, runtime):
+            records = scan(url, lib, ai_only=False)
+            assert len(records) == 4, records.keys()
+
+            wait_for(
+                lambda: (st := request(url, "/api/scan_status"))
+                and st.get("ph_params_total") == 4
+                and st.get("ph_params_done") == 4
+                and not st.get("ph_params_running"),
+                seconds=15,
+            )
+
+            rules_payload = request(url, "/api/ph_rules")
+            assert rules_payload["ok"] and rules_payload["using_defaults"] and not rules_payload["filter_on"], rules_payload
+            assert rules_payload["matched"] == 3, rules_payload
+
+            st_off = request(url, "/api/scan_status")
+            assert st_off["stats"]["filtered"] == 3 and st_off["stats"]["all"] == 4, st_off["stats"]
+            filtered_items = request(url, "/api/query", {"source": "filtered"})["items"]
+            assert {x["name"] for x in filtered_items} == {"cleaned_model.png", "emoji_only.png", "zero_size.png"}, filtered_items
+            assert all(x.get("ph") for x in filtered_items), filtered_items
+
+            # Enable filter_on=true: filtered items disappear from source=all/ai and facets, remain in source=filtered
+            on_res = request(url, "/api/ph_rules", {"filter_on": True})
+            assert on_res["ok"] and on_res["filter_on"] and on_res["matched"] == 3, on_res
+            st_on = request(url, "/api/scan_status")
+            assert st_on["stats"]["all"] == 1 and st_on["stats"]["filtered"] == 3 and st_on["stats"]["ai"] == 1, st_on["stats"]
+            all_items = request(url, "/api/query", {"source": "all"})["items"]
+            assert [x["name"] for x in all_items] == ["real_nai.png"], all_items
+            facets_on = request(url, "/api/facets")
+            assert all(m["model"] != "Cleaned" for m in facets_on["models"]), facets_on["models"]
+
+            # Preview custom rule
+            preview = request(url, "/api/ph_preview", {
+                "rule": {
+                    "name": "PreviewBlue",
+                    "conditions": [{"field": "positive", "op": "contains_any", "value": "blue sky"}],
+                }
+            })
+            assert preview["ok"] and preview["count"] == 1 and preview["samples"][0]["name"] == "real_nai.png", preview
+
+            # Save exception for cleaned_model.png and verify count drops to 2
+            cleaned_id = records["cleaned_model.png"]["id"]
+            exc_res = request(url, "/api/ph_exception", {"id": cleaned_id, "add": True})
+            assert exc_res["ok"] and exc_res["ph"] == "" and exc_res["ph_exc"] == "Cleaned 占位", exc_res
+            st_exc = request(url, "/api/scan_status")
+            assert st_exc["stats"]["all"] == 2 and st_exc["stats"]["filtered"] == 2, st_exc["stats"]
+
+            log_txt = (runtime / "运行日志.log").read_text(encoding="utf-8-sig")
+            assert "[ERROR]" not in log_txt, log_txt
+
+        # Restart backend on same state dir and verify SQLite v2 + ph_exceptions + ph_filter + file_analysis.prm_* persist cleanly
+        with backend(binary, home, state) as (_, url2, runtime2):
+            wait_for(lambda: (st := request(url2, "/api/scan_status")) and st.get("folder") and not st["scanning"] and not st.get("reconciling"))
+            st2 = request(url2, "/api/scan_status")
+            assert st2["ph_filter"] is True, st2
+            assert st2["stats"]["all"] == 2 and st2["stats"]["filtered"] == 2, st2["stats"]
+            assert st2["ph_params_total"] == 4 and st2["ph_params_done"] == 4, st2
+            after_restart_items = request(url2, "/api/query", {"source": "all"})["items"]
+            by_name = {x["name"]: x for x in after_restart_items}
+            assert set(by_name) == {"real_nai.png", "cleaned_model.png"}, by_name
+            assert by_name["cleaned_model.png"].get("ph_exc") == "Cleaned 占位", by_name["cleaned_model.png"]
+
+            # Undo exception & reset rules
+            undo_res = request(url2, "/api/ph_exception", {"id": by_name["cleaned_model.png"]["id"], "add": False})
+            assert undo_res["ok"] and undo_res["ph"] == "Cleaned 占位", undo_res
+            custom_rules = request(url2, "/api/ph_rules", {
+                "rules": [{"name": "OnlyBlue", "enabled": True, "conditions": [{"field": "positive", "op": "contains_any", "value": "blue sky"}]}]
+            })
+            assert custom_rules["ok"] and not custom_rules["using_defaults"] and custom_rules["matched"] == 1, custom_rules
+            reset_res = request(url2, "/api/ph_reset", {})
+            assert reset_res["ok"] and reset_res["using_defaults"] and reset_res["matched"] == 3, reset_res
+
+            log_txt2 = (runtime2 / "运行日志.log").read_text(encoding="utf-8-sig")
+            assert "[ERROR]" not in log_txt2, log_txt2
+        print("PASS placeholder filter SQLite persistence, RunPrmIndexMac, /api/ph_* endpoints, and not_placeholder exceptions")
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     if sys.argv[2:] == ["--fix-sim"]:
@@ -547,3 +663,4 @@ if __name__ == "__main__":
         test(binary)
         test_simglobal_multicopy_hashmtime_and_2500_candidate_attribution(binary)
         test_disguised_multi_idat_png_metadata(binary)
+        test_placeholder_filter(binary)

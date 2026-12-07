@@ -24,6 +24,13 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
   const { readFile } = await import('node:fs/promises');
   assert.deepEqual(Buffer.from(await response.arrayBuffer()), await readFile(disguised));
 
+  // Verify lightbox drop-return: open library image in lightbox, zoom it, drop external files, Escape returns to zoomed library lightbox before closing
+  await evaluate(`openCardInLightbox(currentItems.findIndex(item => item.id === ${id}), document.querySelector(${JSON.stringify(selector)}))`);
+  await wait('lbOpen && !dropMode && lbView.fit === true', 'library lightbox opened before drop');
+  await evaluate('lbZoomBy(1.5, window.innerWidth / 2, window.innerHeight / 2)');
+  await wait('lbOpen && lbView.fit === false && lbView.scale > 0', 'library lightbox zoomed before drop');
+  const zoomBeforeDrop = await evaluate('lbView.scale');
+
   const data = { items: [], files: [scrambled, ordinary], dragOperationsMask: 1 };
   for (const type of ['dragEnter', 'dragOver', 'drop'])
     await send('Input.dispatchDragEvent', { type, x: 240, y: 300, data });
@@ -33,13 +40,19 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
   await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 });
   await wait('dropIdx === 1 && document.querySelector("#lightbox").classList.contains("with-info")', 'arrow paging keeps drop no-meta sidebar open by default');
   await click('#lbInfoBtn');
-  await wait('!document.querySelector("#lightbox").classList.contains("with-info") && localStorage.getItem("tf_drop_nometa_info") === "0"', 'closing no-meta sidebar remembers preference');
+  await wait('!document.querySelector("#lightbox").classList.contains("with-info") && localStorage.getItem("tf_nometa_info") === "0"', 'closing no-meta sidebar remembers preference');
   await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 });
   await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 });
   await wait('dropIdx === 0 && document.querySelector("#lightbox").classList.contains("with-info") && !document.querySelector("#lbNoMetaHint").classList.contains("show")', 'metadata image reopens sidebar and hides hint');
   await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 });
   await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 });
   await wait('dropIdx === 1 && !document.querySelector("#lightbox").classList.contains("with-info") && document.querySelector("#lbNoMetaHint").classList.contains("show") && document.querySelector("#lbNoMetaHint").textContent.includes("无元数据")', 'returning to no-meta image keeps remembered closed state and shows hint');
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  await wait(`lbOpen && !dropMode && selectedItem && selectedItem.id === ${id} && !lbView.fit && Math.abs(lbView.scale - ${zoomBeforeDrop}) < 0.01`, 'first Escape returns from drop to previous zoomed library lightbox');
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  await wait('!lbOpen && document.querySelector("#lightbox").style.display === "none"', 'second Escape closes library lightbox');
   assert.equal(await evaluate('currentItems.length'), gridCount);
-  console.log('PASS real Chrome multi-file drop, recovered sidebar, no-meta hint preference, arrow navigation and metadata-bearing DownloadURL');
+  console.log('PASS real Chrome multi-file drop, lightbox drop-return, recovered sidebar, no-meta hint preference, arrow navigation and metadata-bearing DownloadURL');
 });

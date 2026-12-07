@@ -59,8 +59,9 @@ namespace TiefseeFilterApp
 #if MACOS
             ScanStartSnapshot scanSnap = null;
 #endif
-            CancelSimIndex(); CancelAnimIndex(); // 先让后台的相似图索引 / 动图识别停下，扫完再接着做
+            CancelSimIndex(); CancelAnimIndex(); CancelPrmIndex(); // 先让后台的相似图索引 / 动图识别 / 读参数停下，扫完再接着做
             _animCount = 0; _animDone = 0; _animTotal = 0; Interlocked.Increment(ref _animVersion); // 换图库：动图张数等识别完再显示
+            _prmDone = 0; _prmTotal = 0; Interlocked.Increment(ref _phVer);
 #if MACOS
             var effectiveRoots = NormalizeDistinctRoots(roots);
             if (effectiveRoots.Count == 0 && !string.IsNullOrEmpty(folder) && Path.IsPathRooted(folder))
@@ -154,6 +155,8 @@ namespace TiefseeFilterApp
 #if MACOS
                     _currentLibraryKey = "";
                     _macStatsLibKey = "";
+                    _macPhFilteredTotal = 0;
+                    _macPhFilteredBySrc = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
                     _macTransientRecords.Clear();
                     InvalidateMacRecordCache();
 #endif
@@ -190,6 +193,7 @@ namespace TiefseeFilterApp
                 LogInfo("切回 10 分钟内看过的图库，直接显示 " + restore.Records.Count + " 张，后台核对文件夹：" + folder);
                 ScheduleSimIndex(15000);
                 ScheduleAnimIndex(3000);
+                SchedulePrmIndex(6000);
 #if MACOS
                 ThreadPool.QueueUserWorkItem(delegate { VerifyRestoredLibraryMac(scanSnap, folder, effectiveRoots, effectiveAccounts, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly); });
 #else
@@ -1651,6 +1655,7 @@ namespace TiefseeFilterApp
                     totalMs, enumDirsMs, enumEntriesMs, sqliteDiffMs, deleteStaleMs, parseMs, publishMs, skippedDirs, liveMb));
                 ScheduleAnimIndex(isInitialScan ? 500 : 300);
                 ScheduleTomatoScan(isInitialScan ? 1000 : 500);
+                SchedulePrmIndex(isInitialScan ? 8000 : 3000);
                 ScheduleSimIndex(15000);
             }
             catch (Exception ex)
@@ -1844,6 +1849,7 @@ namespace TiefseeFilterApp
                 LogInfo(string.Format("扫描完成 {0}：文件 {1}，缓存命中 {2}，新解析 {3}，去重合并 {4}，结果 {5} 张，耗时 {6:F1} 秒（其中枚举 {7} ms），回收后托管内存 {8} MB；分步 ms：{9}",
                     folder, totalFiles, totalFiles - toParse.Count, toParse.Count, deduped, finalList.Count, secs, enumMs, liveMb, lap.ToString().Trim()));
                 ScheduleAnimIndex(5000);  // 动图识别只读文件头，5 秒后就开始
+                SchedulePrmIndex(8000);   // 过滤图要用的参数（尺寸 / 步数 / 种子 / 软件……）
                 ScheduleSimIndex(15000); // 普通索引建好了：15 秒后再在后台静默算相似图指纹，不跟刚打开的页面抢资源
             }
             catch (Exception ex)
