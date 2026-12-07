@@ -5,20 +5,42 @@
 
 ---
 
-## 1. 当前仓库与版本状态（2026-12-06 独立核查）
+## 1. 当前仓库与版本状态（2026-12-07 实机终验更新）
 
-- **活跃分支**：`feat/macos-port` @ `dbf0531`（已与 `origin/feat/macos-port` 同步；基线为上游 `v1.42` / `ea5619c`）。
-- **默认分支 `main`**：仍停留在 `b898d7e`（仅包含初始文档脚手架），第 1 到第 3 期的全部功能与修复均未合入 `main`。
-- **发版与打包状态**：尚无 macOS 正式发版脚本或 Release 标签；当前仅有本地临时签名的 `./scripts/build-macos.sh`（输出 `dist/Kokomi-AI-Image-Finder.app`），缺少对应 `src/UpdateCheck.cs:26-28` 更新检查正则的 `-macos-arm64-v*.zip` / `.dmg` 打包与 SHA-256 校验产物。
-- **工程卫生欠账（违反 `AGENTS.md` 第 6 条）**：
-  - 相对 `upstream/main`，8 个上游文件换行符发生漂移：`.gitignore`、`src/Models.cs`、`src/Query.cs`、`src/SourceArchive.cs`、`src/TomatoScramble.cs`（CRLF 变为 LF），以及 `src/DropInspect.cs`、`src/Program.cs`、`src/UpdateCheck.cs`（LF 变为 CRLF）。
-  - `assets/tokenizer/licenses/CLIP-MIT.txt:22` 末尾多出一个空行。
+- **活跃分支**：`feat/macos-stabilization-v2` @ `4dd899b`（基于 `feat/macos-port` `dbf0531` 与上游 `v1.42` / `ea5619c`，尚未推送 `origin` 或 `upstream`）。
+- **已完成阶段**：第 1 阶段与第 2 阶段全部 10 项工程改造已合入，经独立 Code Review、Codex 只读全量 Diff 盲审修复，并通过本机隔离全量测试（16 套验证 + `--release` + `--keyboard` + 10k 基准 + 3 次连续 `tests/library.py`）、签名安装版部署与 7 项真机硬验收（全部零新增 `[ERROR]`）。
+- **默认分支 `main`**：仍停留在 `b898d7e`（未合并 `feat/macos-port` 与 `feat/macos-stabilization-v2`）。
+- **发版与打包状态**：本地正式签名包通过 `./scripts/build-macos.sh`（`KOKOMI_BUILD_HOST_TESTING=0`）产出并通过 `codesign --verify --deep --strict` 与 `--release` 验证；对应 `src/UpdateCheck.cs` 更新正文的 `-macos-arm64-v*.zip` / `.dmg` 正式发版流程与 SHA-256 校验留待统一发版节点补全。
+- **工程卫生（符合 `AGENTS.md` 第 6 条）**：
+  - 此前漂移的 8 个上游文件（`.gitignore`、`src/Models.cs`、`src/Query.cs`、`src/SourceArchive.cs`、`src/TomatoScramble.cs`、`src/DropInspect.cs`、`src/Program.cs`、`src/UpdateCheck.cs`）与 `assets/tokenizer/licenses/CLIP-MIT.txt` 行尾全部对齐上游，新增修改严格保留原文件 LF/CRLF，`git -c core.whitespace=cr-at-eol diff --check upstream/main..HEAD` 通过。
+  - 所有 43 个 `src/*.cs` 经 Roslyn `-langversion:5` net48 编译校验无报错（Windows 实机 `csc.exe` 实编留待 Windows 环境核验）。
 
 ---
 
-## 2. 已独立核实的待修复问题清单
+## 2. 缺陷台账与修复落地状态（2026-12-07 已全部闭合）
 
-按严重程度与修复紧迫性分为 **P0 / P1 / P2**，所有结论均经源码逐行核对：
+以下此前核实的 P0 / P1 / P2 缺陷已在 `feat/macos-stabilization-v2` 全部修清并经自动化 + 真机双渠道验证：
+
+- **P0（全部已修复）**：
+  1. **公开仓库隐私残留**：已清零（`0` 泄露），且提交 Diff 与提交信息扫描保持 `0` 隐私命中。
+  2. **`ai_only` 方案 A 轻量全库重构**（`866d3c9`, `cdb903f`）：改为权威 SQLite v2 索引 + 按需加载分页，完整恢复小番茄混淆图、GIF/WebP 动图（含计数同步）、压缩图找原图与 `SimGlobal` 一致性（实机 57,888 去重库冷快照载入 `163 ms`、首屏 100 条 `19 ms`）。
+  3. **后台对账瞬时消失防崩溃**（`bb2e183`）：安全区分真消失与权限拒绝，并发循环不再因瞬删文件抛出未捕获异常。
+  4. **QCE 超大 JSON 与目录包真流式解析**（`8586544`）：macOS 引入 `Utf8JsonReader` 真流式解析（支持 `>25 MB` 任意缩进 JSON 与 `export-streaming-jsonl` 目录包），移除破坏性纯文本正则回退并对截断/零命中严格向上报错。
+  5. **回复/转发消息归属精确性**（`8586544`）：引入结构化事件抽取模型，不再由引用/转发者顶替原发图人；同时解决同消息直发兼回复同图场景。
+
+- **P1（全部已修复）**：
+  6. **QCE 双号隔离、状态机与档位二桥接直拉/重洗**（`4ca6c50`, `702cecd`, `ab0da8f`, `b5f08a4`）：配置与状态表 v2 按 `self_uin` 分桶隔离与安全迁移；实现本地桥接 `msgSeq`/`msgId` 游标直拉与自动 HTTP 降级、事务级历史重洗（真机实测双号 3.3–3.5 s 上线，第 1 遍 102.6 s 处理 17,674 条，第 2 遍 19.8 s `changed_rows == 0` 严格幂等）、安静群 `skipped` 不弹窗、弹窗补拉自动先保存、`node` 清理与流式启动提示；`$HOME/.qq-chat-exporter/resources` 严守 `0 B`，`resources.jsonl` 从 `306.5 MB` 安全压缩至 `5.0 MB`。
+  7. **实时监听零风暴与并发增量刷屏**（`d2d13d4`, `4dd899b`）：建立 `qq_map.json` / `image_sources.tsv` 索引查询，非图片删改不再误触发全盘重扫，修复撤销移动 FSEvents 时序竞争；实机新图落盘 **`1.13 s`** 自动上屏且无重读日志风暴。
+  8. **后台对账加速与废弃 JSONL 防复活**（`bb2e183`, `d2d13d4`）：覆盖索引 + 分阶段计量 + `.migrated` 标记，真机 18.5 万记录稳态对账从 `94.6 s` 降至 **`35 ms`**。
+  9. **时间线跨月与首发同源**（`f1cca58`）：修复跨月落盘日期倒跳，`display_time` 与“首发”严格同源绑定并标注 `time_source`。
+  10. **桌面 UI 与原生桥**（`3834d30`）：单库筛选跨刷新保留、`#sideImg` 接入原生 `kokomiGridDrag` 拖拽桥、筛选退回恢复页码/滚动/选中位置、清理 Windows 残留文案。
+
+- **P2（全部已修复）**：
+  11–15. 已纳入 `nt_data/File` 与 `dataline` 及原生多 QQ 动态合并/自定义 `qq_multi` 子集（`b229883`）；恢复轻量化隐写与混淆门槛；`JsonCompatibility` 全入口剥离 UTF-8 BOM；`qq_map.json` 批量持久化与 `SightingKey` 对齐；支持 12 位 QQ 号与全员发送者搜索；修复 `drag-cache` 优雅清理与动图增量同步。
+
+### 原待跟踪参考锚点（历史基线，问题已关闭）：
+
+- 此前核实的详细 P0/P1/P2 文件行号如下，供回溯对照：
 
 ### P0 — 隐私泄露、运行崩溃、核心功能失效与数据损坏
 
@@ -97,20 +119,35 @@
 
 ---
 
-## 3. 测试覆盖情况与已知盲区
+## 3. 测试覆盖情况、已知边界与运维注意事项（2026-12-07 更新）
 
-`./scripts/verify-macos.sh` 目前覆盖了 14 组合成 HTTP 契约、SQLite/BOM 迁移、APFS/FAT32 硬链接降级、`NSPasteboard` 读取、无头 Chrome（若存在）与部分签名 `HostTest` WebKit 流程，但存在以下已核实的盲区：
+`./scripts/verify-macos.sh` 现覆盖 **16 套验证**、**72 个鉴权+成功 HTTP 路由**，与真实桌面 / 浏览器用例全部零跳过（`0` skipped）通过：
 
-1. **未测正式包（非测试钩子版）与原生快捷键链**：`verify-macos.sh` 只编测 `KOKOMI_BUILD_HOST_TESTING=1` 版本，从不运行 `tests/app.py ... --release`（生产包构建）和 `--keyboard`（`⌘A`/`⌘Z`/`⌘W`/`⌘Q`）。
-2. **路由覆盖统计失真**：`src/HttpServer.cs:67` 在鉴权与参数校验之前即调用 `RecordVerificationRoute`，403/400/500 响应也算“已覆盖”。
-3. **拖拽测试未覆盖真实鼠标时序与 `#sideImg`**：`tests/app-desktop.py:152-177` 构造合成 `NSEvent` 并在失败时走私有剪贴板回退（`platform/macos/GridFileDrag.swift:91, 136-144`），未测试真实 WindowServer 拖拽到 Finder 的交付与 `#sideImg` 拖出。
-4. **浏览器重载测试漏检筛选框**：`tests/library-browser.mjs:116-120` 只断言搜索框和右侧标题，未断言 `originFilter`/`sortSelect`/`dateFilter`/`starOnly`，放过了上述第 10 项的筛选覆盖 bug。
-5. **权限与文件选择器仅测取消/桩路径**：`tests/contracts.py:60-66` 仅测取消弹窗，`tests/qq.py` 用 `chmod 000` 模拟隐私拒绝并启用 `KOKOMI_VERIFY_QQ_SETTINGS=1` 桩路径，无法测真实 macOS 完全磁盘访问权限与重签名后权限失效。
-6. **QCE 全靠假接口，样本全为几十张小图**：`tests/qce.py` 使用本地 Mock HTTP 与空循环 `QQ.app`；全部测试夹具不超过 40 张小 PNG，无法暴露 18 万文件扫描性能、>25 MB JSON 解析失效、限流退避死锁或 `skipped` 弹窗。
+1. **已闭合的原盲区**：
+   - `tests/app.py --release`（真实 Quartz `NSWindow` + 自驱动 WKWebView 非钩子正式包验证）与 `--keyboard`（原生响应链 `⌘A`/`⌘Z`/`⌘W`/`⌘Q`）已纳入必跑验证；
+   - `RecordVerificationRoute` 仅在鉴权通过且返回 `2xx`/`3xx` 后记录覆盖；
+   - `tests/library-browser.mjs` 已强制覆盖全筛选框跨重载保留、FSEvents 新图自动上屏、`#sideImg` 原生拖拽与筛选退回位置；新增 10k 合成对账基准测试（稳态 40–47 ms）。
+2. **明确未覆盖 / 需外部环境的边界**：
+   - **Windows 实机编译与运行**：macOS 侧已通过 Roslyn `-langversion:5` net48 编译校验全部 43 个 `src/*.cs`，但实际 `csc.exe` 与 Windows 桌面端运行需在 Windows 环境执行。
+   - **真实 WindowServer Finder 拖拽与 macOS TCC 授权弹窗**：自动化套无法替代手工拖出至 Finder 或真实触发 TCC 系统设置授权流程。
+   - **重签名覆盖安装后需重新开关一次“完全磁盘访问权限”**：本机替换 ad-hoc 自签名的 `/Applications/Kokomi-AI-Image-Finder.app` 会变更 CDHash，导致系统隐私授权对 QQ 容器 `nt_data/Pic` 失效（软件已防呆保护现有 SQLite 缓存不被删光）；用户需在系统设置中关闭再开启一次权限即可恢复目录监听。
+   - **上游 NapCat v4.18.42 启动监听器竞态**：NapCat 原始入口先执行初始化与 `await getLoginList()` 后再注册 `addKernelLoginListener`，当 QQ 底层连网速度快于读取历史列表时（本机 12-06/12-07 多次复现），会漏接 `onLoginConnected` 并长期停在 `WebUi User Panel Url`。本机运行包已留存 `.bak-pre-racefix` 备份并调整监听注册顺序恢复秒级上线；若升级外部 QCE 包遇到相同卡顿需关注上游是否修复。
+   - **公开推送前 Git 提交身份卫生**：向公网推送前请确认全局/本地 `git config user.name` 与 `user.email` 已设置为公开昵称/邮箱，避免回退使用本机系统用户名作为提交作者头。
 
 ---
 
-## 4. 已拍板的关键决策与补充需求（2026-12-06）
+## 4. 已拍板执行完成的核心方案与上游回流拆分建议（2026-12-07）
+
+本轮改造均保持与上游 Windows `v1.42`（`#if !MACOS` / `!isMac`）边界清晰解耦，后续如需合回原作者仓库，建议按以下 6 个独立主题拆分提交/PR（详见分支 `feat/macos-stabilization-v2`）：
+
+1. **跨平台工程卫生与崩溃防护**：EOL 还原（`a0f1d6e`）、`JsonCompatibility` BOM 兼容（`61a83e5`）、`ReconcileRootsMac` 瞬删保护（`8dc038b`）、路由覆盖真实化（`c7ab0c2`）与 C# 5.0 语法对齐（`3d70cda`, `315a44c`）。
+2. **`ai_only` 方案 A 权威图库与多 QQ 支持**：SQLite v2 归一化存储与覆盖索引（`866d3c9`）、`nt_data/File`/`dataline` 扫描、动态 `qq_all` 与自选 `qq_multi` 子集（`b229883`）。
+3. **后台对账提速与零磁盘风暴监听**：`qq_map` / `image_sources` 索引查询、FSEvents 扩展名白名单路由与撤销移动竞态修复（`d2d13d4`, `cdb903f`, `4dd899b`）。
+4. **桌面 UI 交互修复与原生桥接**：单库筛选持久化、`#sideImg` 原生 `kokomiGridDrag`、筛选退回位置保持与文案本地化（`3834d30`）。
+5. **QCE 档位二引擎与双号隔离**：流式 JSON/JSONL 解析与准确回复归属、12 位号支持（`8586544`）、双号 `self_uin` 状态隔离与存储防线（`4ca6c50`）、桥接游标直拉与事务性重洗（`702cecd`）。
+6. **时间线校准与发布级验证加固**：跨月截断与首发同源（`f1cca58`）、`--release` / `--keyboard` / 10k 基准实测补盲及终审稳健性加固（`ab0da8f`, `b5f08a4`）。
+
+### 原已拍板决策摘要（留档备查）：
 
 以下范围与产品取向已与用户确认拍板，后续按统一规格书（`.codex-local/specs/macos-stabilization-and-qce-v2.md`）分批推进：
 
