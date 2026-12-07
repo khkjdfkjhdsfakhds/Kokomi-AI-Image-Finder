@@ -1286,7 +1286,7 @@ namespace TiefseeFilterApp
         }
 
         // ---------- 一键更新：（必要时启动 QCE）→ 按群/好友分块导出新消息 → 即时同步 →（可选）关闭 ----------
-        private static Dictionary<string, object> StartQceUpdate(bool closeQq, bool keepQq, List<string> groups, List<string> friends = null, string mode = "", string explicitAccountUin = "", string quickLoginUin = "", string expectedAccountUin = "")
+        private static Dictionary<string, object> StartQceUpdate(bool closeQq, bool keepQq, List<string> groups, List<string> friends = null, string mode = "", string explicitAccountUin = "", string quickLoginUin = "", string expectedAccountUin = "", long recleanseStartOpt = 0, int recleanseDaysOpt = 0, bool useNewGroupDaysForRecleanse = false)
         {
             lock (_qceJobLock)
             {
@@ -1384,7 +1384,7 @@ namespace TiefseeFilterApp
                 _qceJob = job;
             }
             string resolvedQuickLogin = PureQqRe.IsMatch((quickLoginUin ?? "").Trim()) ? quickLoginUin.Trim() : (acctCfg.quick_login_uin ?? "");
-            var th = new Thread(() => RunQceUpdate(job, info, !apiUp, closeQq, keepQq, targets, isBackfill, semiAuto, hasExplicit, resolvedQuickLogin, isRecleanse, cleanExpected)) { IsBackground = true, Name = "QceUpdate" };
+            var th = new Thread(() => RunQceUpdate(job, info, !apiUp, closeQq, keepQq, targets, isBackfill, semiAuto, hasExplicit, resolvedQuickLogin, isRecleanse, cleanExpected, recleanseStartOpt, recleanseDaysOpt, useNewGroupDaysForRecleanse)) { IsBackground = true, Name = "QceUpdate" };
             th.Start();
             return new Dictionary<string, object> { { "ok", true }, { "groups", targets.Count }, { "starting", !apiUp } };
         }
@@ -1406,7 +1406,7 @@ namespace TiefseeFilterApp
             }
         }
 
-        private static void RunQceUpdate(QceJob job, QceInfo info, bool needStart, bool closeQq, bool keepQq, List<QceTarget> targets, bool isBackfill, bool semiAuto, bool hasExplicit = false, string quickLoginUin = "", bool isRecleanse = false, string expectedAccountUin = "")
+        private static void RunQceUpdate(QceJob job, QceInfo info, bool needStart, bool closeQq, bool keepQq, List<QceTarget> targets, bool isBackfill, bool semiAuto, bool hasExplicit = false, string quickLoginUin = "", bool isRecleanse = false, string expectedAccountUin = "", long recleanseStartOpt = 0, int recleanseDaysOpt = 0, bool useNewGroupDaysForRecleanse = false)
         {
             var sw = Stopwatch.StartNew();
             try
@@ -1622,7 +1622,7 @@ namespace TiefseeFilterApp
 
                     try
                     {
-                        if (ExportTargetReverseChunked(job, target, activeSelfUin, outDir, state, activeCfg.new_group_days, isBackfill, result, isRecleanse, deferRecleanseRebuild))
+                        if (ExportTargetReverseChunked(job, target, activeSelfUin, outDir, state, activeCfg.new_group_days, isBackfill, result, isRecleanse, deferRecleanseRebuild, recleanseStartOpt, recleanseDaysOpt, useNewGroupDaysForRecleanse))
                             bridgeCommittedAny = true;
                     }
                     catch (Exception ex)
@@ -1850,7 +1850,8 @@ namespace TiefseeFilterApp
         }
 
         private static bool ExportTargetReverseChunked(QceJob job, QceTarget target, string activeSelfUin, string outDir, QceExportStateData state,
-            int newGroupDays, bool isBackfill, Dictionary<string, object> result, bool isRecleanse = false, bool deferRecleanseRebuild = false)
+            int newGroupDays, bool isBackfill, Dictionary<string, object> result, bool isRecleanse = false, bool deferRecleanseRebuild = false,
+            long recleanseStartOpt = 0, int recleanseDaysOpt = 0, bool useNewGroupDaysForRecleanse = false)
         {
             Dictionary<string, object> st = null;
             if (target.IsFriend)
@@ -1871,6 +1872,15 @@ namespace TiefseeFilterApp
 
             if (isRecleanse)
             {
+                long recleanseStart = 0;
+                if (recleanseStartOpt > 0)
+                    recleanseStart = Math.Min(recleanseStartOpt, now);
+                else if (recleanseDaysOpt > 0)
+                    recleanseStart = Math.Max(1, now - (long)recleanseDaysOpt * 86400L);
+                else if (useNewGroupDaysForRecleanse && newGroupDays > 0)
+                    recleanseStart = Math.Max(1, now - (long)newGroupDays * 86400L);
+                bool isWindowedRecleanse = recleanseStart > 0;
+
                 var rcp = new ChunkRunProgress
                 {
                     SelfUin = activeSelfUin ?? "",
@@ -1880,8 +1890,8 @@ namespace TiefseeFilterApp
                 {
                     IsGroup = !target.IsFriend,
                     GroupName = target.Name ?? "",
-                    IsFullRange = true,
-                    RangeStart = 0,
+                    IsFullRange = !isWindowedRecleanse,
+                    RangeStart = recleanseStart,
                     RangeEnd = now
                 };
                 if (!target.IsFriend)
@@ -1899,8 +1909,10 @@ namespace TiefseeFilterApp
                 long su;
                 if (!string.IsNullOrEmpty(activeSelfUin) && long.TryParse(activeSelfUin.Trim(), out su) && su > 0) staging.SelfUin = su;
 
-                result["range_from"] = "全部历史（重洗）";
-                RunReverseChunkWindow(job, target, outDir, state, rcp, 0, now, staging);
+                result["range_from"] = isWindowedRecleanse
+                    ? new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(recleanseStart).ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + "起（重洗）"
+                    : "全部历史（重洗）";
+                RunReverseChunkWindow(job, target, outDir, state, rcp, recleanseStart, now, staging);
                 result["messages"] = rcp.SessionMsgs;
                 result["file"] = rcp.LastFile;
 
@@ -1918,9 +1930,19 @@ namespace TiefseeFilterApp
                     return false;
                 }
 
-                staging.IsFullRange = rcp.HitNoMoreFloor && !rcp.HasPendingGap;
-                if (!staging.IsFullRange)
-                    staging.RangeStart = rcp.EarliestDone > 0 ? rcp.EarliestDone : staging.RangeEnd;
+                if (isWindowedRecleanse)
+                {
+                    staging.IsFullRange = false;
+                    staging.RangeStart = !rcp.HasPendingGap
+                        ? (rcp.EarliestDone > 0 ? Math.Min(recleanseStart, rcp.EarliestDone) : recleanseStart)
+                        : (rcp.EarliestDone > 0 ? rcp.EarliestDone : staging.RangeEnd);
+                }
+                else
+                {
+                    staging.IsFullRange = rcp.HitNoMoreFloor && !rcp.HasPendingGap;
+                    if (!staging.IsFullRange)
+                        staging.RangeStart = rcp.EarliestDone > 0 ? rcp.EarliestDone : staging.RangeEnd;
+                }
 
                 string switchedBeforeRecleanse;
                 if (!VerifyQceActiveAccountUnchanged(activeSelfUin, out switchedBeforeRecleanse))
@@ -1940,10 +1962,31 @@ namespace TiefseeFilterApp
                     return false;
                 }
 
-                if (rcp.LatestDone <= 0) rcp.LatestDone = now;
-                if (rcp.EarliestDone <= 0) rcp.EarliestDone = now;
+                long prevEarliestSeq = GetStateLong(st, "earliest_seq", 0);
+                long prevLatestSeq = GetStateLong(st, "latest_seq", 0);
+                int prevMsgs = (int)GetStateLong(st, "messages", 0);
+                rcp.LatestDone = Math.Max(Math.Max(rcp.LatestDone, now), prevLatest);
+                if (isWindowedRecleanse)
+                {
+                    if (prevEarliest > 0 && (rcp.EarliestDone <= 0 || prevEarliest < rcp.EarliestDone))
+                        rcp.EarliestDone = prevEarliest;
+                    else if (rcp.EarliestDone <= 0)
+                        rcp.EarliestDone = recleanseStart;
+                    if (prevEarliestSeq > 0 && (rcp.EarliestSeq == 0 || prevEarliestSeq < rcp.EarliestSeq))
+                        rcp.EarliestSeq = prevEarliestSeq;
+                    if (prevLatestSeq > rcp.LatestSeq)
+                        rcp.LatestSeq = prevLatestSeq;
+                    if (prevMsgs > rcp.TotalMsgs)
+                        rcp.TotalMsgs = prevMsgs;
+                }
+                else
+                {
+                    if (rcp.EarliestDone <= 0) rcp.EarliestDone = now;
+                }
                 rcp.LastExport = now;
-                bool recleanseComplete = !rcp.HasPendingGap && rcp.HitNoMoreFloor;
+                bool recleanseComplete = isWindowedRecleanse
+                    ? (!rcp.HasPendingGap && prevComplete)
+                    : (!rcp.HasPendingGap && rcp.HitNoMoreFloor);
                 SaveTargetCheckpoint(state, target, rcp, recleanseComplete, recleanseComplete ? "" : rcp.PauseNote);
 
                 result["status"] = "completed";

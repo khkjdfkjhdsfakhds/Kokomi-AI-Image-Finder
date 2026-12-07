@@ -868,7 +868,7 @@
         <div class='fld-label'><span id='qceGroupLabel'>② 要更新的群（一键更新时逐个导出这些群的新消息）</span><span id='grpCount'></span></div>
         <div class='fld-row' style='margin-bottom:6px;'>
           <input type='text' id='grpSearch' placeholder='搜索群名 / 群号' oninput='renderQceGroups()' style='flex:1;' />
-          <button onclick='setAllQceGroups(true)'>全选</button><button onclick='setAllQceGroups(false)'>全不选</button><button id='btnModalBackfill' onclick='modalBackfillQce()' title='先保存当前修改，再补拉上次未完成或失败的群/好友历史记录'>补拉缺失/断层群</button><button id='btnModalRecleanse' onclick='modalRecleanseQce()' title='先保存当前修改，再对当前勾选会话按消息重新抓取并事务重洗来源档案'>重洗当前勾选会话来源</button><button class='icon' onclick='loadQceGroups()' title='重新读取群列表'><svg class='i'><use href='#i-refresh'/></svg></button>
+          <button onclick='setAllQceGroups(true)'>全选</button><button onclick='setAllQceGroups(false)'>全不选</button><button id='btnModalBackfill' onclick='modalBackfillQce()' title='先保存当前修改，再补拉上次未完成或失败的群/好友历史记录'>补拉缺失/断层群</button><button id='btnModalRecleanse' onclick='modalRecleanseQce()' title='先保存当前修改，再对当前勾选会话按上面配置的天数范围重新抓取并事务重洗来源档案（0 天为全部历史）'>重洗当前勾选会话来源</button><button class='icon' onclick='loadQceGroups()' title='重新读取群列表'><svg class='i'><use href='#i-refresh'/></svg></button>
         </div>
         <div class='grp-list' id='grpList'><div class='grp-item'>加载中…</div></div>
         <div class='fld-label' id='grpTip' style='margin-top:4px;'></div>
@@ -5032,7 +5032,9 @@ async function modalBackfillQce() {
 async function modalRecleanseQce() {
   const expected = qceModalAccountUin;
   if (!(await saveQceSettings({ silentHint: true }))) return;
-  return qceUpdate('recleanse', expected ? { expected_account_uin: expected } : null);
+  const opts = { use_new_group_days: true };
+  if (expected) opts.expected_account_uin = expected;
+  return qceUpdate('recleanse', opts);
 }
 
 // ===== 右上角同步提示：内容变化时显示，10 秒后淡出 =====

@@ -4932,11 +4932,212 @@ def test_bridge_group_default_page_size_500_and_deferred_sqlite_sync(binary):
     print("PASS test_bridge_group_default_page_size_500_and_deferred_sqlite_sync")
 
 
+def test_bridge_windowed_recleanse_cutoff_preserves_older_rows_and_checkpoint(binary):
+    from library import png
+    from images import scan
+
+    m_old = "54000000000000000000000000000001"
+    m_old_canon = "54000000000000000000000000000002"
+    m_new = "54000000000000000000000000000003"
+    m_g3_new = "54000000000000000000000000000004"
+
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-winrc-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, install = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        pic = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_winrc/nt_data/Pic/2026-06/Ori"
+        pic.mkdir(parents=True)
+        for m in (m_old, m_old_canon, m_new, m_g3_new):
+            png(pic / f"{m}.png", {"Software": "NovelAI", "Description": f"winrc-{m}"})
+
+        now = int(time.time())
+        cutoff = now - 86400 * 10
+        t_old = cutoff - 10000
+        t_old2 = cutoff - 5000
+        t_new = cutoff + 3600
+
+        old_legacy_line = f"{m_old}\t910071\t910002\t{t_old}\td\t0\tmsg-old"
+        old_canon_line = f"{m_old_canon}\t910072\t910002\t{t_old2}\td\t0\tmsg-old-canon\t0\t\t910001\te0"
+        dirty_new_line = f"{m_new}\t910099\t910002\t{t_new}\td\t0\tmsg-new"
+        dirty_g3_line = f"{m_g3_new}\t910088\t910003\t{t_new}\td\t0\tmsg-g3-new\t0\t\t910001\te0"
+
+        tsv_path = data / "image_sources.tsv"
+        tsv_path.write_text("\n".join([
+            "#md5\tqq\tgroup\ttime\tkind(d=直接发送,q=被引用,f=合并转发)\tactor(引用者/转发者)\tmsg_id\tfile_size\tfile_ext\tself_uin\telem_path",
+            old_legacy_line,
+            old_canon_line,
+            dirty_new_line,
+            dirty_g3_line,
+        ]) + "\n", encoding="utf-8")
+
+        state_path = data / "qce_export_state.json"
+        state_path.write_text(json.dumps({
+            "version": 2,
+            "last_self_uin": "910001",
+            "accounts": {
+                "910001": {
+                    "groups": {
+                        "910002": {
+                            "name": "WinGroupTwo",
+                            "earliest_done": cutoff - 86400,
+                            "latest_done": cutoff + 1000,
+                            "last_end": cutoff + 1000,
+                            "earliest_seq": 5,
+                            "latest_seq": 12,
+                            "messages": 50,
+                            "history_complete": False,
+                            "history_complete_verified": False,
+                            "last_error": "",
+                            "last_export": cutoff + 1000,
+                            "file": "",
+                        },
+                        "910003": {
+                            "name": "WinGroupThree",
+                            "earliest_done": cutoff - 172800,
+                            "latest_done": cutoff + 1000,
+                            "last_end": cutoff + 1000,
+                            "earliest_seq": 2,
+                            "latest_seq": 15,
+                            "messages": 80,
+                            "history_complete": True,
+                            "history_complete_verified": True,
+                            "last_error": "",
+                            "last_export": cutoff + 1000,
+                            "file": "",
+                        },
+                    },
+                    "friends": {},
+                }
+            },
+            "unclaimed": {"groups": {}, "friends": {}},
+        }), encoding="utf-8")
+
+        page_g2_latest = [
+            {
+                "msgId": "msg-boundary", "msgSeq": "11", "msgTime": str(cutoff - 120),
+                "senderUin": "910019", "sendNickName": "BoundaryTxt",
+                "elements": [{"textElement": {"content": "before cutoff"}}], "records": [],
+            },
+            {
+                "msgId": "msg-new", "msgSeq": "15", "msgTime": str(t_new),
+                "senderUin": "910010", "sendNickName": "TrueNewG2",
+                "elements": [{"picElement": {"md5HexStr": m_new, "fileName": m_new + ".png"}}], "records": [],
+            },
+            {
+                "msgId": "msg-tail-txt", "msgSeq": "20", "msgTime": str(now - 60),
+                "senderUin": "910019", "sendNickName": "TailTxt",
+                "elements": [{"textElement": {"content": "tail"}}], "records": [],
+            },
+        ]
+        page_g2_older = [
+            {
+                "msgId": "msg-too-old-12d", "msgSeq": "5", "msgTime": str(now - 13 * 86400),
+                "senderUin": "910071", "sendNickName": "Old12d",
+                "elements": [{"picElement": {"md5HexStr": m_old, "fileName": m_old + ".png"}}], "records": [],
+            },
+            {
+                "msgId": "msg-old-canon", "msgSeq": "8", "msgTime": str(t_old2),
+                "senderUin": "910072", "sendNickName": "OldCanon",
+                "elements": [{"picElement": {"md5HexStr": m_old_canon, "fileName": m_old_canon + ".png"}}], "records": [],
+            },
+        ]
+        page_g3_latest = [
+            {
+                "msgId": "msg-g3-boundary", "msgSeq": "11", "msgTime": str(cutoff - 120),
+                "senderUin": "910019", "sendNickName": "BoundaryTxt3",
+                "elements": [{"textElement": {"content": "before cutoff 3"}}], "records": [],
+            },
+            {
+                "msgId": "msg-g3-new", "msgSeq": "16", "msgTime": str(t_new),
+                "senderUin": "910011", "sendNickName": "TrueNewG3",
+                "elements": [{"picElement": {"md5HexStr": m_g3_new, "fileName": m_g3_new + ".png"}}], "records": [],
+            },
+        ]
+        mock.groups_by_uin = {
+            "910001": [
+                {"groupCode": "910002", "groupName": "WinGroupTwo"},
+                {"groupCode": "910003", "groupName": "WinGroupThree"},
+            ],
+        }
+        seq_calls = []
+
+        def on_rpc(method, params, _calls):
+            peer_uid = str((params[0] or {}).get("peerUid", "")) if params else ""
+            if method.endswith("getAioFirstViewLatestMsgs"):
+                if peer_uid == "910002":
+                    return {"result": 0, "msgList": page_g2_latest}
+                if peer_uid == "910003":
+                    return {"result": 0, "msgList": page_g3_latest}
+            if method.endswith("getMsgsBySeqAndCount"):
+                seq_calls.append((peer_uid, params[1], params[2]))
+                if peer_uid == "910002":
+                    anchor_seq = int(params[1])
+                    return {"result": 0, "msgList": [m for m in page_g2_older if int(m["msgSeq"]) <= anchor_seq]}
+                return {"result": 0, "msgList": []}
+            return {"result": 0, "msgList": []}
+
+        with mock_bridge(install) as bridge:
+            bridge.on_rpc = on_rpc
+            (root / "processes").write_text(f"{bridge.bridge_pid}\n")
+            env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+            with qce_backend(binary, home, data, env) as url:
+                scan(url, pic.parents[2], ai_only=False, dedupe=False)
+                assert request(url, "/api/qce/config", {
+                    "export_dir": str(mock.exports), "groups": ["910002", "910003"], "new_group_days": 10, "auto_sync_qce": False,
+                })["ok"]
+
+                # 1) Explicit recleanse_start=cutoff across 910002 (incomplete) and 910003 (verified complete)
+                assert request(url, "/api/qce/update", {
+                    "mode": "recleanse", "groups": ["910002", "910003"], "recleanse_start": cutoff,
+                })["ok"]
+                wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+                job = request(url, "/api/qce/status")["job"]
+                assert job["done"] == 2 and job["failed"] == 0, job
+                assert seq_calls == [], f"Windowed recleanse must stop at boundary without calling getMsgsBySeqAndCount: {seq_calls}"
+
+                tsv_lines = [ln for ln in tsv_path.read_text(encoding="utf-8").splitlines() if ln and not ln.startswith("#")]
+                assert old_legacy_line in tsv_lines, f"Pre-cutoff legacy 7-col row missing: {tsv_lines}"
+                assert old_canon_line in tsv_lines, f"Pre-cutoff canonical 11-col row missing: {tsv_lines}"
+                assert dirty_new_line not in tsv_lines, f"Post-cutoff dirty row should be replaced: {tsv_lines}"
+                assert dirty_g3_line not in tsv_lines, f"Post-cutoff dirty g3 row should be replaced: {tsv_lines}"
+                new_rows = [ln.split("\t") for ln in tsv_lines if ln.startswith(m_new + "\t")]
+                assert len(new_rows) == 1 and len(new_rows[0]) == 11 and new_rows[0][1] == "910010" and new_rows[0][9] == "910001", new_rows
+                g3_rows = [ln.split("\t") for ln in tsv_lines if ln.startswith(m_g3_new + "\t")]
+                assert len(g3_rows) == 1 and g3_rows[0][1] == "910011" and g3_rows[0][9] == "910001", g3_rows
+
+                st_after = json.loads(state_path.read_text(encoding="utf-8-sig"))["accounts"]["910001"]["groups"]
+                g2_st = st_after["910002"]
+                assert g2_st["earliest_done"] <= cutoff - 86400, g2_st
+                assert g2_st["earliest_seq"] == 5, g2_st
+                assert g2_st["latest_seq"] >= 20, g2_st
+                assert g2_st["messages"] >= 50, g2_st
+                assert g2_st["history_complete"] is False and g2_st.get("history_complete_verified") is False, g2_st
+
+                g3_st = st_after["910003"]
+                assert g3_st["history_complete"] is True and g3_st.get("history_complete_verified") is True, g3_st
+                assert g3_st["earliest_done"] <= cutoff - 172800, g3_st
+
+                # 2) use_new_group_days=True with config new_group_days=10 must also stop at ~10d watermark without pulling < now-12d page
+                seq_calls.clear()
+                assert request(url, "/api/qce/update", {
+                    "mode": "recleanse", "groups": ["910002"], "use_new_group_days": True,
+                })["ok"]
+                wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+                job2 = request(url, "/api/qce/status")["job"]
+                assert job2["done"] == 1 and job2["failed"] == 0, job2
+                assert seq_calls == [], f"use_new_group_days=True must stop at ~10d watermark without calling getMsgsBySeqAndCount: {seq_calls}"
+                tsv_lines2 = [ln for ln in tsv_path.read_text(encoding="utf-8").splitlines() if ln and not ln.startswith("#")]
+                assert old_legacy_line in tsv_lines2 and old_canon_line in tsv_lines2, tsv_lines2
+    print("PASS test_bridge_windowed_recleanse_cutoff_preserves_older_rows_and_checkpoint")
+
+
 if __name__ == "__main__":
     import sys
     os.environ["no_proxy"] = "127.0.0.1,localhost"
     binary = Path(sys.argv[1]).resolve()
-    for case in (test_bridge_ntqq_null_element_properties_preserve_reply_and_forward,
+    for case in (test_bridge_windowed_recleanse_cutoff_preserves_older_rows_and_checkpoint,
+                 test_bridge_ntqq_null_element_properties_preserve_reply_and_forward,
                  test_bridge_group_default_page_size_500_and_deferred_sqlite_sync,
                  recleanse_partial_range_and_ownerless_rows_preserved,
                  recleanse_qq_map_pending_prune_recovery,

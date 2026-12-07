@@ -513,7 +513,7 @@ namespace TiefseeFilterApp
                     var friends = new List<string>();
                     var farr = JGet(body, "friends") as System.Collections.IList;
                     if (farr != null) foreach (object o in farr) { string f = ToInvariantString(o).Trim(); if (f.Length > 0 && !friends.Contains(f)) friends.Add(f); }
-                    SendJson(ns, StartQceUpdate(GetBodyBool(body, "close_qq", false), GetBodyBool(body, "keep_qq", false), groups, friends, GetBodyStr(body, "mode", ""), GetBodyStr(body, "account_uin", ""), GetBodyStr(body, "quick_login_uin", ""), GetBodyStr(body, "expected_account_uin", "")));
+                    SendJson(ns, StartQceUpdate(GetBodyBool(body, "close_qq", false), GetBodyBool(body, "keep_qq", false), groups, friends, GetBodyStr(body, "mode", ""), GetBodyStr(body, "account_uin", ""), GetBodyStr(body, "quick_login_uin", ""), GetBodyStr(body, "expected_account_uin", ""), GetBodyLong(body, "recleanse_start", 0), GetBodyInt(body, "recleanse_days", 0), GetBodyBool(body, "use_new_group_days", false)));
                     return;
                 }
                 if (path == "/api/qce/cancel") { SendJson(ns, CancelQceUpdate()); return; }
@@ -755,6 +755,7 @@ namespace TiefseeFilterApp
         }
         private static bool GetBodyBool(Dictionary<string, object> d, string k, bool def) { object v; if (!d.TryGetValue(k, out v) || v == null) return def; if (v is bool) return (bool)v; bool b; return bool.TryParse(v.ToString(), out b) ? b : def; }
         private static int GetBodyInt(Dictionary<string, object> d, string k, int def) { object v; if (!d.TryGetValue(k, out v) || v == null) return def; int n; return int.TryParse(v.ToString(), out n) ? n : def; }
+        private static long GetBodyLong(Dictionary<string, object> d, string k, long def) { object v; if (!d.TryGetValue(k, out v) || v == null) return def; long n; return long.TryParse(v.ToString(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out n) ? n : def; }
         private static int ParseQueryInt(string query, string key, int def)
         {
             if (string.IsNullOrEmpty(query)) return def;
