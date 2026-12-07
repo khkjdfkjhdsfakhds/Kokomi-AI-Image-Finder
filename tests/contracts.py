@@ -85,7 +85,17 @@ def test_verification_route_recording(binary):
             assert "GET /api/config 200" in after_valid, after_valid
             assert "POST /api/set_options 200" in after_valid, after_valid
             assert not any("/api/unknown_route_404" in line or "/api/thumb" in line for line in after_valid), after_valid
-        print("PASS verification route coverage excludes 403/400/404 and records valid 200 GET/POST")
+
+            # 5) JSON 200 responses with non-empty "error", ok == false, or empty /api/inspect_drop MUST NOT record route evidence!
+            empty_drop = Request(url + "/api/inspect_drop", b"", {"Content-Type": "application/octet-stream", "Origin": url})
+            with urlopen(empty_drop, timeout=3) as resp:
+                assert json.loads(resp.read()).get("error")
+            missing_scan = request(url, "/api/scan", {"folder": "/nonexistent_kokomi_folder_19"})
+            assert missing_scan.get("error")
+            assert request(url, "/api/open_tiefsee", {"id": -1}).get("error")
+            after_err = evidence.read_text(encoding="utf-8").splitlines()
+            assert after_err == after_valid, f"Error JSON or empty drop falsely recorded into KOKOMI_API_EVIDENCE: {after_err}"
+        print("PASS verification route coverage excludes 403/400/404/error-JSON/empty-drop and records valid 200 GET/POST")
 
 
 def test_bom_json_contracts(binary):

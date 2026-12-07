@@ -82,6 +82,9 @@ internal static partial class Program
         [DllImport(LibSqlite, CallingConvention = CallingConvention.Cdecl, EntryPoint = "sqlite3_wal_checkpoint_v2")]
         internal static extern int WalCheckpointV2(IntPtr db, IntPtr dbName, int mode, out int logSize, out int framesCheckpointed);
 
+        [DllImport(LibSqlite, CallingConvention = CallingConvention.Cdecl, EntryPoint = "sqlite3_get_autocommit")]
+        internal static extern int GetAutocommit(IntPtr db);
+
         internal static string ErrMsg(IntPtr db)
         {
             if (db == IntPtr.Zero) return "unknown sqlite error";
@@ -461,8 +464,52 @@ internal static partial class Program
         ");
     }
 
+    private static long _sqliteSavepointSeq;
+
+    private static void AssertCacheLockOrderMac()
+    {
+#if KOKOMI_HOST_TESTING
+        if (System.Threading.Monitor.IsEntered(_srcLock))
+            throw new InvalidOperationException("Lock inversion: _cacheFileLock / SQLite accessed while holding _srcLock.");
+#endif
+    }
+
+    private static bool BeginSqliteTxOrSavepointLocked(IntPtr db, string prefix, out string savepointName)
+    {
+        if (SqliteNative.GetAutocommit(db) == 0)
+        {
+            long seq = System.Threading.Interlocked.Increment(ref _sqliteSavepointSeq);
+            savepointName = "sp_" + prefix + "_" + seq.ToString(CultureInfo.InvariantCulture);
+            SqliteNative.ExecOrThrow(db, "SAVEPOINT " + savepointName + ";");
+            return true;
+        }
+        savepointName = null;
+        SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+        return false;
+    }
+
+    private static void CommitSqliteTxOrSavepointLocked(IntPtr db, bool isSavepoint, string savepointName)
+    {
+        if (isSavepoint) SqliteNative.ExecOrThrow(db, "RELEASE SAVEPOINT " + savepointName + ";");
+        else SqliteNative.ExecOrThrow(db, "COMMIT;");
+    }
+
+    private static void RollbackSqliteTxOrSavepointLocked(IntPtr db, bool isSavepoint, string savepointName)
+    {
+        if (isSavepoint)
+        {
+            try { SqliteNative.ExecOrThrow(db, "ROLLBACK TO SAVEPOINT " + savepointName + ";"); } catch { }
+            try { SqliteNative.ExecOrThrow(db, "RELEASE SAVEPOINT " + savepointName + ";"); } catch { }
+        }
+        else
+        {
+            try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { }
+        }
+    }
+
     private static IntPtr EnsureCacheDbOpenedLocked()
     {
+        AssertCacheLockOrderMac();
         if (_cacheDb != IntPtr.Zero && _cacheDbInitialized) return _cacheDb;
         if (_cacheDb == IntPtr.Zero)
         {
@@ -796,11 +843,29 @@ internal static partial class Program
         SetMetaTextLocked(db, "jsonl_migrated", "1");
     }
 
-    private static bool TryReadJsonlMigrationMarker(out long size, out long mtimeUtcTicks, out int version)
+    private static string ComputeFileSha256HexMac(string path)
+    {
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536);
+            using var sha = System.Security.Cryptography.SHA256.Create();
+            byte[] hash = sha.ComputeHash(fs);
+            var sb = new StringBuilder(hash.Length * 2);
+            for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2", CultureInfo.InvariantCulture));
+            return sb.ToString();
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static bool TryReadJsonlMigrationMarker(out long size, out long mtimeUtcTicks, out int version, out string sha256)
     {
         size = -1;
         mtimeUtcTicks = 0;
         version = 0;
+        sha256 = "";
         try
         {
             if (!File.Exists(CacheJsonlMigratedMarkerPath)) return false;
@@ -813,6 +878,8 @@ internal static partial class Program
             version = Convert.ToInt32(verObj, CultureInfo.InvariantCulture);
             size = Convert.ToInt64(sizeObj, CultureInfo.InvariantCulture);
             mtimeUtcTicks = Convert.ToInt64(ticksObj, CultureInfo.InvariantCulture);
+            if (obj.TryGetValue("sha256", out object shaObj) && shaObj != null)
+                sha256 = Convert.ToString(shaObj, CultureInfo.InvariantCulture) ?? "";
             return version >= JsonlMigrationMarkerVersion && size >= 0;
         }
         catch
@@ -824,11 +891,19 @@ internal static partial class Program
     private static bool IsJsonlAlreadyMigrated(string candidatePath)
     {
         if (string.IsNullOrEmpty(candidatePath) || !File.Exists(candidatePath)) return false;
-        if (!TryReadJsonlMigrationMarker(out long markerSize, out long markerTicks, out _)) return false;
+        if (!TryReadJsonlMigrationMarker(out long markerSize, out long markerTicks, out _, out string markerSha256)) return false;
         try
         {
             var fi = new FileInfo(candidatePath);
-            return fi.Length == markerSize && fi.LastWriteTimeUtc.Ticks == markerTicks;
+            if (fi.Length != markerSize) return false;
+            if (fi.LastWriteTimeUtc.Ticks == markerTicks) return true;
+            if (!string.IsNullOrEmpty(markerSha256))
+            {
+                string actualSha = ComputeFileSha256HexMac(candidatePath);
+                if (!string.IsNullOrEmpty(actualSha) && string.Equals(actualSha, markerSha256, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
         }
         catch
         {
@@ -836,7 +911,7 @@ internal static partial class Program
         }
     }
 
-    private static void WriteJsonlMigrationMarker(string sourcePath, long size, long mtimeUtcTicks, int migratedRows)
+    private static void WriteJsonlMigrationMarker(string sourcePath, long size, long mtimeUtcTicks, string sha256, int migratedRows)
     {
         try
         {
@@ -846,6 +921,7 @@ internal static partial class Program
                 { "source_path", sourcePath },
                 { "size", size },
                 { "mtime_utc_ticks", mtimeUtcTicks },
+                { "sha256", sha256 ?? "" },
                 { "migrated_rows", migratedRows },
                 { "migrated_at_utc", DateTime.UtcNow.ToString("O") }
             };
@@ -892,6 +968,7 @@ internal static partial class Program
 
         long sourceSize = 0;
         long sourceTicks = 0;
+        string sourceSha256 = "";
         bool hasSourceStat = false;
         try
         {
@@ -900,6 +977,7 @@ internal static partial class Program
             {
                 sourceSize = fi.Length;
                 sourceTicks = fi.LastWriteTimeUtc.Ticks;
+                sourceSha256 = ComputeFileSha256HexMac(loadPath);
                 hasSourceStat = true;
             }
         }
@@ -978,7 +1056,7 @@ internal static partial class Program
         }
         if (committed)
         {
-            if (hasSourceStat) WriteJsonlMigrationMarker(loadPath, sourceSize, sourceTicks, migrated);
+            if (hasSourceStat) WriteJsonlMigrationMarker(loadPath, sourceSize, sourceTicks, sourceSha256, migrated);
             LogInfo($"JSONL 缓存已无损迁移至 SQLite v2：{migrated} 行写入（原 {lines} 行{(fallback > 0 ? "，兜底解析 " + fallback : "")}{(bad > 0 ? "，跳过损坏 " + bad : "")}），耗时 {sw.ElapsedMilliseconds} ms");
             GC.Collect(2, GCCollectionMode.Optimized, false);
         }
@@ -2124,14 +2202,12 @@ internal static partial class Program
             }
         }
 
-        private static Dictionary<string, string> SqliteLoadQqMapForKeysLocked(IntPtr db, IReadOnlyList<string> candidates, HashSet<string> wantKeys, out bool anyFailed)
+        private static void SqliteEnsureQqMapSyncedLocked(IntPtr db, IReadOnlyList<string> candidates, out Dictionary<string, int> rankByPath, out bool anyFailed)
         {
             anyFailed = false;
-            var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            if (candidates == null || candidates.Count == 0) return result;
-            if (wantKeys != null && wantKeys.Count == 0) return result;
+            rankByPath = new Dictionary<string, int>(candidates != null ? candidates.Count : 0, PathComparer);
+            if (candidates == null || candidates.Count == 0) return;
 
-            var rankByPath = new Dictionary<string, int>(candidates.Count, PathComparer);
             for (int i = 0; i < candidates.Count; i++)
             {
                 string p = candidates[i];
@@ -2180,13 +2256,17 @@ internal static partial class Program
                     continue;
                 }
 
+                bool txStarted = false;
+                bool useSavepoint = false;
+                string savepointName = null;
                 bool committed = false;
                 int count = 0;
                 try
                 {
                     using (fs)
                     {
-                        SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+                        useSavepoint = BeginSqliteTxOrSavepointLocked(db, "qqmap", out savepointName);
+                        txStarted = true;
                         using (var del = new SqliteStmtScope(db, "DELETE FROM qq_map_file WHERE file_path = ?1;"))
                         {
                             SqliteNative.BindText(del.Stmt, 1, p);
@@ -2219,7 +2299,7 @@ internal static partial class Program
                             SqliteNative.BindText(updCnt.Stmt, 2, p);
                             SqliteNative.StepDoneOrThrow(db, updCnt.Stmt);
                         }
-                        SqliteNative.ExecOrThrow(db, "COMMIT;");
+                        CommitSqliteTxOrSavepointLocked(db, useSavepoint, savepointName);
                         committed = true;
                         LogInfo("QQ 映射表已载入：" + count + " 条，已索引 " + p + "，耗时 " + sw.ElapsedMilliseconds + " ms");
                     }
@@ -2236,12 +2316,20 @@ internal static partial class Program
                 }
                 finally
                 {
-                    if (!committed)
-                    {
-                        try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { }
-                    }
+                    if (txStarted && !committed)
+                        RollbackSqliteTxOrSavepointLocked(db, useSavepoint, savepointName);
                 }
             }
+        }
+
+        private static Dictionary<string, string> SqliteLoadQqMapForKeysLocked(IntPtr db, IReadOnlyList<string> candidates, HashSet<string> wantKeys, out bool anyFailed)
+        {
+            anyFailed = false;
+            var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (candidates == null || candidates.Count == 0) return result;
+            if (wantKeys != null && wantKeys.Count == 0) return result;
+
+            SqliteEnsureQqMapSyncedLocked(db, candidates, out var rankByPath, out anyFailed);
 
             var best = new Dictionary<string, (int Rank, string Qq)>(StringComparer.OrdinalIgnoreCase);
             void ConsumeRows(IntPtr stmt)
@@ -2344,16 +2432,23 @@ internal static partial class Program
                 }
                 if (hadRow)
                 {
-                    SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+                    bool txStarted = false;
+                    bool useSavepoint = false;
+                    string savepointName = null;
                     bool committed = false;
                     try
                     {
+                        useSavepoint = BeginSqliteTxOrSavepointLocked(db, "srcclr", out savepointName);
+                        txStarted = true;
                         SqliteNative.ExecOrThrow(db, "DELETE FROM source_archive_file; DELETE FROM source_sighting;");
-                        SqliteNative.ExecOrThrow(db, "COMMIT;");
+                        CommitSqliteTxOrSavepointLocked(db, useSavepoint, savepointName);
                         committed = true;
                         System.Threading.Interlocked.Increment(ref _macSourceArchiveGen);
                     }
-                    finally { if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } } }
+                    finally
+                    {
+                        if (txStarted && !committed) RollbackSqliteTxOrSavepointLocked(db, useSavepoint, savepointName);
+                    }
                 }
                 return true;
             }
@@ -2396,6 +2491,9 @@ internal static partial class Program
                 return false;
             }
 
+            bool txStartedSync = false;
+            bool useSavepointSync = false;
+            string savepointSync = null;
             bool committedSync = false;
             int rows = 0;
             try
@@ -2403,7 +2501,8 @@ internal static partial class Program
                 using (fs)
                 using (var reader = new StreamReader(fs, Encoding.UTF8, true, 65536))
                 {
-                    SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+                    useSavepointSync = BeginSqliteTxOrSavepointLocked(db, "srcsync", out savepointSync);
+                    txStartedSync = true;
                     SqliteNative.ExecOrThrow(db, "DELETE FROM source_archive_file; DELETE FROM source_sighting;");
                     using (var ins = new SqliteStmtScope(db, @"
                         INSERT OR IGNORE INTO source_sighting(sighting_key, md5, qq, grp, time, kind, actor, msg_id, file_size, file_ext, self_uin, elem_path)
@@ -2438,7 +2537,7 @@ internal static partial class Program
                         SqliteNative.BindInt64(metaIns.Stmt, 3, curSize);
                         SqliteNative.StepDoneOrThrow(db, metaIns.Stmt);
                     }
-                    SqliteNative.ExecOrThrow(db, "COMMIT;");
+                    CommitSqliteTxOrSavepointLocked(db, useSavepointSync, savepointSync);
                     committedSync = true;
                     System.Threading.Interlocked.Increment(ref _macSourceArchiveGen);
                     LogInfo($"图片来源档案已索引：{rows} 条记录，耗时 {sw.ElapsedMilliseconds} ms");
@@ -2459,7 +2558,7 @@ internal static partial class Program
             }
             finally
             {
-                if (!committedSync) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
+                if (txStartedSync && !committedSync) RollbackSqliteTxOrSavepointLocked(db, useSavepointSync, savepointSync);
             }
         }
 

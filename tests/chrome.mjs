@@ -61,7 +61,7 @@ export async function withChrome(profile, visit, extraArgs = []) {
       if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
       return result.result.value;
     };
-    const wait = (expression, label) => until(() => evaluate(expression), label);
+    const wait = (expression, label, timeout) => until(() => evaluate(expression), label, timeout);
     const click = async selector => {
       await wait('!!document.querySelector(' + JSON.stringify(selector) + ')', selector);
       await evaluate('document.querySelector(' + JSON.stringify(selector) + ').click()');

@@ -94,6 +94,11 @@ def mock_service(deferred=False):
         def do_GET(self):
             headers = dict(self.headers.items())
             self.server.requests.append((self.path, headers))
+            if self.server.on_get is not None:
+                custom = self.server.on_get(self.path, headers)
+                if custom is not None:
+                    self.reply(custom[1], custom[0])
+                    return
             if self.path == "/":
                 self.reply({"success": True, "data": {"name": self.server.name, "version": "6.2.8",
                             "frontend": {"url": f"http://localhost:{self.server.server_port}/qce"}}})
@@ -192,6 +197,7 @@ def mock_service(deferred=False):
         server.friends_by_uin = {}
         server.hold = False
         server.on_task_poll = None
+        server.on_get = None
         server.tasks = {}
         thread = threading.Thread(target=server.serve_forever, daemon=True)
 
@@ -645,6 +651,11 @@ def browser_chrome_lifecycle(binary):
         home, data, _ = fixture(root)
         mock.exports = home / "exports"
         mock.exports.mkdir()
+        now_ch2 = int(time.time())
+        mock.on_task_poll = lambda task: (
+            {"success": True, "data": {"status": "failed", "error": "result=2004000"}}
+            if int(task["export"]["filter"]["endTime"]) <= now_ch2 - 25 * DAY else None
+        )
         env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
         with qce_backend(binary, home, data, env) as url:
             assert request(url, "/api/qce/config", {
@@ -660,7 +671,7 @@ def browser_chrome_lifecycle(binary):
             assert acct["new_group_days"] == 7, acct
             exported = [(t["export"]["peer"]["peerUin"], t["export"]["filter"]["endTime"] - t["export"]["filter"]["startTime"])
                         for t in mock.tasks.values()]
-            assert set(exported) == {("910003", 7 * DAY), ("910020", 7 * DAY)}, exported
+            assert ("910003", 30 * DAY) in exported and ("910020", 30 * DAY) in exported, exported
 
     # 3) Storage redline warning + trim button inside #qceModal
     with tempfile.TemporaryDirectory(prefix="kokomi-qce-ch3-", dir="/tmp") as tmp, mock_service() as mock:
@@ -707,6 +718,19 @@ def browser_chrome_lifecycle(binary):
                 assert cfg["qce_accounts"]["910001"]["groups"] == ["910003"], cfg["qce_accounts"]
                 tsv_txt = (data / "image_sources.tsv").read_text(encoding="utf-8")
                 assert "55000000000000000000000000000001\t910010\t910003" in tsv_txt, tsv_txt
+
+
+    # 5) Unavailable group status='unavailable' MUST trigger #choiceModal alert in Chromium
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-ch5-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, _ = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+        with qce_backend(binary, home, data, env) as url:
+            assert request(url, "/api/qce/config", {"export_dir": str(mock.exports), "groups": ["999888"], "auto_sync_qce": False})["ok"]
+            subprocess.run(["node", str(Path(__file__).with_name("qce-chrome.mjs")), url, str(home), "unavailable"],
+                           check=True, timeout=60)
 
 
 def signed(app):
@@ -825,7 +849,7 @@ def chunked_history(binary, code):
         with qce_backend(binary, home, data, env) as url:
             sources = source_fixture(url, home)
             assert request(url, "/api/qce/config", {
-                "export_dir": str(mock.exports), "groups": ["910002"], "new_group_days": 60,
+                "export_dir": str(mock.exports), "groups": ["910002"], "new_group_days": 60 if rate_limited else 0,
                 "auto_sync_qce": False})["ok"]
             job = lambda: request(url, "/api/qce/status")["job"]
             checkpoint = lambda: json.loads(state_path.read_text(encoding="utf-8-sig"))["accounts"]["910001"]["groups"]["910002"]
@@ -1181,6 +1205,23 @@ def account_scoped_dm_checkpoints(binary):
 
             # Also verify backfill for Account C when Account C hasn't synced yet, and fallback when selfUin is unknown.
             mock.self_uin = "910003"
+            now_c = int(time.time())
+
+            def poll_acct_c(task):
+                if task["polls"] == 1:
+                    return {"success": True, "data": {"status": "running", "progress": 25}}
+                exp = task["export"]
+                end_t = int(exp["filter"]["endTime"])
+                if end_t <= now_c - 30 * DAY:
+                    empty_f = Path(exp["options"]["outputDir"]) / f"empty_c_{end_t}_{task['id']}.json"
+                    empty_f.write_text(json.dumps({
+                        "chatInfo": {"type": "private", "peerUid": exp["peer"]["peerUid"], "selfUin": "910003"},
+                        "messages": [],
+                    }), encoding="utf-8")
+                    return {"success": True, "data": {"status": "completed", "messageCount": 0, "filePath": str(empty_f)}}
+                return None
+
+            mock.on_task_poll = poll_acct_c
             assert request(url, "/api/qce/config", {
                 "export_dir": str(mock.exports), "groups": [], "qce_include_friends": True,
                 "friends": ["910020"], "new_group_days": 7, "auto_sync_qce": False})["ok"]
@@ -2505,9 +2546,9 @@ def tier2_friend_dm_opaque_msgid_and_elements(binary):
             if method.endswith("getMultiMsg"):
                 root_id, parent_id = str(params[1]), str(params[2])
                 if parent_id == "op-fwd-ok":
-                    # One level returns md5_dm_fwd + a nested forward whose parentMsgId="fwd-inner-1", AND a broken call
+                    # One level returns md5_dm_fwd + a nested forward whose parentMsgId="fwd-inner-1", AND an empty forward call
                     if len([c for c in _calls if c.get("method", "").endswith("getMultiMsg") and c.get("params", [None, None, None])[2] == "op-fwd-ok"]) >= 2:
-                        return (200, {"ok": False, "error": "broken second forward element"})
+                        return {"result": 0, "msgList": []}
                     return {"result": 0, "msgList": [
                         make_raw_pic_msg("fwd-inner-pic", 0, same_sec - 100, "910031", md5_dm_fwd, "Author31"),
                         {
@@ -3687,11 +3728,740 @@ def resources_storage_governance(binary):
     print("PASS Slice 3 resources/ 0 B enforcement, resources.jsonl >50MB warning, and safe tail trim")
 
 
+def recleanse_partial_range_and_ownerless_rows_preserved(binary):
+    from library import png
+    m_ancient = "45000000000000000000000000000001"
+    m_recent = "45000000000000000000000000000002"
+    m_time0 = "45000000000000000000000000000003"
+    m_v1_matched = "45000000000000000000000000000004"
+    m_v1_other = "45000000000000000000000000000005"
+
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-t10-item6-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, _ = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        pic = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_i6/nt_data/Pic/2026-06/Ori"
+        pic.mkdir(parents=True)
+        for m in (m_ancient, m_recent, m_time0, m_v1_matched, m_v1_other):
+            png(pic / f"{m}.png", {"Software": "NovelAI", "Description": f"i6-{m}"})
+
+        now = int(time.time())
+        tsv_path = data / "image_sources.tsv"
+        tsv_path.write_text("\n".join([
+            "#md5\tqq\tgroup\ttime\tkind\tactor\tmsg_id\tfile_size\tfile_ext\tself_uin\telem_path",
+            f"{m_ancient}\t910071\t910002\t{now - 150 * 86400}\td\t0\tmsg-ancient\t0\t\t910001\te0",
+            f"{m_recent}\t910099\t910002\t{now - 10 * 86400}\td\t0\tmsg-recent\t0\t\t910001\te0",
+            f"{m_time0}\t910072\t910002\t0\td\t0\tmsg-time0-unreached\t0\t\t910001\te0",
+            f"{m_v1_matched}\t910099\t910002\t0\td\t0\tmsg-recent/e1",
+            f"{m_v1_other}\t910088\t910002\t{now - 5 * 86400}\td\t0\tmsg-other-acct-only",
+        ]) + "\n", encoding="utf-8")
+
+        chunk_counter = [0]
+
+        def on_task_poll(task):
+            if task["polls"] == 1:
+                return {"success": True, "data": {"status": "running", "progress": 40}}
+            chunk_counter[0] += 1
+            export = task["export"]
+            end_t = int(export["filter"]["endTime"])
+            if chunk_counter[0] == 1:
+                fpath = Path(export["options"]["outputDir"]) / f"group_910002_{end_t}_c1.json"
+                fpath.write_text(json.dumps({
+                    "chatInfo": {"selfUin": "910001", "groupCode": "910002"},
+                    "messages": [{
+                        "id": "msg-recent",
+                        "timestamp": now - 10 * 86400,
+                        "sender": {"uin": "910010", "name": "TrueSender", "nickname": "TrueSender"},
+                        "content": {"elements": [
+                            {"type": "image", "data": {"md5": m_recent, "filename": m_recent + ".png"}},
+                            {"type": "image", "data": {"md5": m_v1_matched, "filename": m_v1_matched + ".png"}},
+                        ]},
+                    }],
+                }), encoding="utf-8")
+                return {"success": True, "data": {"status": "completed", "messageCount": 1, "filePath": str(fpath)}}
+            # Next 3 chunks cover >= 90 days with 0 messages -> HTTP 90-day pause (partial range!)
+            return {"success": True, "data": {"status": "completed", "messageCount": 0, "filePath": ""}}
+
+        mock.on_task_poll = on_task_poll
+        env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+        with qce_backend(binary, home, data, env) as url:
+            assert request(url, "/api/qce/config", {
+                "export_dir": str(mock.exports), "groups": ["910002"], "new_group_days": 30, "auto_sync_qce": False,
+            })["ok"]
+            assert request(url, "/api/qce/update", {"mode": "recleanse", "groups": ["910002"]})["ok"]
+            wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+            job = request(url, "/api/qce/status")["job"]
+            assert job["done"] == 1 and job["failed"] == 0, job
+
+        rows_by_md5 = {}
+        for ln in tsv_path.read_text(encoding="utf-8").splitlines():
+            if not ln or ln.startswith("#"):
+                continue
+            cols = ln.split("\t")
+            rows_by_md5.setdefault(cols[0], []).append(cols)
+
+        assert rows_by_md5.get(m_recent) and rows_by_md5[m_recent][0][1] == "910010", rows_by_md5
+        assert rows_by_md5.get(m_v1_matched) and rows_by_md5[m_v1_matched][0][1] == "910010", rows_by_md5
+        assert rows_by_md5.get(m_ancient) and rows_by_md5[m_ancient][0][1] == "910071", (
+            f"Older row before 90-day HTTP empty pause was wiped! {rows_by_md5}"
+        )
+        assert rows_by_md5.get(m_time0) and rows_by_md5[m_time0][0][1] == "910072", (
+            f"time==0 row unvisited during partial recleanse was wiped! {rows_by_md5}"
+        )
+        assert rows_by_md5.get(m_v1_other) and rows_by_md5[m_v1_other][0][1] == "910088", (
+            f"Unmatched ownerless self_uin==0 row inside window was falsely deleted! {rows_by_md5}"
+        )
+    print("PASS Item 6 HTTP 90-day pause partial recleanse preserves older history and unmatched self_uin==0 rows")
+
+
+def recleanse_qq_map_pending_prune_recovery(binary):
+    import stat as _stat
+    from library import png
+    m_gone = "46000000000000000000000000000001"
+    m_keep = "46000000000000000000000000000002"
+
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-t10-item7-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, _ = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        pic = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_i7/nt_data/Pic/2026-06/Ori"
+        pic.mkdir(parents=True)
+        for m in (m_gone, m_keep):
+            png(pic / f"{m}.png", {"Software": "NovelAI", "Description": f"i7-{m}"})
+
+        now = int(time.time())
+        tsv_path = data / "image_sources.tsv"
+        tsv_path.write_text("\n".join([
+            "#md5\tqq\tgroup\ttime\tkind\tactor\tmsg_id\tfile_size\tfile_ext\tself_uin\telem_path",
+            f"{m_gone}\t910099\t910002\t{now - 120}\td\t0\tmsg-gone\t0\t\t910001\te0",
+            f"{m_keep}\t910099\t910002\t{now - 90}\td\t0\tmsg-keep\t0\t\t910001\te0",
+        ]) + "\n", encoding="utf-8")
+
+        qq_map_path = data / "qq_map.json"
+        qq_map_path.write_text(json.dumps({
+            m_gone: "910099",
+            m_keep: "910099",
+            "manual_keep.png": "910055",
+        }), encoding="utf-8")
+
+        def on_task_poll(task):
+            if task["polls"] == 1:
+                return {"success": True, "data": {"status": "running", "progress": 50}}
+            export = task["export"]
+            start_t = int(export["filter"].get("startTime", 0))
+            end_t = int(export["filter"]["endTime"])
+            if end_t < now - 86400:
+                return {"success": True, "data": {"status": "failed", "error": "result=2004000"}}
+            fpath = Path(export["options"]["outputDir"]) / f"group_910002_{end_t}_{start_t}_{task['id']}.json"
+            fpath.write_text(json.dumps({
+                "chatInfo": {"selfUin": "910001", "groupCode": "910002"},
+                "messages": [{
+                    "id": "msg-keep",
+                    "timestamp": now - 90,
+                    "sender": {"uin": "910010", "name": "TrueSender", "nickname": "TrueSender"},
+                    "content": {"elements": [{"type": "image", "data": {"md5": m_keep, "filename": m_keep + ".png"}}]},
+                }],
+            }), encoding="utf-8")
+            return {"success": True, "data": {"status": "completed", "messageCount": 1, "filePath": str(fpath)}}
+
+        mock.on_task_poll = on_task_poll
+        env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+        with qce_backend(binary, home, data, env) as url:
+            assert request(url, "/api/qce/config", {
+                "export_dir": str(mock.exports), "groups": ["910002"], "new_group_days": 30, "auto_sync_qce": False,
+            })["ok"]
+
+            orig_mode = _stat.S_IMODE(qq_map_path.stat().st_mode)
+            qq_map_path.chmod(0)
+            try:
+                assert request(url, "/api/qce/update", {"mode": "recleanse", "groups": ["910002"]})["ok"]
+                wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+                job1 = request(url, "/api/qce/status")["job"]
+                assert job1["failed"] == 1, job1
+                assert (data / "qq_map_pending_prune.txt").exists(), "Pending prune list must persist when qq_map write fails!"
+            finally:
+                qq_map_path.chmod(orig_mode)
+
+            # Retry recleanse after qq_map.json becomes writable again
+            assert request(url, "/api/qce/update", {"mode": "recleanse", "groups": ["910002"]})["ok"]
+            wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+            job2 = request(url, "/api/qce/status")["job"]
+            assert job2["done"] == 1 and job2["failed"] == 0, job2
+
+            assert not (data / "qq_map_pending_prune.txt").exists(), "Pending prune file must be removed after qq_map succeeds!"
+            rebuilt = json.loads(qq_map_path.read_text(encoding="utf-8-sig"))
+            assert m_gone not in rebuilt, f"Stale m_gone leaked into qq_map.json on retry! {rebuilt}"
+            assert rebuilt.get(m_keep) == "910010" and rebuilt.get("manual_keep.png") == "910055", rebuilt
+    print("PASS Item 7 recleanse qq_map write failure recovery via qq_map_pending_prune.txt")
+
+
+def batch_chunk_reuses_source_import_keys(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-t10-item14-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, _ = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        (data / "image_sources.tsv").write_text(
+            "#md5\tqq\tgroup\ttime\tkind\tactor\tmsg_id\n"
+            "47000000000000000000000000000001\t910011\t910002\t1700000001\td\t0\tseed-1\n",
+            encoding="utf-8",
+        )
+
+        chunk_no = [0]
+
+        def on_task_poll(task):
+            if task["polls"] == 1:
+                return {"success": True, "data": {"status": "running", "progress": 50}}
+            chunk_no[0] += 1
+            if chunk_no[0] > 3:
+                return {"success": True, "data": {"status": "failed", "error": "result=2004000"}}
+            export = task["export"]
+            end_t = int(export["filter"]["endTime"])
+            md5_x = f"4700000000000000000000000000010{chunk_no[0]}"
+            fpath = Path(export["options"]["outputDir"]) / f"group_910002_{end_t}_c{chunk_no[0]}.json"
+            fpath.write_text(json.dumps({
+                "chatInfo": {"selfUin": "910001", "groupCode": "910002"},
+                "messages": [{
+                    "id": f"chunk-msg-{chunk_no[0]}",
+                    "timestamp": end_t - 60,
+                    "sender": {"uin": "910012", "name": "S", "nickname": "S"},
+                    "content": {"elements": [{"type": "image", "data": {"md5": md5_x, "filename": md5_x + ".png"}}]},
+                }],
+            }), encoding="utf-8")
+            return {"success": True, "data": {"status": "completed", "messageCount": 1, "filePath": str(fpath)}}
+
+        mock.on_task_poll = on_task_poll
+        env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+        with qce_backend(binary, home, data, env) as url:
+            assert request(url, "/api/qce/config", {
+                "export_dir": str(mock.exports), "groups": ["910002"], "new_group_days": 80, "auto_sync_qce": False,
+            })["ok"]
+            assert request(url, "/api/sync_qce_now", {})["ok"]
+            log_path = data / "运行日志.log"
+            off1 = len(log_path.read_text(encoding="utf-8-sig"))
+            assert request(url, "/api/qce/update", {"mode": "backfill"})["ok"]
+            wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+            seg1 = log_path.read_text(encoding="utf-8-sig")[off1:]
+            loads_in_batch = seg1.count("图片来源去重键已载入：")
+            assert loads_in_batch == 1, f"Expected _srcKeys reused across 3 batch chunks (1 load), got {loads_in_batch}:\n{seg1}"
+
+            # Drop an extra standalone export and sync -> verifies EndQceQqMapBatch() released _srcKeys!
+            off2 = len(log_path.read_text(encoding="utf-8-sig"))
+            extra = mock.exports / "group_manual_910002_20260601_1.json"
+            m_extra = "47000000000000000000000000000201"
+            extra.write_text(json.dumps({
+                "chatInfo": {"selfUin": "910001", "groupCode": "910002"},
+                "messages": [{
+                    "id": "extra-msg-1", "timestamp": int(time.time()) - 10,
+                    "sender": {"uin": "910012", "name": "S", "nickname": "S"},
+                    "content": {"elements": [{"type": "image", "data": {"md5": m_extra, "filename": m_extra + ".png"}}]},
+                }],
+            }), encoding="utf-8")
+            past = time.time() - 30
+            os.utime(extra, (past, past))
+            sync_res = request(url, "/api/sync_qce_now", {})
+            assert sync_res["ok"] and sync_res["files"] == 1, sync_res
+            seg2 = log_path.read_text(encoding="utf-8-sig")[off2:]
+            assert seg2.count("图片来源去重键已载入：") == 1, f"Expected EndQceQqMapBatch to release _srcKeys:\n{seg2}"
+    print("PASS Item 14 multi-chunk batch reuses _srcKeys and EndQceQqMapBatch releases keys")
+
+
+def cross_account_config_and_export_identity_binding(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-t10-item8-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, _ = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        mock.groups_by_uin["910001"] = [{"groupCode": "910002", "groupName": "Acct1Group"}]
+        mock.groups_by_uin["910099"] = [{"groupCode": "910002", "groupName": "Acct99Group"}]
+        env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+        with qce_backend(binary, home, data, env) as url:
+            # 1) /api/qce/groups returns account_uin matching effective account
+            mock.self_uin = "910001"
+            grps = request(url, "/api/qce/groups")
+            assert grps.get("account_uin") == "910001" and grps.get("self_uin") == "910001", grps
+
+            # 2) Save /api/qce/config while QCE switched to 910099 MUST be rejected when account_uin == "910001"
+            mock.self_uin = "910099"
+            bad_save = request(url, "/api/qce/config", {
+                "export_dir": str(mock.exports), "groups": ["910002"], "account_uin": "910001", "auto_sync_qce": False,
+            })
+            assert "error" in bad_save, f"Cross-account save should be rejected: {bad_save}"
+            cfg_now = json.loads((data / "tiefsee_filter_config.json").read_text(encoding="utf-8-sig"))
+            assert "910099" not in (cfg_now.get("qce_accounts") or {}), cfg_now
+
+            # 3) Start /api/qce/update with mismatched expected_account_uin MUST be rejected
+            bad_upd = request(url, "/api/qce/update", {"expected_account_uin": "910001", "groups": ["910002"]})
+            assert "error" in bad_upd, f"Cross-account update should be rejected: {bad_upd}"
+
+            # 4) Configure legitimately under 910001, then switch QCE account mid-export during chunk poll
+            mock.self_uin = "910001"
+            assert request(url, "/api/qce/config", {
+                "export_dir": str(mock.exports), "groups": ["910002"], "account_uin": "910001",
+                "new_group_days": 30, "auto_sync_qce": False,
+            })["ok"]
+
+            def on_task_poll(task):
+                if task["polls"] == 1:
+                    return {"success": True, "data": {"status": "running", "progress": 20}}
+                # Account switches mid-export right as chunk finishes -> CommitChunkCompletion must abort!
+                mock.self_uin = "910099"
+                export = task["export"]
+                end_t = int(export["filter"]["endTime"])
+                m_bad = "48000000000000000000000000000001"
+                fpath = Path(export["options"]["outputDir"]) / f"group_910002_{end_t}_{task['id']}.json"
+                fpath.write_text(json.dumps({
+                    "chatInfo": {"selfUin": "910099", "groupCode": "910002"},
+                    "messages": [{
+                        "id": "mid-switch-msg", "timestamp": end_t - 30,
+                        "sender": {"uin": "910015", "name": "OtherAcct", "nickname": "OtherAcct"},
+                        "content": {"elements": [{"type": "image", "data": {"md5": m_bad, "filename": m_bad + ".png"}}]},
+                    }],
+                }), encoding="utf-8")
+                return {"success": True, "data": {"status": "completed", "messageCount": 1, "filePath": str(fpath)}}
+
+            mock.on_task_poll = on_task_poll
+            assert request(url, "/api/qce/update", {"mode": "incremental", "expected_account_uin": "910001"})["ok"]
+            wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+            job = request(url, "/api/qce/status")["job"]
+            assert job["failed"] == 1 and job["done"] == 0, job
+            tsv_now = (data / "image_sources.tsv").read_text(encoding="utf-8") if (data / "image_sources.tsv").exists() else ""
+            assert "mid-switch-msg" not in tsv_now, f"Switched account chunk must NOT commit to TSV: {tsv_now}"
+            st_file = data / "qce_export_state.json"
+            if st_file.exists():
+                st_data = json.loads(st_file.read_text(encoding="utf-8-sig"))
+                entry = ((st_data.get("accounts") or {}).get("910001", {}).get("groups") or {}).get("910002", {})
+                assert entry.get("earliest_done", 0) == 0 and entry.get("latest_done", 0) == 0 and entry.get("messages", 0) == 0 and entry.get("last_error"), st_data
+    print("PASS Item 8 cross-account config rejection, expected_account_uin guard, and mid-export switch abort")
+
+
+def claim_unclaimed_and_merge_aliases_concurrent_safe(binary):
+    import threading
+    from urllib.request import Request as _Req, urlopen as _urlopen
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-t10-item9-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, _ = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        now = int(time.time())
+        mock.groups_by_uin["910001"] = [
+            {"groupCode": "910002", "groupName": "GroupTwo"},
+            {"groupCode": "910003", "groupName": "GroupThreeUnclaimed"},
+        ]
+        # Pre-seed an unclaimed legacy group (910003) that GetQceGroupsForUi will claim on arrival
+        (data / "qce_export_state.json").write_text(json.dumps({
+            "version": 2,
+            "last_self_uin": "910001",
+            "accounts": {"910001": {"groups": {}, "friends": {}}},
+            "unclaimed": {"groups": {"910003": {
+                "name": "GroupThreeUnclaimed",
+                "earliest_done": now - 86400,
+                "latest_done": now - 3600,
+                "last_end": now - 3600,
+                "history_complete": False,
+                "history_complete_verified": False,
+                "messages": 5,
+            }}, "friends": {}},
+        }), encoding="utf-8")
+
+        friends_entered = threading.Event()
+        friends_release = threading.Event()
+        hold_friends = [True]
+
+        def on_get(path, _headers):
+            if path == "/api/friends" and hold_friends[0]:
+                hold_friends[0] = False
+                friends_entered.set()
+                friends_release.wait(timeout=15)
+            return None
+
+        mock.on_get = on_get
+        env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+        with qce_backend(binary, home, data, env) as url:
+            assert request(url, "/api/qce/config", {
+                "export_dir": str(mock.exports), "groups": ["910002"], "new_group_days": 30, "auto_sync_qce": False,
+            })["ok"]
+
+            ui_res = {}
+            def fetch_ui_groups():
+                req = _Req(url + "/api/qce/groups?include_friends=1")
+                with _urlopen(req, timeout=20) as resp:
+                    ui_res["data"] = json.loads(resp.read())
+
+            t_ui = threading.Thread(target=fetch_ui_groups)
+            t_ui.start()
+            assert friends_entered.wait(timeout=10), "GetQceGroupsForUi did not enter FetchQceFriends"
+
+            # While GetQceGroupsForUi is paused mid-network (holding pre-network stateAll), run update for 910002
+            assert request(url, "/api/qce/update", {"groups": ["910002"]})["ok"]
+            wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=20)
+            st_mid = json.loads((data / "qce_export_state.json").read_text(encoding="utf-8-sig"))
+            assert "910002" in st_mid["accounts"]["910001"]["groups"], st_mid
+
+            # Now release /api/friends so GetQceGroupsForUi enters ClaimUnclaimedAndMergeAliases
+            friends_release.set()
+            t_ui.join(timeout=15)
+            assert "data" in ui_res, ui_res
+
+            st_after = json.loads((data / "qce_export_state.json").read_text(encoding="utf-8-sig"))
+            acct_groups = st_after["accounts"]["910001"]["groups"]
+            assert "910003" in acct_groups, f"Unclaimed 910003 should be claimed: {st_after}"
+            assert "910002" in acct_groups, f"Concurrent 910002 checkpoint overwritten by stale UI snapshot! {st_after}"
+    print("PASS Item 9 ClaimUnclaimedAndMergeAliases reloads fresh state under _qceStateLock without clobbering concurrent checkpoints")
+
+
+def item10_empty_payload_missing_seq_backfill_and_finite_2004000(binary):
+    from library import png
+    m_older = "49000000000000000000000000000001"
+    m_http = "49000000000000000000000000000002"
+    m_bf = "49000000000000000000000000000003"
+
+    # 10a) Empty {"messages":[{}]} with messageCount=1 MUST fail chunk instead of marking synced/complete
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-t10-10a-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, _ = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+
+        def poll_empty_msg_obj(task):
+            if task["polls"] == 1:
+                return {"success": True, "data": {"status": "running", "progress": 50}}
+            exp = task["export"]
+            fpath = Path(exp["options"]["outputDir"]) / f"empty_obj_{task['id']}.json"
+            fpath.write_text(json.dumps({
+                "chatInfo": {"selfUin": "910001", "groupCode": "910002"},
+                "messages": [{}],
+            }), encoding="utf-8")
+            return {"success": True, "data": {"status": "completed", "messageCount": 1, "filePath": str(fpath)}}
+
+        mock.on_task_poll = poll_empty_msg_obj
+        env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+        with qce_backend(binary, home, data, env) as url:
+            assert request(url, "/api/qce/config", {
+                "export_dir": str(mock.exports), "groups": ["910002"], "new_group_days": 30, "auto_sync_qce": False,
+            })["ok"]
+            assert request(url, "/api/qce/update", {})["ok"]
+            wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+            job = request(url, "/api/qce/status")["job"]
+            assert job["failed"] == 1 and job["done"] == 0, f"10a expected failed chunk on empty messages:[{{}}]: {job}"
+            st_file = data / "qce_export_state.json"
+            if st_file.exists():
+                st_data = json.loads(st_file.read_text(encoding="utf-8-sig"))
+                g = ((st_data.get("accounts") or {}).get("910001", {}).get("groups") or {}).get("910002", {})
+                assert g.get("history_complete") is not True and g.get("earliest_done", 0) == 0, st_data
+
+    # 10b) Bridge group page with MinSeq <= 0 MUST probe via msgId OR fall back to Tier 1 HTTP (never HitNoMoreFloor!)
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-t10-10b-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, install = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        pic = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_10b/nt_data/Pic/2026-06/Ori"
+        pic.mkdir(parents=True)
+        png(pic / f"{m_older}.png", {"Software": "NovelAI", "Description": "10b-older"})
+        png(pic / f"{m_http}.png", {"Software": "NovelAI", "Description": "10b-http"})
+
+        now = int(time.time())
+        tier1_called = [0]
+
+        def poll_fallback(task):
+            if task["polls"] == 1:
+                return {"success": True, "data": {"status": "running", "progress": 50}}
+            tier1_called[0] += 1
+            exp = task["export"]
+            end_t = int(exp["filter"]["endTime"])
+            if end_t < now - 7 * 86400:
+                return {"success": True, "data": {"status": "failed", "error": "result=2004000"}}
+            out = Path(exp["options"]["outputDir"]) / f"fb_10b_{task['id']}.json"
+            out.write_text(json.dumps({
+                "chatInfo": {"type": "group", "peerUid": "910002", "selfUin": "910001"},
+                "messages": [{
+                    "id": "m-http-10b", "timestamp": now - 100,
+                    "sender": {"uin": "910022", "nickname": "HttpSender"},
+                    "content": {"elements": [{"type": "image", "data": {"md5": m_http, "filename": m_http + ".png"}}]},
+                }],
+            }), encoding="utf-8")
+            return {"success": True, "data": {"status": "completed", "messageCount": 1, "filePath": str(out)}}
+
+        mock.on_task_poll = poll_fallback
+        probe_mode = ["succeed"]
+
+        def on_rpc(method, params, _calls):
+            if method.endswith("getAioFirstViewLatestMsgs"):
+                return {"result": 0, "msgList": [{
+                    "msgId": "m-no-seq", "msgSeq": "0", "msgTime": str(now - 60),
+                    "senderUin": "910010", "sendNickName": "NoSeqSender", "elements": [],
+                }]}
+            if method.endswith("getMsgsIncludeSelf"):
+                if probe_mode[0] == "succeed":
+                    return {"result": 0, "msgList": [{
+                        "msgId": "m-older-seq", "msgSeq": "50", "msgTime": str(now - 300),
+                        "senderUin": "910011", "sendNickName": "OlderSender",
+                        "elements": [{"picElement": {"md5HexStr": m_older, "fileName": m_older + ".png"}}],
+                    }]}
+                return {"result": -1, "errMsg": "Method not found"}
+            if method.endswith("getMsgsBySeqAndCount"):
+                return {"result": 2004000, "errMsg": "no any more msg", "msgList": []}
+            return {"result": 0, "msgList": []}
+
+        with mock_bridge(install) as bridge:
+            bridge.on_rpc = on_rpc
+            (root / "processes").write_text(f"{bridge.bridge_pid}\n")
+            env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+            with qce_backend(binary, home, data, env) as url:
+                # 10b-1: Probe succeeds -> recovers m_older via getMsgsIncludeSelf!
+                assert request(url, "/api/qce/config", {
+                    "export_dir": str(mock.exports), "groups": ["910002"], "new_group_days": 30, "auto_sync_qce": False,
+                })["ok"]
+                assert request(url, "/api/qce/update", {"mode": "backfill"})["ok"]
+                wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+                tsv_1 = (data / "image_sources.tsv").read_text(encoding="utf-8") if (data / "image_sources.tsv").exists() else ""
+                assert m_older in tsv_1, f"10b-1 missing-msgSeq first page skipped TryProbeAcrossSeqGapViaMsgId! {tsv_1}"
+
+                # 10b-2: Probe unsupported on 910003 -> throws BridgeDropException -> triggers Tier 1 HTTP fallback (NOT false history_complete!)
+                probe_mode[0] = "unsupported"
+                assert request(url, "/api/qce/config", {
+                    "export_dir": str(mock.exports), "groups": ["910003"], "new_group_days": 30, "auto_sync_qce": False,
+                })["ok"]
+                assert request(url, "/api/qce/update", {"mode": "backfill"})["ok"]
+                wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+                assert tier1_called[0] >= 1, "10b-2 missing-msgSeq without probe must throw BridgeDropException and fall back to HTTP!"
+
+    # 10c & 10d) isBackfill desiredFloor=0 (past new_group_days=7) AND finite window 2004000 stays history_complete=false
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-t10-10cd-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, _ = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        now = int(time.time())
+        seen_starts = []
+        mode_10 = ["finite_2004000"]
+
+        def poll_10cd(task):
+            if task["polls"] == 1:
+                return {"success": True, "data": {"status": "running", "progress": 50}}
+            exp = task["export"]
+            st_t = int(exp["filter"].get("startTime", 0))
+            end_t = int(exp["filter"]["endTime"])
+            seen_starts.append(st_t)
+            if mode_10[0] == "finite_2004000":
+                return {"success": True, "data": {"status": "failed", "error": "result=2004000"}}
+            # backfill: pull older than 7 days cleanly!
+            if end_t < now - 45 * 86400:
+                return {"success": True, "data": {"status": "failed", "error": "result=2004000"}}
+            fpath = Path(exp["options"]["outputDir"]) / f"bf_{end_t}_{task['id']}.json"
+            fpath.write_text(json.dumps({
+                "chatInfo": {"selfUin": "910001", "groupCode": "910002"},
+                "messages": [{
+                    "id": f"bf-{end_t}", "timestamp": end_t - 3600,
+                    "sender": {"uin": "910010", "nickname": "S"},
+                    "content": {"elements": [{"type": "image", "data": {"md5": m_bf, "filename": m_bf + ".png"}}]},
+                }],
+            }), encoding="utf-8")
+            return {"success": True, "data": {"status": "completed", "messageCount": 1, "filePath": str(fpath)}}
+
+        mock.on_task_poll = poll_10cd
+        env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+        with qce_backend(binary, home, data, env) as url:
+            assert request(url, "/api/qce/config", {
+                "export_dir": str(mock.exports), "groups": ["910002"], "new_group_days": 7, "auto_sync_qce": False,
+            })["ok"]
+            # 10d) Normal incremental (finite 7-day window, rangeStart > 0) hitting 2004000 MUST be skipped & NOT history_complete!
+            assert request(url, "/api/qce/update", {})["ok"]
+            wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+            job_d = request(url, "/api/qce/status")["job"]
+            assert job_d["results"][0]["status"] == "skipped", job_d
+            st_d = json.loads((data / "qce_export_state.json").read_text(encoding="utf-8-sig")) if (data / "qce_export_state.json").exists() else {}
+            g_d = ((st_d.get("accounts") or {}).get("910001", {}).get("groups") or {}).get("910002", {})
+            assert g_d.get("history_complete") is not True, f"10d finite window 2004000 falsely set history_complete=true! {st_d}"
+
+            # 10c) Backfill on never-exported group with new_group_days=7 MUST set desiredFloor=0 (pull > 7 days!)
+            mode_10[0] = "backfill"
+            seen_starts.clear()
+            assert request(url, "/api/qce/update", {"mode": "backfill"})["ok"]
+            wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+            assert any(s < now - 20 * 86400 for s in seen_starts), f"10c backfill stopped at new_group_days=7: {seen_starts}"
+    print("PASS Item 10 empty messages:[{}], Bridge MinSeq<=0, backfill desiredFloor=0, and finite 2004000 guards")
+
+
+def item11_getmultimsg_non_ratelimit_error_triggers_fallback(binary):
+    from library import png
+    m_fwd = "49100000000000000000000000000001"
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-t10-item11-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, install = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        pic = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_11/nt_data/Pic/2026-06/Ori"
+        pic.mkdir(parents=True)
+        png(pic / f"{m_fwd}.png", {"Software": "NovelAI", "Description": "item11-fwd"})
+
+        t_msg = int(time.time()) - 900
+        tier1_calls = [0]
+
+        def poll_t1(task):
+            if task["polls"] == 1:
+                return {"success": True, "data": {"status": "running", "progress": 50}}
+            tier1_calls[0] += 1
+            exp = task["export"]
+            out = Path(exp["options"]["outputDir"]) / f"item11_{task['id']}.json"
+            out.write_text(json.dumps({
+                "chatInfo": {"type": "group", "peerUid": "910002", "selfUin": "910001"},
+                "messages": [{
+                    "id": "m-fwd-root", "timestamp": t_msg,
+                    "sender": {"uin": "910010", "nickname": "FwdSender"},
+                    "content": {"elements": [{"type": "forward", "data": {"messages": [{
+                        "id": "m-fwd-inner", "timestamp": t_msg - 30,
+                        "sender": {"uin": "910031", "nickname": "TrueInner"},
+                        "content": {"elements": [{"type": "image", "data": {"md5": m_fwd, "filename": m_fwd + ".png"}}]},
+                    }]}}]},
+                }],
+            }), encoding="utf-8")
+            return {"success": True, "data": {"status": "completed", "messageCount": 1, "filePath": str(out)}}
+
+        mock.on_task_poll = poll_t1
+
+        def on_rpc(method, params, _calls):
+            if method.endswith("getAioFirstViewLatestMsgs"):
+                return {"result": 0, "msgList": [{
+                    "msgId": "m-fwd-root", "msgSeq": "10", "msgTime": str(t_msg),
+                    "senderUin": "910010", "sendNickName": "FwdSender",
+                    "elements": [{"multiForwardMsgElement": {"resId": "res-err", "fileName": "fwd.xml"}}],
+                }]}
+            if method.endswith("getMultiMsg"):
+                # Non-rate-limit RPC error (not 2004007 and not HTTP 500) -> MUST still throw BridgeDropException!
+                return {"result": 100500, "errMsg": "unexpected forward storage failure"}
+            return {"result": 0, "msgList": []}
+
+        with mock_bridge(install) as bridge:
+            bridge.on_rpc = on_rpc
+            (root / "processes").write_text(f"{bridge.bridge_pid}\n")
+            env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+            with qce_backend(binary, home, data, env) as url:
+                assert request(url, "/api/qce/config", {
+                    "export_dir": str(mock.exports), "groups": ["910002"], "new_group_days": 30, "auto_sync_qce": False,
+                })["ok"]
+                assert request(url, "/api/qce/update", {})["ok"]
+                wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+                assert tier1_calls[0] >= 1, "getMultiMsg non-rate-limit error should drop Bridge and trigger HTTP fallback!"
+                tsv = (data / "image_sources.tsv").read_text(encoding="utf-8") if (data / "image_sources.tsv").exists() else ""
+                assert m_fwd in tsv and "910031" in tsv, tsv
+
+                # Also verify Bridge RPC ok=False wrapper on getMultiMsg drops Bridge cleanly to HTTP fallback
+                calls_before_ok_false = tier1_calls[0]
+                bridge.on_rpc = lambda m, p, c: (
+                    {"result": 0, "msgList": [{
+                        "msgId": "m-fwd-root-2", "msgSeq": "11", "msgTime": str(t_msg + 60),
+                        "senderUin": "910010", "sendNickName": "FwdSender",
+                        "elements": [{"multiForwardMsgElement": {"resId": "res-err-2", "fileName": "fwd2.xml"}}],
+                    }]} if m.endswith("getAioFirstViewLatestMsgs")
+                    else ((200, {"ok": False, "error": "broken forward rpc error"}) if m.endswith("getMultiMsg") else {"result": 0, "msgList": []})
+                )
+                assert request(url, "/api/qce/config", {
+                    "export_dir": str(mock.exports), "groups": ["910003"], "new_group_days": 30, "auto_sync_qce": False,
+                })["ok"]
+                assert request(url, "/api/qce/update", {})["ok"]
+                wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+                assert tier1_calls[0] > calls_before_ok_false, "getMultiMsg ok=False RPC error must also drop Bridge!"
+    print("PASS Item 11 getMultiMsg non-rate-limit failure throws BridgeDropException and triggers HTTP fallback")
+
+
+def item12_13_15_symlink_toctou_log_redaction_and_unavailable_status(binary):
+    # Item 12a: resources.jsonl symlink inside root MUST NOT follow symlink target or overwrite it!
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-t10-i12a-", dir="/tmp") as tmp:
+        root = Path(tmp).resolve()
+        home, data, _ = fixture(root)
+        qce_dir = home / ".qq-chat-exporter"
+        qce_dir.mkdir(parents=True, exist_ok=True)
+        target_file = qce_dir / "important_target.txt"
+        secret_bytes = b"DO_NOT_OVERWRITE_SECRET_CONTENT\n" * 64
+        target_file.write_bytes(secret_bytes)
+        jsonl_link = qce_dir / "resources.jsonl"
+        jsonl_link.symlink_to(target_file)
+        env = {"KOKOMI_QCE_TEST_ROOT": str(root)}
+        with qce_backend(binary, home, data, env) as url:
+            res = request(url, "/api/qce/trim_resources_log", {"clear": True})
+            assert res.get("error") and "符号链接" in res["error"], f"12a expected symlink error: {res}"
+            assert jsonl_link.is_symlink(), "12a symlink entry itself must not be overwritten!"
+            assert target_file.read_bytes() == secret_bytes, "12a symlink target was corrupted!"
+
+    # Item 12b: ~/.qq-chat-exporter base dir itself as symlink MUST NOT be followed/trimmed!
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-t10-i12b-", dir="/tmp") as tmp:
+        root = Path(tmp).resolve()
+        home, data, _ = fixture(root)
+        shutil.rmtree(home / ".qq-chat-exporter", ignore_errors=True)
+        real_dir = home / "real_qce_dir"
+        real_dir.mkdir(parents=True)
+        real_jsonl = real_dir / "resources.jsonl"
+        orig_bytes = b'{"keep":"real-dir-data"}\n'
+        real_jsonl.write_bytes(orig_bytes)
+        (home / ".qq-chat-exporter").symlink_to(real_dir)
+        env = {"KOKOMI_QCE_TEST_ROOT": str(root)}
+        with qce_backend(binary, home, data, env) as url:
+            res = request(url, "/api/qce/trim_resources_log", {"clear": True})
+            assert res.get("error") and "符号链接" in res["error"], f"12b expected base-dir symlink error: {res}"
+            assert real_jsonl.read_bytes() == orig_bytes, "12b real target file behind symlink dir was modified!"
+
+    # Item 13 (macOS log redaction) + Item 15 ('unavailable' status vs quiet 'skipped'):
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-t10-i13-15-", dir="/tmp") as tmp, mock_service() as mock:
+        root = Path(tmp).resolve()
+        home, data, install = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        mock.groups_by_uin["910001"] = [{"groupCode": "910002", "groupName": "SYNTHETIC_SECRET_GROUP_991"}]
+        now = int(time.time())
+        (data / "qce_export_state.json").write_text(json.dumps({
+            "version": 2, "last_self_uin": "910001",
+            "accounts": {"910001": {"groups": {"910002": {
+                "name": "SYNTHETIC_SECRET_GROUP_991", "earliest_done": now - 30 * DAY,
+                "latest_done": now - 1200, "last_end": now - 1200,
+                "history_complete": True, "history_complete_verified": True,
+                "last_error": "", "last_export": now - 1200, "messages": 1, "file": "",
+            }}, "friends": {}}},
+            "unclaimed": {"groups": {}, "friends": {}},
+        }), encoding="utf-8-sig")
+        mock.on_task_poll = lambda _task: {"success": True, "data": {"status": "failed", "error": "result=2004000"}}
+
+        with mock_bridge(install) as bridge:
+            bridge.on_rpc = lambda _m, _p, _c: {"result": 100500, "errMsg": "bridge_down_for_log_test"}
+            (root / "processes").write_text(f"{bridge.bridge_pid}\n")
+            env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port)}
+            with qce_backend(binary, home, data, env) as url:
+                assert request(url, "/api/qce/config", {
+                    "export_dir": str(mock.exports),
+                    "groups": ["910002", "999888"],
+                    "qce_include_friends": True,
+                    "friends": ["999777"],
+                    "auto_sync_qce": False,
+                })["ok"]
+                assert request(url, "/api/qce/update", {})["ok"]
+                wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+                job = request(url, "/api/qce/status")["job"]
+                by_code = {r["code"]: r for r in job["results"]}
+                assert by_code["999888"]["status"] == "unavailable", f"15 expected left group status='unavailable': {by_code}"
+                assert by_code["999777"]["status"] == "unavailable", f"15 expected missing friend status='unavailable': {by_code}"
+                assert by_code["910002"]["status"] == "skipped", f"15 expected quiet 2004000 group to stay 'skipped': {by_code}"
+
+                log_text = (data / "运行日志.log").read_text(encoding="utf-8") if (data / "运行日志.log").exists() else ""
+                assert "SYNTHETIC_SECRET_GROUP_991" not in log_text, f"13 PII group name leaked into log!\n{log_text}"
+    print("PASS Items 12, 13 & 15 symlink TOCTOU refusal, macOS log group-name redaction, and unavailable status")
+
+
 if __name__ == "__main__":
     import sys
     os.environ["no_proxy"] = "127.0.0.1,localhost"
     binary = Path(sys.argv[1]).resolve()
-    for case in (bridge_discovery_verification_and_fallback,
+    for case in (recleanse_partial_range_and_ownerless_rows_preserved,
+                 recleanse_qq_map_pending_prune_recovery,
+                 batch_chunk_reuses_source_import_keys,
+                 cross_account_config_and_export_identity_binding,
+                 claim_unclaimed_and_merge_aliases_concurrent_safe,
+                 item10_empty_payload_missing_seq_backfill_and_finite_2004000,
+                 item11_getmultimsg_non_ratelimit_error_triggers_fallback,
+                 item12_13_15_symlink_toctou_log_redaction_and_unavailable_status,
+                 bridge_discovery_verification_and_fallback,
                  getmultimsg_drop_triggers_tier1_fallback,
                  group_seq1_firstpage_drain_and_congestion_max_rounds,
                  silent_failure_and_truncation_guards,

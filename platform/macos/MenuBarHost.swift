@@ -17,6 +17,7 @@ final class MenuBarHost: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: NSWindow?
     private var webView: WKWebView?
     private var transfers: WebTransfers?
+    private weak var gridDrag: GridFileDrag?
     private var openOnReady = true
     private var terminationPending = false
     private let background = ProcessInfo.processInfo.environment["KOKOMI_DESKTOP_BACKGROUND"] == "1"
@@ -184,6 +185,8 @@ final class MenuBarHost: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                    backing: .buffered, defer: false)
         if let dataFolder {
             let gridDrag = GridFileDrag(transfers: transfers, data: dataFolder)
+            self.gridDrag = gridDrag
+            transfers.onMainFrameCommit = { [weak gridDrag] in gridDrag?.resetPageSession() }
             configuration.userContentController.add(gridDrag, name: GridFileDrag.messageName)
             configuration.userContentController.add(gridDrag, name: GridFileDrag.cancelMessageName)
             window.observeMouse = { [weak gridDrag] event in gridDrag?.observeMouse(event) }
@@ -264,7 +267,10 @@ final class MenuBarHost: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    @objc private func reload() { webView?.reload() }
+    @objc private func reload() {
+        gridDrag?.resetPageSession()
+        webView?.reload()
+    }
 
     @objc private func openWeb() {
         if let url = webURL { openInBrowser(url) }

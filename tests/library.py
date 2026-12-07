@@ -1644,6 +1644,564 @@ def test_timeline_cross_month_and_primary_alignment(binary):
     print("PASS Slice 1 cross-month QQ folder clamp, leap-year Feb, missing-origTime guard, primary-date alignment, and time_source")
 
 
+def _write_distinct_png(path, idx, meta=None):
+    from PIL import Image, PngImagePlugin
+    img = Image.new("RGB", (48, 48), ((idx * 37) % 256, (idx * 73) % 256, (idx * 131) % 256))
+    for x in range(48):
+        for y in range(48):
+            if (x // 6 + y // 6 + idx) % 2 == 0:
+                img.putpixel((x, y), (255 - ((idx * 29) % 200), (x * 5 + idx * 17) % 256, (y * 5 + idx * 41) % 256))
+    info = PngImagePlugin.PngInfo()
+    if meta:
+        for k, v in meta.items():
+            info.add_text(k, v if isinstance(v, str) else json.dumps(v, ensure_ascii=False))
+    img.save(path, format="PNG", pnginfo=info)
+
+
+def test_similar_source_lock_order_and_concurrency(binary):
+    import hashlib
+    import threading
+    with tempfile.TemporaryDirectory(prefix="kokomi-t10-item1-") as tmp:
+        home = Path(tmp)
+        lib_a = home / "lib_a"
+        lib_b = home / "lib_b"
+        data = home / "state"
+        lib_a.mkdir()
+        lib_b.mkdir()
+        data.mkdir()
+
+        a_md5s = []
+        for i in range(12):
+            p = lib_a / f"a_{i:02d}.png"
+            _write_distinct_png(p, i + 1, {"Software": "NovelAI", "Description": f"lock_a_{i}", "Comment": json.dumps({"prompt": f"tag_a_{i}"})})
+            a_md5s.append((p, hashlib.md5(p.read_bytes()).hexdigest()))
+        b_md5s = []
+        for i in range(8):
+            p = lib_b / f"b_{i:02d}.png"
+            _write_distinct_png(p, i + 30, {"Software": "NovelAI", "Description": f"lock_b_{i}", "Comment": json.dumps({"prompt": f"tag_b_{i}"})})
+            b_md5s.append((p, hashlib.md5(p.read_bytes()).hexdigest()))
+
+        src_tsv = data / "image_sources.tsv"
+        src_tsv.write_text(
+            "#md5\tqq\tgroup\ttime\tkind\tactor\tmsg_id\n"
+            + f"{a_md5s[3][1]}\t910001001\t810001001\t1770000100\td\t0\tmsg-a3\n"
+            + f"{b_md5s[2][1]}\t910002002\t810001001\t1770000200\td\t0\tmsg-b2\n",
+            encoding="utf-8",
+        )
+        drop_file = home / "drop_plain.png"
+        _write_distinct_png(drop_file, 99)
+
+        with backend(binary, home, data) as (_, url, _):
+            assert len(scan(url, lib_b)) == 8
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and not st["scanning"] and st.get("sim_done", 0) >= 8, seconds=30)
+            assert len(scan(url, lib_a)) == 12
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and not st["scanning"] and st.get("sim_done", 0) >= 12 and st.get("sim_all_done", 0) >= 20, seconds=30)
+
+        # Restart so _macRecordLru is empty (page_size=1 avoids preloading rest of lib_a) and lib_b entries remain foreign (_fileId == 0)
+        with backend(binary, home, data) as (_, url, _):
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and st.get("folder") and not st["scanning"], seconds=20)
+            first_items = request(url, "/api/query", {"page": 1, "page_size": 1})["items"]
+            target_id = first_items[0]["id"]
+
+            # Immediate single check for both QuerySimilarRecordsMac (uncached + foreign) and /api/inspect_drop
+            sim_res = request(url, "/api/query", {
+                "similar_to": target_id,
+                "similar_scope": "global",
+                "similar_threshold": 64,
+                "page_size": 100,
+            })
+            assert sim_res.get("total", 0) >= 12, sim_res
+            from urllib.request import Request as _Req, urlopen as _urlopen
+            _drop_req = _Req(url + "/api/inspect_drop", drop_file.read_bytes(), {"Content-Type": "application/octet-stream", "Origin": url})
+            with _urlopen(_drop_req, timeout=5) as _resp:
+                drop_res = json.loads(_resp.read())
+            assert drop_res.get("ok"), drop_res
+
+            # Concurrent hammer: QuerySimilarRecordsMac vs SqliteRefreshSourceArchiveMac + watch delta
+            errors = []
+            stop = threading.Event()
+
+            def sim_worker():
+                while not stop.is_set():
+                    try:
+                        res = request(url, "/api/query", {
+                            "similar_to": target_id,
+                            "similar_scope": "global",
+                            "similar_threshold": 64,
+                            "page_size": 100,
+                        })
+                        if not isinstance(res.get("items"), list):
+                            errors.append(("bad_items", res))
+                            break
+                    except Exception as exc:
+                        errors.append(("sim", repr(exc)))
+                        break
+
+            def src_watch_worker():
+                n = 0
+                while not stop.is_set() and n < 20:
+                    try:
+                        fake_md5 = hashlib.md5(f"conc-{n}".encode()).hexdigest()
+                        with src_tsv.open("a", encoding="utf-8") as f:
+                            f.write(f"{fake_md5}\t910003003\t810001001\t1770000300\td\t0\tmsg-c{n}\n")
+                        now = time.time() + 10 + n
+                        os.utime(src_tsv, (now, now))
+                        p_tmp = lib_a / f"watch_{n}.png"
+                        _write_distinct_png(p_tmp, 120 + n)
+                        time.sleep(0.05)
+                        p_tmp.unlink(missing_ok=True)
+                        n += 1
+                    except Exception as exc:
+                        errors.append(("watch", repr(exc)))
+                        break
+
+            t1 = threading.Thread(target=sim_worker)
+            t2 = threading.Thread(target=src_watch_worker)
+            t1.start()
+            t2.start()
+            t2.join(timeout=15)
+            stop.set()
+            t1.join(timeout=10)
+            assert not errors, errors
+
+        log_text = (data / "运行日志.log").read_text(encoding="utf-8")
+        err_lines = [ln for ln in log_text.splitlines() if "[ERROR]" in ln]
+        assert not err_lines, err_lines
+    print("PASS Item 1 QuerySimilarRecordsMac lock-order and concurrency safety")
+
+
+def test_watch_delta_nested_tx_source_and_qqmap_sync(binary):
+    import hashlib
+    with tempfile.TemporaryDirectory(prefix="kokomi-t10-item2-") as tmp:
+        home = Path(tmp)
+        lib_a = home / "lib_a"
+        data = home / "state"
+        lib_a.mkdir()
+        data.mkdir()
+
+        seed = lib_a / "seed.png"
+        _write_distinct_png(seed, 1)
+        seed_md5 = hashlib.md5(seed.read_bytes()).hexdigest()
+
+        src_tsv = data / "image_sources.tsv"
+        src_tsv.write_text(
+            "#md5\tqq\tgroup\ttime\tkind\tactor\tmsg_id\n"
+            f"{seed_md5}\t910000001\t810000001\t1770000000\td\t0\tmsg-seed\n",
+            encoding="utf-8",
+        )
+        qq_map_path = data / "qq_map.json"
+        qq_map_path.write_text(json.dumps({seed_md5: "910000001"}), encoding="utf-8")
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({"auto_check_update": False, "qq_map_path": str(qq_map_path)}), encoding="utf-8")
+
+        new_src_bytes_holder = lib_a / ".staging_src.tmp"
+        _write_distinct_png(new_src_bytes_holder, 2, {"Software": "NovelAI", "Description": "new_src"})
+        m_src = hashlib.md5(new_src_bytes_holder.read_bytes()).hexdigest()
+        new_src_bytes_holder.unlink()
+
+        new_map_bytes_holder = lib_a / ".staging_map.tmp"
+        _write_distinct_png(new_map_bytes_holder, 3, {"Software": "NovelAI", "Description": "new_map"})
+        m_map = hashlib.md5(new_map_bytes_holder.read_bytes()).hexdigest()
+        new_map_bytes_holder.unlink()
+
+        with backend(binary, home, data) as (_, url, _):
+            assert len(scan(url, lib_a)) == 1
+            wait_for(lambda: request(url, "/api/sync_health").get("watch_running", True), seconds=10)
+            base_watch_ver = request(url, "/api/scan_status")["watch_version"]
+            time.sleep(0.25)
+
+            # Mutate image_sources.tsv and qq_map.json mtime RIGHT BEFORE live watch delta arrives
+            # (and wait ONLY via /api/scan_status watch_version so /api/query never pre-syncs SQLite!)
+            future = time.time() + 10
+            src_tsv.write_text(
+                "#md5\tqq\tgroup\ttime\tkind\tactor\tmsg_id\n"
+                f"{seed_md5}\t910000001\t810000001\t1770000000\td\t0\tmsg-seed\n"
+                f"{m_src}\t910004444\t810004444\t1770001111\td\t0\tmsg-new-src\n",
+                encoding="utf-8",
+            )
+            os.utime(src_tsv, (future, future))
+            qq_map_path.write_text(json.dumps({seed_md5: "910000001", m_map: "910005555"}), encoding="utf-8")
+            os.utime(qq_map_path, (future, future))
+
+            # Immediately drop matching files into watched directory (use md5 names so qq_media_key = md5 too)
+            _write_distinct_png(lib_a / f"{m_src}.png", 2, {"Software": "NovelAI", "Description": "new_src"})
+            _write_distinct_png(lib_a / f"{m_map}.png", 3, {"Software": "NovelAI", "Description": "new_map"})
+
+            wait_for(lambda: request(url, "/api/scan_status")["watch_version"] > base_watch_ver, seconds=15)
+            items = query(url)
+            assert f"{m_src}.png" in items and f"{m_map}.png" in items, items
+            assert items[f"{m_src}.png"]["sender_qq"] == "910004444", items[f"{m_src}.png"]
+            assert items[f"{m_map}.png"]["sender_qq"] == "910005555", items[f"{m_map}.png"]
+
+        with sqlite3.connect(data / "tiefsee_filter_cache.sqlite") as conn:
+            file_rows = {Path(r[0]).name: r[1] for r in conn.execute("SELECT path, content_md5 FROM file")}
+            lib_rows = {Path(r[0]).name: (r[1], r[2]) for r in conn.execute("SELECT rep_path, sender_qq, qq_media_key FROM library_image")}
+            assert f"{m_src}.png" in file_rows and f"{m_map}.png" in file_rows, file_rows
+            assert lib_rows.get(f"{m_src}.png") == ("910004444", m_src), lib_rows
+            assert lib_rows.get(f"{m_map}.png") == ("910005555", m_map), lib_rows
+
+        log_text = (data / "运行日志.log").read_text(encoding="utf-8")
+        err_lines = [ln for ln in log_text.splitlines() if "[ERROR]" in ln]
+        assert not err_lines and "within a transaction" not in log_text, err_lines
+    print("PASS Item 2 watcher delta with changed image_sources.tsv and qq_map.json mtimes is nesting-safe")
+
+
+def test_stale_scan_activation_and_lru_race(binary):
+    import threading
+    with tempfile.TemporaryDirectory(prefix="kokomi-t10-item3-") as tmp:
+        home = Path(tmp)
+        lib_a = home / "lib_a"
+        lib_b = home / "lib_b"
+        data = home / "state"
+        lib_a.mkdir()
+        lib_b.mkdir()
+        data.mkdir()
+
+        _write_distinct_png(lib_a / "a_00.png", 1, {"Software": "NovelAI", "Description": "alpha_only"})
+        for i in range(5):
+            _write_distinct_png(lib_b / f"b_{i:02d}.png", 10 + i, {"Software": "NovelAI", "Description": f"tag_old_v1_{i}"})
+
+        # Part A: Stale scan activation cannot overwrite newly active library B's _currentLibraryKey / _stats
+        with backend(binary, home, data, env={"KOKOMI_TEST_SCAN_ACTIVATE_ONCE_MS": "2200"}) as (_, url, _):
+            assert request(url, "/api/scan", {"folder": str(lib_a), "recursive": True})["ok"]
+            time.sleep(0.9)
+            assert request(url, "/api/scan", {"folder": str(lib_b), "recursive": True})["ok"]
+            wait_for(lambda: (st := request(url, "/api/scan_status"))
+                     and Path(st.get("folder", "")).resolve() == lib_b.resolve() and not st["scanning"] and not st.get("reconciling"),
+                     seconds=15)
+            # Wait for Scan A to wake up from its 2200ms pre-activation pause and attempt stale activation
+            time.sleep(2.0)
+            st_after = request(url, "/api/scan_status")
+            assert Path(st_after.get("folder", "")).resolve() == lib_b.resolve(), st_after
+            assert st_after.get("stats", {}).get("all") == 5, st_after
+            assert len(query(url)) == 5, query(url)
+
+        # Part B: Stale QueryRecordsMac must NOT pollute newer _macProjCacheGen LRU entry after watch invalidation
+        with backend(binary, home, data, env={"KOKOMI_TEST_QUERY_LRU_ONCE_MS": "1500"}) as (_, url, _):
+            wait_for(lambda: (st := request(url, "/api/scan_status"))
+                     and Path(st.get("folder", "")).resolve() == lib_b.resolve() and not st["scanning"] and not st.get("reconciling"),
+                     seconds=15)
+            wait_for(lambda: request(url, "/api/sync_health").get("watch_running", True), seconds=10)
+            base_watch_ver = request(url, "/api/scan_status")["watch_version"]
+
+            q_result = {}
+            def slow_query():
+                q_result["res"] = request(url, "/api/query", {"page": 1, "page_size": 50, "sort": "new"}, timeout=10)
+
+            t_q = threading.Thread(target=slow_query)
+            t_q.start()
+            time.sleep(0.4)
+
+            # While slow_query holds pre-invalidation snapshot, overwrite b_00.png with ComfyUI metadata and wait for watcher commit
+            comfy_nodes = {
+                "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "fresh_ckpt_v2.safetensors"}},
+                "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "tag_new_v2_0"}},
+                "3": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}},
+            }
+            _write_distinct_png(lib_b / "b_00.png", 99, {"prompt": comfy_nodes})
+            wait_for(lambda: request(url, "/api/scan_status")["watch_version"] > base_watch_ver, seconds=15)
+
+            t_q.join(timeout=10)
+            assert "res" in q_result and len(q_result["res"]["items"]) == 5, q_result
+            b0_item = next(it for it in q_result["res"]["items"] if it["name"] == "b_00.png")
+            detail = request(url, f"/api/prompt_detail?id={b0_item['id']}")
+            assert detail.get("source") == "comfyui", detail
+            assert "tag_new_v2_0" in detail.get("positive", ""), detail
+    print("PASS Item 3 stale scan activation guard and stale QueryRecordsMac LRU generation guard")
+
+
+def _write_minimal_gif(path):
+    # Minimal valid 1x1 animated 2-frame GIF89a
+    path.write_bytes(
+        b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff"
+        b"!\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"
+        b"!\xf9\x04\x04\x05\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00"
+        b"!\xf9\x04\x04\x05\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02L\x01\x00;"
+    )
+
+
+def _write_large_plain_png(path, seed=1):
+    import hashlib
+    from PIL import Image
+    # 160x160 incompressible RGB noise > 32 KB so tomato queue processes it (threshold is 30 KB)
+    raw = b"".join(hashlib.sha256(f"{seed}-{k}".encode()).digest() for k in range(2400))
+    img = Image.frombytes("RGB", (160, 160), raw[:160 * 160 * 3])
+    img.save(path, format="PNG", compress_level=1)
+    assert path.stat().st_size >= 31 * 1024, path.stat().st_size
+
+
+def test_watcher_incremental_stats_match_and_no_fullscan(binary):
+    import hashlib
+    with tempfile.TemporaryDirectory(prefix="kokomi-t10-item4-") as tmp:
+        home = Path(tmp)
+        qq_root = home / "nt_data" / "Pic" / "2026-11"
+        ori = qq_root / "Ori"
+        thumb = qq_root / "Thumb"
+        ori.mkdir(parents=True)
+        thumb.mkdir(parents=True)
+        data = home / "state"
+        data.mkdir()
+
+        # Baseline: 55 images (NovelAI, ComfyUI, plain <30KB, plain >32KB, animated GIF)
+        matched_md5s = []
+        for i in range(25):
+            p = ori / f"base_nai_{i:02d}.png"
+            _write_distinct_png(p, i + 1, {"Software": "NovelAI", "Description": f"base_nai_{i}"})
+            matched_md5s.append(hashlib.md5(p.read_bytes()).hexdigest())
+        for i in range(15):
+            _write_distinct_png(ori / f"base_plain_{i:02d}.png", 50 + i)
+        for i in range(10):
+            _write_distinct_png(ori / f"base_comfy_{i:02d}.png", 80 + i, {
+                "prompt": {"1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "m1.safetensors"}},
+                           "2": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}}}
+            })
+        for i in range(4):
+            _write_large_plain_png(ori / f"base_big_{i:02d}.png", seed=i + 1)
+        _write_minimal_gif(ori / "base_anim.gif")
+
+        # Reserve two md5s for watch deltas (already in image_sources.tsv BEFORE scan so source archive doesn't reload!)
+        pair_holder = home / "pair_src.tmp"
+        _write_distinct_png(pair_holder, 200, {
+            "prompt": {"1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "m2.safetensors"}},
+                       "2": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}}}
+        })
+        m_pair = hashlib.md5(pair_holder.read_bytes()).hexdigest()
+        pair_ori_bytes = pair_holder.read_bytes()
+        pair_holder.unlink()
+
+        src_lines = ["#md5\tqq\tgroup\ttime\tkind\tactor\tmsg_id"]
+        for i, m in enumerate(matched_md5s[:15]):
+            src_lines.append(f"{m}\t910001111\t810001111\t{1770000000 + i}\td\t0\tm-{i}")
+        src_lines.append(f"{m_pair}\t910001111\t810001111\t1770005000\td\t0\tm-pair")
+        (data / "image_sources.tsv").write_text("\n".join(src_lines) + "\n", encoding="utf-8")
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False,
+            "fav_qqs": [{"qq": "910001111", "note": "u1"}],
+        }), encoding="utf-8")
+
+        def wait_all_idle(u):
+            wait_for(lambda: (st := request(u, "/api/scan_status"))
+                     and not st["scanning"] and not st.get("reconciling")
+                     and not st.get("anim_running") and not st.get("tomato_running")
+                     and st.get("anim_done", -1) >= st.get("stats", {}).get("all", 0)
+                     and st.get("tomato_done", -1) >= st.get("tomato_total", 0), seconds=20)
+            return request(u, "/api/scan_status")
+
+        with backend(binary, home, data) as (_, url, _):
+            assert len(scan(url, qq_root)) == 55
+            st0 = wait_all_idle(url)
+            wait_for(lambda: request(url, "/api/sync_health").get("watch_running", True), seconds=10)
+            hl0 = request(url, "/api/sync_health")
+            assert hl0["watch_stats_full_count"] == 0, hl0
+            base_full_count = hl0["stats_full_recalc_count"]
+
+            def wait_watch_step(prev_ver):
+                wait_for(lambda: request(url, "/api/scan_status")["watch_version"] > prev_ver, seconds=15)
+                return wait_all_idle(url)
+
+            # 1) Watch add: plain Thumb (pair), unmatched NovelAI, animated GIF, and >32KB plain PNG
+            v = st0["watch_version"]
+            _write_distinct_png(thumb / f"{m_pair}_720.png", 201)
+            _write_distinct_png(ori / "watch_nai_unmatched.png", 202, {"Software": "NovelAI", "Description": "watch_unmatched"})
+            _write_minimal_gif(ori / "watch_anim.gif")
+            _write_large_plain_png(ori / "watch_big.png", seed=77)
+            st1 = wait_watch_step(v)
+
+            # 2) Watch upgrade: Ori over Thumb with same m_pair MD5 -> deduped +1, comfyui +1, none -1, qq +1
+            v = st1["watch_version"]
+            (ori / f"{m_pair}.png").write_bytes(pair_ori_bytes)
+            st2 = wait_watch_step(v)
+            assert st2["deduped"] == 1, st2
+
+            # 3) Watch delete Thumb copy -> deduped -1 back to 0 (no representative change so watch_version stays)
+            delta_before_del = request(url, "/api/sync_health")["stats_delta_recalc_count"]
+            (thumb / f"{m_pair}_720.png").unlink()
+            wait_for(lambda: request(url, "/api/sync_health")["stats_delta_recalc_count"] > delta_before_del, seconds=15)
+            st3 = wait_all_idle(url)
+            assert st3["deduped"] == 0, st3
+
+            # 4) Watch delete unmatched NovelAI
+            v = st3["watch_version"]
+            (ori / "watch_nai_unmatched.png").unlink()
+            st_live = wait_watch_step(v)
+            hl_live = request(url, "/api/sync_health")
+
+            assert hl_live["watch_stats_full_count"] == 0, (
+                f"Expected zero full-table watch stats recalcs, got {hl_live}"
+            )
+            assert hl_live["stats_delta_recalc_count"] >= 4, hl_live
+            # Note: watch_anim.gif (AnimIndex) and watch_big.png (TomatoScan) trigger their own background refreshes once each (+2), while SqliteApplyWatcherChangesMac never runs a full stats recalc
+            assert hl_live["stats_full_recalc_count"] <= base_full_count + 2, (base_full_count, hl_live)
+
+        # Ground-truth fresh full scan rebuild in separate data_dir must match every stat counter identically
+        ref_data = home / "state_ref"
+        ref_data.mkdir()
+        shutil.copyfile(data / "image_sources.tsv", ref_data / "image_sources.tsv")
+        (ref_data / "tiefsee_filter_config.json").write_text((data / "tiefsee_filter_config.json").read_text(encoding="utf-8"), encoding="utf-8")
+        with backend(binary, home, ref_data) as (_, ref_url, _):
+            scan(ref_url, qq_root)
+            st_ref = wait_all_idle(ref_url)
+
+        for k in ("stats", "deduped", "unmatched_ai_count", "fav_counts",
+                  "anim_total", "anim_done", "anim_count", "tomato_total", "tomato_done", "tomato_count"):
+            assert st_live[k] == st_ref[k], f"Mismatch on {k}: live={st_live[k]} vs ref={st_ref[k]}"
+    print("PASS Item 4 watcher O(|affectedLogicalKeys|) incremental stats match full rebuild without full-table recalc")
+
+
+def test_transient_vanish_recheck_and_jsonl_mtime_no_resurrection(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-t10-item5-") as tmp:
+        home = Path(tmp)
+        lib = home / "lib"
+        data = home / "state"
+        lib.mkdir()
+        data.mkdir()
+
+        keep_p = lib / "keep.png"
+        trans_p = lib / "transient.png"
+        _write_distinct_png(keep_p, 1, {"Software": "NovelAI", "Description": "keep_item"})
+        _write_distinct_png(trans_p, 2, {"Software": "NovelAI", "Description": "transient_item"})
+        retired_ghost_path = home / "already_retired_ghost.png"
+
+        # Pre-seed legacy JSONL cache with a retired row and verify sha256 prevents mtime-only resurrection
+        jsonl_path = data / "tiefsee_filter_cache.jsonl"
+        ghost_row = json.dumps({
+            "p": str(retired_ghost_path),
+            "t": 170000000000000000,
+            "s": 1234,
+            "v": 5,
+            "mv": 5,
+            "src": "novelai",
+            "mdl": "ghost_model",
+            "pr": "retired_ghost_prompt",
+            "qq": "",
+        }, ensure_ascii=False)
+        jsonl_path.write_text(ghost_row + "\n", encoding="utf-8")
+        jsonl_bytes_orig = jsonl_path.read_bytes()
+        (data / "tiefsee_filter_cache.json").write_text("{}", encoding="utf-8") if False else None
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False,
+            "auto_watch_images": False,
+        }), encoding="utf-8")
+
+        with backend(binary, home, data) as (_, url, _):
+            assert set(scan(url, lib)) == {"keep.png", "transient.png"}
+            wait_for(lambda: not request(url, "/api/scan_status").get("reconciling"), seconds=10)
+
+        assert jsonl_path.read_bytes() == jsonl_bytes_orig, "JSONL must stay byte-identical on disk"
+
+        # Part A: Bump JSONL mtime only (same bytes) and delete SQLite DB -> must NOT resurrect retired ghost row
+        future = time.time() + 120
+        os.utime(jsonl_path, (future, future))
+        for ext in ("", "-wal", "-shm"):
+            p_db = data / f"tiefsee_filter_cache.sqlite{ext}"
+            if p_db.exists():
+                p_db.unlink()
+
+        with backend(binary, home, data) as (_, url, _):
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and st.get("folder") and not st["scanning"] and not st.get("reconciling"), seconds=15)
+
+        assert jsonl_path.read_bytes() == jsonl_bytes_orig
+        with sqlite3.connect(data / "tiefsee_filter_cache.sqlite") as conn:
+            resurrected = conn.execute("SELECT COUNT(*) FROM file WHERE path = ?;", (str(retired_ghost_path),)).fetchone()[0]
+            assert resurrected == 0, f"Retired JSONL row resurrected after mtime touch! count={resurrected}"
+
+        # Part B: Transiently missing file during parse that returns before cleanup MUST NOT be deleted from SQLite
+        old_ns = trans_p.stat().st_mtime_ns
+        os.utime(trans_p, ns=(old_ns + 2_000_000_000, old_ns + 2_000_000_000))
+        log_path = data / "运行日志.log"
+        log_off = len(log_path.read_text(encoding="utf-8-sig"))
+        trans_tmp = home / "transient.tmp"
+        with backend(binary, home, data, env={
+            "KOKOMI_TEST_RECONCILE_DELAY_MS": "200",
+            "KOKOMI_TEST_RECONCILE_PAUSE_BEFORE_PARSE_MS": "1500",
+            "KOKOMI_TEST_RECONCILE_PAUSE_BEFORE_VANISH_MS": "1500",
+        }) as (_, url, _):
+            wait_for(lambda: "测试钩子：对账枚举完成，解析前暂停" in log_path.read_text(encoding="utf-8-sig")[log_off:], seconds=15)
+            trans_p.rename(trans_tmp)
+            wait_for(lambda: "测试钩子：清理消失文件前暂停" in log_path.read_text(encoding="utf-8-sig")[log_off:], seconds=15)
+            trans_tmp.rename(trans_p)
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and st.get("folder") and not st["scanning"] and not st.get("reconciling"), seconds=15)
+            items = query(url)
+            assert "transient.png" in items and "keep.png" in items, items
+        with sqlite3.connect(data / "tiefsee_filter_cache.sqlite") as conn:
+            kept = conn.execute("SELECT COUNT(*) FROM file WHERE path = ?;", (str(trans_p.resolve()),)).fetchone()[0]
+            assert kept == 1, f"Transiently missing existing file was falsely purged from SQLite!"
+    print("PASS Item 5 transient missing file re-check and JSONL sha256 no-resurrection")
+
+
+def test_qq_multi_protects_single_delete(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-t10-item16-") as tmp:
+        home = Path(tmp).resolve()
+        qq_base = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ"
+        acct_a = "nt_qq_m16_a"
+        acct_b = "nt_qq_m16_b"
+        pic_a = qq_base / acct_a / "nt_data/Pic"
+        pic_b = qq_base / acct_b / "nt_data/Pic"
+        (pic_a / "2026-06/Ori").mkdir(parents=True)
+        (pic_b / "2026-06/Ori").mkdir(parents=True)
+        third_dir = home / "third_unrelated"
+        third_dir.mkdir()
+
+        img_a = pic_a / "2026-06/Ori/aaaaaaaaaaaaaaaaaaaaaaaaaaaa1601.png"
+        img_b = pic_b / "2026-06/Ori/bbbbbbbbbbbbbbbbbbbbbbbbbbbb1602.png"
+        img_third = third_dir / "third.png"
+        png(img_a, {"Software": "NovelAI", "Description": "m16 alpha"})
+        png(img_b, {"Software": "NovelAI", "Description": "m16 bravo"})
+        png(img_third, {"Software": "NovelAI", "Description": "m16 third"})
+
+        data = home / "state"
+        data.mkdir()
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "ai_only": False, "sim_index": False,
+        }), encoding="utf-8")
+        sqlite_path = data / "tiefsee_filter_cache.sqlite"
+
+        with backend(binary, home, data) as (_, url, _):
+            r_a = request(url, "/api/scan", {"folder": str(pic_a), "kind": "qq_single", "recursive": True, "ai_only": False, "wait": True})
+            assert r_a.get("ok"), r_a
+            wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
+
+            add_multi = request(url, "/api/folder_favs/add", {"kind": "qq_multi", "name": "SavedMulti16", "account_ids": [acct_a, acct_b]})
+            assert add_multi.get("ok"), add_multi
+            m_fav = add_multi["added"]
+            r_m = request(url, "/api/scan", {
+                "folder": m_fav["path"], "kind": "qq_multi", "library_id": m_fav["library_id"],
+                "account_ids": [acct_a, acct_b], "recursive": True, "ai_only": False, "wait": True,
+            })
+            assert r_m.get("ok"), r_m
+            wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
+
+            # Warm thumbnail of img_a before switching away
+            items_m = request(url, "/api/query", {"source": "all"})["items"]
+            a_item = next(x for x in items_m if x["path"] == str(img_a))
+            thumb_a = request(url, f"/api/thumb?id={a_item['id']}")
+            assert isinstance(thumb_a, (bytes, bytearray)) and len(thumb_a) > 64
+
+            # Switch active library to third_dir (so neither qq_single A nor qq_multi is currently active)
+            assert request(url, "/api/scan", {"folder": str(third_dir), "recursive": True, "ai_only": False, "wait": True}).get("ok")
+            wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
+
+            prev = request(url, "/api/library_delete_preview", {"path": str(pic_a), "library_id": r_a["library_id"]})
+            assert prev.get("ok") and prev["shared"] >= 1 and prev["index"] == 0, f"16 preview failed to protect saved qq_multi: {prev}"
+            deleted = request(url, "/api/library_delete", {"path": str(pic_a), "library_id": r_a["library_id"]})
+            assert deleted.get("ok") and deleted["index"] == 0, f"16 delete purged rows still needed by saved qq_multi: {deleted}"
+
+            with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+                paths_now = {row[0] for row in conn.execute("SELECT path FROM file")}
+            assert str(img_a) in paths_now, f"16 img_a missing from file table after deleting qq_single A: {paths_now}"
+            thumbs_now = list((data / "thumb_cache").rglob("*.jpg"))
+            assert len(thumbs_now) >= 1, "16 thumbnail of img_a was deleted despite saved qq_multi!"
+
+            # Re-open saved qq_multi -> both img_a and img_b are intact!
+            assert request(url, "/api/scan", {
+                "folder": m_fav["path"], "kind": "qq_multi", "library_id": m_fav["library_id"],
+                "account_ids": [acct_a, acct_b], "recursive": True, "ai_only": False, "wait": True,
+            }).get("ok")
+            wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
+            reopened = query(url, source="all")
+            assert {img_a.name, img_b.name} <= set(reopened), reopened
+    print("PASS Item 16 saved qq_multi protects shared file cache and thumbnails when qq_single A is deleted")
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     only = sys.argv[2:]
@@ -1659,6 +2217,21 @@ if __name__ == "__main__":
         test_12digit_and_all_appearances_sender_fav_consistency(binary)
     elif only == ["--t9-slice1"]:
         test_timeline_cross_month_and_primary_alignment(binary)
+    elif only == ["--t10-item1"]:
+        test_similar_source_lock_order_and_concurrency(binary)
+    elif only == ["--t10-item2"]:
+        test_watch_delta_nested_tx_source_and_qqmap_sync(binary)
+    elif only == ["--t10-item12"]:
+        test_similar_source_lock_order_and_concurrency(binary)
+        test_watch_delta_nested_tx_source_and_qqmap_sync(binary)
+    elif only == ["--t10-item3"]:
+        test_stale_scan_activation_and_lru_race(binary)
+    elif only == ["--t10-item4"]:
+        test_watcher_incremental_stats_match_and_no_fullscan(binary)
+    elif only == ["--t10-item5"]:
+        test_transient_vanish_recheck_and_jsonl_mtime_no_resurrection(binary)
+    elif only == ["--t10-item16"]:
+        test_qq_multi_protects_single_delete(binary)
     elif only == ["--fix-transient"]:
         test_transient_records_respect_all_filters(binary)
     elif only == ["--fix-delete"]:
@@ -1680,3 +2253,9 @@ if __name__ == "__main__":
         test_reconcile_10k_benchmark(binary)
         test_12digit_and_all_appearances_sender_fav_consistency(binary)
         test_timeline_cross_month_and_primary_alignment(binary)
+        test_similar_source_lock_order_and_concurrency(binary)
+        test_watch_delta_nested_tx_source_and_qqmap_sync(binary)
+        test_stale_scan_activation_and_lru_race(binary)
+        test_watcher_incremental_stats_match_and_no_fullscan(binary)
+        test_transient_vanish_recheck_and_jsonl_mtime_no_resurrection(binary)
+        test_qq_multi_protects_single_delete(binary)

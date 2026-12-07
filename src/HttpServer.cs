@@ -103,7 +103,7 @@ namespace TiefseeFilterApp
                                 }
                                 bodyStr = Encoding.UTF8.GetString(bodyBytes, 0, got);
                             }
-                            if (isDropUpload) { SendJson(ns, new Dictionary<string, object> { { "error", "没有收到图片内容" } }); return; }
+                            if (isDropUpload) { _activeHttpPath = null; SendJson(ns, new Dictionary<string, object> { { "error", "没有收到图片内容" } }); return; }
 
                             try { RouteRequest(ns, method, path, query, bodyStr); }
                             catch (Exception ex)
@@ -347,6 +347,16 @@ namespace TiefseeFilterApp
                 {
                     var rec = GetRecordById(ParseQueryInt(query, "id", -1));
                     if (rec == null || !File.Exists(rec.path)) { SendStatus(ns, 404, "Not Found"); return; }
+                    string expMtimeRaw = ParseQueryStr(query, "expected_mtime", "");
+                    if (!string.IsNullOrEmpty(expMtimeRaw))
+                    {
+                        long expectedMtime;
+                        if (!long.TryParse(expMtimeRaw, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out expectedMtime) || rec.mtime != expectedMtime)
+                        {
+                            SendBytes(ns, 409, "application/json; charset=utf-8", Encoding.UTF8.GetBytes("{\"error\":\"图片已更新，请刷新后重试\",\"conflict\":true}"), "Cache-Control: no-store\r\n");
+                            return;
+                        }
+                    }
                     byte[] imgBytes = null; string imgMime = null, imgName = null;
                     if (ParseQueryInt(query, "raw", 0) != 1 && IsTomatoRecord(rec)) // 小番茄混淆图：预览 / 大图 / 拖出都给还原后的 PNG（raw=1 = 原文件）
                     {
@@ -503,7 +513,7 @@ namespace TiefseeFilterApp
                     var friends = new List<string>();
                     var farr = JGet(body, "friends") as System.Collections.IList;
                     if (farr != null) foreach (object o in farr) { string f = ToInvariantString(o).Trim(); if (f.Length > 0 && !friends.Contains(f)) friends.Add(f); }
-                    SendJson(ns, StartQceUpdate(GetBodyBool(body, "close_qq", false), GetBodyBool(body, "keep_qq", false), groups, friends, GetBodyStr(body, "mode", ""), GetBodyStr(body, "account_uin", ""), GetBodyStr(body, "quick_login_uin", "")));
+                    SendJson(ns, StartQceUpdate(GetBodyBool(body, "close_qq", false), GetBodyBool(body, "keep_qq", false), groups, friends, GetBodyStr(body, "mode", ""), GetBodyStr(body, "account_uin", ""), GetBodyStr(body, "quick_login_uin", ""), GetBodyStr(body, "expected_account_uin", "")));
                     return;
                 }
                 if (path == "/api/qce/cancel") { SendJson(ns, CancelQceUpdate()); return; }
@@ -634,6 +644,7 @@ namespace TiefseeFilterApp
                         _config.fast_alpha_only = fastAlpha; _config.dedupe_ori_thumb = dedupe; _config.ai_only = aiOnly;
                         _config.last_recursive = recursive; _config.last_stealth = stealth;
                         _libraryStateVersion++;
+                        _activeLibraryVersion++;
                     }
                     SaveConfig();
 #if MACOS
@@ -764,16 +775,29 @@ namespace TiefseeFilterApp
             }
             return def;
         }
-        private static void SendJson(NetworkStream ns, object obj) { SendBytes(ns, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(NewJson().Serialize(obj)), "Cache-Control: no-store\r\n"); }
-        private static void SendStatus(NetworkStream ns, int code, string msg) { SendBytes(ns, code, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes(msg), null); }
-        private static void SendBytes(NetworkStream ns, int code, string contentType, byte[] data, string extraHeaders)
+        private static bool IsErrorJsonPayload(object obj)
         {
-            string reason = code == 200 ? "OK" : (code == 400 ? "Bad Request" : (code == 403 ? "Forbidden" : (code == 404 ? "Not Found" : "Error")));
+            var dict = obj as System.Collections.IDictionary;
+            if (dict == null) return false;
+            if (dict.Contains("error"))
+            {
+                object errObj = dict["error"];
+                string errStr = errObj as string;
+                if (!string.IsNullOrEmpty(errStr) || (errObj != null && errStr == null)) return true;
+            }
+            if (dict.Contains("ok") && dict["ok"] is bool && !(bool)dict["ok"]) return true;
+            return false;
+        }
+        private static void SendJson(NetworkStream ns, object obj) { SendBytes(ns, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(NewJson().Serialize(obj)), "Cache-Control: no-store\r\n", !IsErrorJsonPayload(obj)); }
+        private static void SendStatus(NetworkStream ns, int code, string msg) { SendBytes(ns, code, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes(msg), null, false); }
+        private static void SendBytes(NetworkStream ns, int code, string contentType, byte[] data, string extraHeaders, bool recordVerification = true)
+        {
+            string reason = code == 200 ? "OK" : (code == 400 ? "Bad Request" : (code == 403 ? "Forbidden" : (code == 404 ? "Not Found" : (code == 409 ? "Conflict" : "Error"))));
             string header = "HTTP/1.1 " + code + " " + reason + "\r\n" + "Content-Type: " + contentType + "\r\nContent-Length: " + data.Length + "\r\nConnection: close\r\n" + (extraHeaders ?? "") + "\r\n";
             byte[] hBytes = Encoding.ASCII.GetBytes(header);
             ns.Write(hBytes, 0, hBytes.Length);
             if (data.Length > 0) ns.Write(data, 0, data.Length);
-            if (code >= 200 && code < 400 && !string.IsNullOrEmpty(_activeHttpPath))
+            if (recordVerification && code >= 200 && code < 400 && !string.IsNullOrEmpty(_activeHttpPath))
                 RecordVerificationRoute(_activeHttpMethod, _activeHttpPath, code);
         }
 

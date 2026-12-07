@@ -55,6 +55,23 @@ namespace TiefseeFilterApp
         private static string SourcesTsvPath { get { return Path.Combine(DataDir, "image_sources.tsv"); } }
         private static string PeoplePath { get { return Path.Combine(DataDir, "qq_people.json"); } }
         private static string GroupsPath { get { return Path.Combine(DataDir, "qq_groups.json"); } }
+        private static string QqMapPendingPrunePath { get { return Path.Combine(DataDir, "qq_map_pending_prune.txt"); } }
+
+        private static HashSet<string> LoadPendingQqMapPruneMd5s()
+        {
+            var res = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (!File.Exists(QqMapPendingPrunePath)) return res;
+                foreach (string raw in File.ReadAllLines(QqMapPendingPrunePath, Encoding.UTF8))
+                {
+                    string t = (raw ?? "").Trim().ToLowerInvariant();
+                    if (t.Length == 32) res.Add(t);
+                }
+            }
+            catch (Exception ex) { LogWarn("读取待清理 QQ 映射列表失败：" + ex.Message); }
+            return res;
+        }
 
         private static bool HasSourceArchiveData()
         {
@@ -564,6 +581,9 @@ namespace TiefseeFilterApp
             public string ElemPath;
         }
 
+        [ThreadStatic]
+        private static int _lastCommittedValidMessages;
+
         private sealed class SourceImport
         {
             public long Group;
@@ -573,7 +593,9 @@ namespace TiefseeFilterApp
             public readonly List<string> NewRows = new List<string>();
             public readonly List<BufferedPerson> BufferedPeople = new List<BufferedPerson>();
             public readonly List<BufferedSighting> BufferedSightings = new List<BufferedSighting>();
+            public readonly HashSet<string> VisitedMsgIds = new HashSet<string>(StringComparer.Ordinal);
             public int Messages;
+            public int ValidMessages;
             public int MsgSeq;
         }
 
@@ -588,7 +610,9 @@ namespace TiefseeFilterApp
             public long RangeEnd;
             public readonly List<BufferedPerson> BufferedPeople = new List<BufferedPerson>();
             public readonly List<BufferedSighting> BufferedSightings = new List<BufferedSighting>();
+            public readonly HashSet<string> VisitedMsgIds = new HashSet<string>(StringComparer.Ordinal);
             public int Messages;
+            public int ValidMessages;
 
             public void Append(SourceImport ctx)
             {
@@ -599,8 +623,51 @@ namespace TiefseeFilterApp
                 if (SelfUin == 0 && ctx.SelfUin > 0) SelfUin = ctx.SelfUin;
                 BufferedPeople.AddRange(ctx.BufferedPeople);
                 BufferedSightings.AddRange(ctx.BufferedSightings);
+                foreach (string vid in ctx.VisitedMsgIds) VisitedMsgIds.Add(vid);
                 Messages += ctx.Messages;
+                ValidMessages += ctx.ValidMessages;
             }
+        }
+
+        private static void RecordVisitedMsgId(SourceImport ctx, string rawId, string fullMsgId)
+        {
+            if (ctx == null) return;
+            if (HasValidArchiveMsgId(rawId)) ctx.VisitedMsgIds.Add(rawId.Trim());
+            if (!HasValidArchiveMsgId(fullMsgId)) return;
+            string clean = fullMsgId.Trim();
+            ctx.VisitedMsgIds.Add(clean);
+            int firstSlash = clean.IndexOf('/');
+            if (firstSlash > 0)
+            {
+                string rootSeg = clean.Substring(0, firstSlash).Trim();
+                if (HasValidArchiveMsgId(rootSeg)) ctx.VisitedMsgIds.Add(rootSeg);
+            }
+            int lastSlash = clean.LastIndexOf('/');
+            if (lastSlash >= 0 && lastSlash + 1 < clean.Length)
+            {
+                string leafSeg = clean.Substring(lastSlash + 1).Trim();
+                if (HasValidArchiveMsgId(leafSeg)) ctx.VisitedMsgIds.Add(leafSeg);
+            }
+        }
+
+        private static bool IsVisitedMsgIdMatch(HashSet<string> visited, string msgId)
+        {
+            if (visited == null || visited.Count == 0 || !HasValidArchiveMsgId(msgId)) return false;
+            string clean = msgId.Trim();
+            if (visited.Contains(clean)) return true;
+            int firstSlash = clean.IndexOf('/');
+            if (firstSlash > 0)
+            {
+                string rootSeg = clean.Substring(0, firstSlash).Trim();
+                if (HasValidArchiveMsgId(rootSeg) && visited.Contains(rootSeg)) return true;
+            }
+            int lastSlash = clean.LastIndexOf('/');
+            if (lastSlash >= 0 && lastSlash + 1 < clean.Length)
+            {
+                string leafSeg = clean.Substring(lastSlash + 1).Trim();
+                if (HasValidArchiveMsgId(leafSeg) && visited.Contains(leafSeg)) return true;
+            }
+            return false;
         }
 
         private static long DmPeerHashId(string uid)
@@ -843,7 +910,13 @@ namespace TiefseeFilterApp
             if (ctx == null || msg == null || depth > 6) return;
             var sender = JGet(msg, "sender") as IDictionary<string, object>;
             long uin;
-            if (!long.TryParse(JStr(sender, "uin"), out uin) || uin <= 0) return;
+            if (!long.TryParse(JStr(sender, "uin"), out uin) || uin <= 0)
+            {
+                if (forwarder == 0 && HasValidArchiveMsgId(JStr(msg, "id")) &&
+                    (ParseMsgTime(msg) > 0 || JGet(msg, "content") != null || JGet(msg, "elements") != null))
+                    ctx.ValidMessages++;
+                return;
+            }
             long t = ParseMsgTime(msg);
             long msgSelfUin = 0;
             long.TryParse(FirstNonEmpty(JStr(msg, "selfUin"), JStr(msg, "self_uin")), out msgSelfUin);
@@ -851,7 +924,8 @@ namespace TiefseeFilterApp
             if (string.IsNullOrEmpty(rawId) && forwarder == 0)
                 rawId = "anon-" + uin.ToString(CultureInfo.InvariantCulture) + "-" + t.ToString(CultureInfo.InvariantCulture) + "-" + (++ctx.MsgSeq).ToString(CultureInfo.InvariantCulture);
             string msgId = (outerMsgId != null ? outerMsgId + "/" : "") + rawId;
-            if (forwarder == 0) ctx.Messages++;
+            RecordVisitedMsgId(ctx, rawId, msgId);
+            if (forwarder == 0) { ctx.Messages++; ctx.ValidMessages++; }
             string nick = JStr(sender, "nickname"), name = JStr(sender, "name");
             SourceImportAddPerson(ctx, uin, name, nick, t, nick.Length == 0);
 
@@ -1019,7 +1093,11 @@ namespace TiefseeFilterApp
 
         private static int CommitSourceImport(SourceImport ctx, string filePath, Dictionary<string, string> extracted)
         {
-            if (ctx == null) return 0;
+            if (ctx == null)
+            {
+                _lastCommittedValidMessages = 0;
+                return 0;
+            }
             Dictionary<string, ExtractedWinner> winners = extracted != null
                 ? new Dictionary<string, ExtractedWinner>(StringComparer.OrdinalIgnoreCase)
                 : null;
@@ -1081,6 +1159,7 @@ namespace TiefseeFilterApp
             FlushAppendedSourcesToSqliteMac();
 #endif
             RecordSyncFile(filePath, ctx.Messages, ctx.NewRows.Count, SourcePendingRowCount() > 0 ? "来源记录暂时没写进磁盘（会自动重试）" : null, false);
+            _lastCommittedValidMessages = Math.Max(ctx.ValidMessages, ctx.NewRows.Count);
             if (ctx.NewRows.Count > 0) LogInfo("来源档案导入 " + QceLogFile(filePath) + "：新增 " + ctx.NewRows.Count + " 条出现记录（" + ctx.Messages + " 条含图消息）");
             return ctx.NewRows.Count;
         }
@@ -1197,11 +1276,16 @@ namespace TiefseeFilterApp
             }
             if (rc == LoadCorrupt) _qqMapNeedsRebuild = true;
 
+            var effectiveRemoved = LoadPendingQqMapPruneMd5s();
+            if (removedMd5s != null)
+                foreach (string rm in removedMd5s)
+                    if (!string.IsNullOrEmpty(rm)) effectiveRemoved.Add(rm.Trim().ToLowerInvariant());
+
             var sorted = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var kv in oldMap)
             {
                 string keyMd5 = ExtractNtqqMd5Key(kv.Key);
-                if (keyMd5.Length == 32 && ((removedMd5s != null && removedMd5s.Contains(keyMd5)) || archiveWinners.ContainsKey(keyMd5)))
+                if (keyMd5.Length == 32 && (effectiveRemoved.Contains(keyMd5) || archiveWinners.ContainsKey(keyMd5)))
                     continue;
                 sorted[kv.Key] = kv.Value;
             }
@@ -1219,6 +1303,7 @@ namespace TiefseeFilterApp
                     _config.qq_map_path = targetMapPath;
                     SaveConfig();
                 }
+                try { if (File.Exists(QqMapPendingPrunePath)) File.Delete(QqMapPendingPrunePath); } catch { }
                 return true;
             }
             catch (Exception ex)
@@ -1286,9 +1371,7 @@ namespace TiefseeFilterApp
                         }
                         bool sameGroup = s.Group == scopeGroup;
                         bool sameAccount = s.SelfUin == 0 || (scopeSelfUin > 0 && s.SelfUin == scopeSelfUin);
-                        bool hasExplicitWindow = !staging.IsFullRange && (staging.RangeStart > 0 || staging.RangeEnd > 0);
-                        bool inRange = staging.IsFullRange || (!hasExplicitWindow && (s.Time == 0 || !IsValidChatUnixTime(s.Time))) || (IsValidChatUnixTime(s.Time) && s.Time >= staging.RangeStart - 60 && s.Time <= staging.RangeEnd + 60);
-                        if (sameGroup && sameAccount && inRange)
+                        if (sameGroup && sameAccount)
                         {
                             if (!HasValidArchiveMsgId(s.MsgId))
                             {
@@ -1296,10 +1379,25 @@ namespace TiefseeFilterApp
                                 unmappedLegacyRows++;
                                 continue;
                             }
-                            replacedRows++;
-                            removedMd5s.Add(md5.ToLowerInvariant());
-                            oldRemovedSignatures[key] = s.Time;
-                            continue;
+                            bool matchedVisited = IsVisitedMsgIdMatch(staging.VisitedMsgIds, s.MsgId);
+                            bool shouldReplace;
+                            if (s.SelfUin == 0)
+                            {
+                                shouldReplace = matchedVisited;
+                            }
+                            else
+                            {
+                                bool inRange = staging.IsFullRange ||
+                                    (IsValidChatUnixTime(s.Time) && s.Time >= staging.RangeStart - 60 && s.Time <= staging.RangeEnd + 60);
+                                shouldReplace = inRange || matchedVisited;
+                            }
+                            if (shouldReplace)
+                            {
+                                replacedRows++;
+                                removedMd5s.Add(md5.ToLowerInvariant());
+                                oldRemovedSignatures[key] = s.Time;
+                                continue;
+                            }
                         }
                         if (keptKeys.Add(key)) keptLines.Add(rawLine);
                     }
@@ -1354,6 +1452,15 @@ namespace TiefseeFilterApp
                             for (int i = 0; i < canonicalEntries.Count; i++) sw.WriteLine(canonicalEntries[i].Row);
                             sw.Flush();
                             fs.Flush(true);
+                        }
+                        var pendingPrunes = LoadPendingQqMapPruneMd5s();
+                        foreach (string rm in removedMd5s)
+                            if (!string.IsNullOrEmpty(rm)) pendingPrunes.Add(rm.Trim().ToLowerInvariant());
+                        if (pendingPrunes.Count > 0)
+                        {
+                            var pruneList = new List<string>(pendingPrunes);
+                            pruneList.Sort(StringComparer.OrdinalIgnoreCase);
+                            WriteTextAtomic(QqMapPendingPrunePath, string.Join("\n", pruneList.ToArray()) + "\n", false);
                         }
                         ReplaceFileAtomic(tmp, SourcesTsvPath, true);
                     }

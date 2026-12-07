@@ -111,6 +111,11 @@ namespace TiefseeFilterApp
             if (resWarn)
                 warnings.Add(string.Format(CultureInfo.InvariantCulture, "检测到 ~/.qq-chat-exporter/resources 目录存在 {0} 个残留媒体文件（{1} 字节），请确认跳过下载资源开关。", resFiles, resBytes));
             res["warnings"] = warnings;
+#if KOKOMI_HOST_TESTING && MACOS
+            res["stats_full_recalc_count"] = System.Threading.Interlocked.Read(ref _macStatsFullRecalcCount);
+            res["watch_stats_full_count"] = System.Threading.Interlocked.Read(ref _macWatchStatsFullRecalcCount);
+            res["stats_delta_recalc_count"] = System.Threading.Interlocked.Read(ref _macStatsDeltaRecalcCount);
+#endif
             return res;
         }
 

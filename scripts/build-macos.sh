@@ -38,13 +38,17 @@ mkdir -p "$backend" "$app/Contents/MacOS"
 cd "$project_dir"
 python3 scripts/check-web-js.py
 dotnet restore Kokomi.Mac.csproj -r osx-arm64 --locked-mode --artifacts-path "$stage/dotnet" -p:SelfContained=true
+dotnet_host_flags=()
+host_flags=()
+if [[ "${KOKOMI_BUILD_HOST_TESTING:-0}" == 1 ]]; then
+    dotnet_host_flags=(-p:KokomiHostTesting=1)
+    host_flags=(-D KOKOMI_HOST_TESTING)
+fi
 dotnet publish Kokomi.Mac.csproj --no-restore -c Release -r osx-arm64 --self-contained \
-    --artifacts-path "$stage/dotnet" -p:UseSharedCompilation=false -p:DebugType=None -p:DebugSymbols=false -o "$backend"
+    --artifacts-path "$stage/dotnet" -p:UseSharedCompilation=false -p:DebugType=None -p:DebugSymbols=false \
+    ${dotnet_host_flags[@]+"${dotnet_host_flags[@]}"} -o "$backend"
 netcore_root="$(dotnet msbuild Kokomi.Mac.csproj -nologo -getProperty:NetCoreRoot)"
 python3 scripts/bundle-notices.py "$stage/dotnet/obj/Kokomi.Mac/project.assets.json" "$netcore_root" "$app/Contents/Resources"
-
-host_flags=()
-if [[ "${KOKOMI_BUILD_HOST_TESTING:-0}" == 1 ]]; then host_flags=(-D KOKOMI_HOST_TESTING); fi
 xcrun swiftc -parse-as-library -O -target arm64-apple-macos14.0 ${host_flags[@]+"${host_flags[@]}"} \
     platform/macos/{MenuBarHost,HostActivation,HostTestDriver,WebTransfers,GridFileDrag}.swift -o "$app/Contents/MacOS/KokomiMenu"
 xcrun swiftc -parse-as-library -O -target arm64-apple-macos14.0 platform/macos/DesktopBridge.swift -o "$backend/Kokomi.DesktopBridge"

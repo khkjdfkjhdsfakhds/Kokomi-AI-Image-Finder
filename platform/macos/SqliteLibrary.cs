@@ -12,7 +12,17 @@ namespace TiefseeFilterApp;
 internal static partial class Program
 {
     private static string _currentLibraryKey = "";
+    private static string _macStatsLibKey = "";
+    private static int _macStatsNtqqCount = 0;
+    private static bool _macStatsIsQqExplicit = false;
     private static int _macProjCacheGen = 0;
+#if KOKOMI_HOST_TESTING
+    private static int _testScanActivateDelayUsed = 0;
+    private static int _testQueryLruDelayUsed = 0;
+    private static long _macStatsFullRecalcCount = 0;
+    private static long _macWatchStatsFullRecalcCount = 0;
+    private static long _macStatsDeltaRecalcCount = 0;
+#endif
     private static readonly BoundedLruCache<long, ImageRecord> _macRecordLru = new(1024);
     private static readonly BoundedLruCache<(long FileId, long Mtime, long Size), (string Prompt, string PromptLower, int NegStart)> _macPayloadLru = new(128);
     private static readonly List<ImageRecord> _macTransientRecords = new();
@@ -513,13 +523,23 @@ internal static partial class Program
     }
 
     private static bool SqliteTryLoadLibrarySnapshotMac(
-        List<string> roots, List<AccountDescriptor> accounts, bool recursive, bool dedupe,
+        ScanStartSnapshot snap,
         out int resultCount, out int totalFiles, out int dedupedCount)
     {
         resultCount = 0; totalFiles = 0; dedupedCount = 0;
-        CaptureLibraryStateSnapshotMac(roots, out _, out string libId, out string curFolder, out string libKind, out var rootsCopy);
-        var normRoots = NormalizeDistinctRoots(rootsCopy);
+        if (snap == null) return false;
+        lock (_stateLock)
+        {
+            if (!MatchesActiveScanSnapshotLocked(snap)) return false;
+        }
+        var normRoots = NormalizeDistinctRoots(snap.Roots);
         if (normRoots.Count == 0) return false;
+        string libId = snap.LibId ?? "";
+        string curFolder = snap.Folder ?? "";
+        string libKind = snap.LibKind ?? "";
+        var accounts = snap.Accounts ?? new List<AccountDescriptor>();
+        bool recursive = snap.Recursive;
+        bool dedupe = snap.Dedupe;
         string libKey = ComputeLibraryKeyMac(libId, normRoots, recursive, dedupe);
         var sortedRoots = new List<string>(normRoots);
         sortedRoots.Sort(PathComparer);
@@ -560,36 +580,64 @@ internal static partial class Program
                 }
                 totalFiles = resultCount + dedupedCount;
             }
-            lock (_stateLock) { _currentLibraryKey = libKey; }
-            RefreshLibraryStatsFromSqliteLocked(db, libKey, normRoots, dedupedCount, curFolder, libKind);
+            lock (_stateLock)
+            {
+                if (!MatchesActiveScanSnapshotLocked(snap)) return false;
+                _currentLibraryKey = libKey;
+            }
+            RefreshLibraryStatsFromSqliteLocked(db, libKey, normRoots, dedupedCount, curFolder, libKind, snap);
             return true;
         }
     }
 
-    private static void SqliteRebuildAndActivateLibraryMac(
-        List<string> roots, List<AccountDescriptor> accounts, bool recursive, bool dedupe,
+    private static bool SqliteRebuildAndActivateLibraryMac(
+        ScanStartSnapshot snap,
         out int resultCount, out int dedupedCount)
     {
-        CaptureLibraryStateSnapshotMac(roots, out _, out string libId, out string curFolder, out string libKind, out var rootsCopy);
-        var normRoots = NormalizeDistinctRoots(rootsCopy);
+        resultCount = 0; dedupedCount = 0;
+        if (snap == null) return false;
+        lock (_stateLock)
+        {
+            if (!MatchesActiveScanSnapshotLocked(snap)) return false;
+        }
+        var normRoots = NormalizeDistinctRoots(snap.Roots);
+        string libId = snap.LibId ?? "";
+        string curFolder = snap.Folder ?? "";
+        string libKind = snap.LibKind ?? "";
+        var accounts = snap.Accounts ?? new List<AccountDescriptor>();
+        bool recursive = snap.Recursive;
+        bool dedupe = snap.Dedupe;
         string libKey = ComputeLibraryKeyMac(libId, normRoots, recursive, dedupe);
         lock (_cacheFileLock)
         {
             IntPtr db = EnsureCacheDbOpenedLocked();
+            lock (_stateLock)
+            {
+                if (!MatchesActiveScanSnapshotLocked(snap)) return false;
+            }
             RebuildLibraryProjectionLocked(db, libKey, normRoots, accounts, recursive, dedupe, out resultCount, out dedupedCount);
-            lock (_stateLock) { _currentLibraryKey = libKey; }
-            RefreshLibraryStatsFromSqliteLocked(db, libKey, normRoots, dedupedCount, curFolder, libKind);
+            lock (_stateLock)
+            {
+                if (!MatchesActiveScanSnapshotLocked(snap)) return false;
+                _currentLibraryKey = libKey;
+            }
+            RefreshLibraryStatsFromSqliteLocked(db, libKey, normRoots, dedupedCount, curFolder, libKind, snap);
+            return true;
         }
     }
 
     private static void RefreshLibraryStatsFromSqliteLocked(
-        IntPtr db, string libraryKey, IReadOnlyList<string> roots, int dedupedCount, string curFolder, string libKind)
+        IntPtr db, string libraryKey, IReadOnlyList<string> roots, int dedupedCount, string curFolder, string libKind,
+        ScanStartSnapshot snap = null)
     {
         var stats = NewEmptyStats();
         var qqCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         int ntqq = 0;
         int animCount = 0;
         int tomatoCount = 0;
+#if KOKOMI_HOST_TESTING
+        Interlocked.Increment(ref _macStatsFullRecalcCount);
+#endif
 
         using (var stmt = new SqliteStmtScope(db, @"
             SELECT source, is_tomato, CASE WHEN anim_kind IN ('g','w') THEN 1 ELSE 0 END, COUNT(*)
@@ -663,9 +711,10 @@ internal static partial class Program
             if (!string.IsNullOrEmpty(r.origin_tag) || !string.IsNullOrEmpty(r.md5)) ntqq++;
         }
 
-        bool isQqLib = IsQqLibraryKind(libKind)
+        bool isQqExplicit = IsQqLibraryKind(libKind)
             || (roots != null && roots.Any(IsQqLibraryFolder))
-            || IsQqLibraryFolder(curFolder)
+            || IsQqLibraryFolder(curFolder);
+        bool isQqLib = isQqExplicit
             || (stats["all"] > 0 && ntqq * 10 >= stats["all"] * 3);
 
         int unmatched = 0;
@@ -746,6 +795,11 @@ internal static partial class Program
 
         lock (_stateLock)
         {
+            if (snap != null && !MatchesActiveScanSnapshotLocked(snap)) return;
+            if (snap == null && !string.Equals(_currentLibraryKey, libraryKey, StringComparison.Ordinal)) return;
+            _macStatsLibKey = libraryKey;
+            _macStatsNtqqCount = ntqq;
+            _macStatsIsQqExplicit = isQqExplicit;
             _stats = stats;
             _qqCounts = qqCounts;
             _unmatchedAiCount = unmatched;
@@ -906,6 +960,7 @@ internal static partial class Program
 
     private static void EnsureRecordPayloadLoadedMac(ImageRecord rec)
     {
+        AssertCacheLockOrderMac();
         if (rec == null || rec.origin_tag == "drop" || rec._payloadLoaded) return;
         long fid = rec._fileId;
         var pKey = (fid, rec.mtime, rec.size);
@@ -1602,6 +1657,7 @@ internal static partial class Program
         int total = 0;
         int jumpedIndex = -1;
         List<ImageRecord> pageRecords = new();
+        int startGen = Volatile.Read(ref _macProjCacheGen);
 
         if (!impossible)
         {
@@ -1751,6 +1807,12 @@ internal static partial class Program
 
         int finalPages = Math.Max(1, (total + pageSize - 1) / pageSize);
         page = Math.Max(1, Math.Min(page, finalPages));
+#if KOKOMI_HOST_TESTING
+        if (pageRecords.Count > 0
+            && int.TryParse(Environment.GetEnvironmentVariable("KOKOMI_TEST_QUERY_LRU_ONCE_MS"), out int qDelayMs) && qDelayMs > 0
+            && Interlocked.Exchange(ref _testQueryLruDelayUsed, 1) == 0)
+            Thread.Sleep(qDelayMs);
+#endif
 
         var starSnap = GetStarKeysSnapshot();
         var starTimesSnap = ctx.NeedStarSort ? GetStarTimesSnapshot(true) : null;
@@ -1770,18 +1832,30 @@ internal static partial class Program
         }
 
         var fetchedSources = SqliteQuerySourcesForMd5sMac(pageMd5s, out int archGen, out bool srcFailed);
+        Dictionary<ImageRecord, bool> preTomatoMap = null;
+        foreach (var r in pageRecords)
+        {
+            if (r != null && r._fileId <= 0 && r.source == "none")
+            {
+                if (preTomatoMap == null) preTomatoMap = new Dictionary<ImageRecord, bool>();
+                if (!preTomatoMap.ContainsKey(r)) preTomatoMap[r] = IsTomatoRecord(r);
+            }
+        }
         var items = new List<Dictionary<string, object>>(pageRecords.Count);
-        int gen = Volatile.Read(ref _macProjCacheGen);
+        bool canCacheLru = Volatile.Read(ref _macProjCacheGen) == startGen;
         lock (_srcLock)
         {
             MergeFetchedSourcesIntoMemLocked(fetchedSources, pageMd5s, archGen, false, srcFailed);
             foreach (var r in pageRecords)
             {
                 HydrateSourceDisplayFieldsLocked(r);
-                _macRecordLru.Set(((long)gen << 32) | (uint)r.id, r);
+                if (canCacheLru && Volatile.Read(ref _macProjCacheGen) == startGen)
+                    _macRecordLru.Set(((long)startGen << 32) | (uint)r.id, r);
+                bool? preTom = (preTomatoMap != null && preTomatoMap.TryGetValue(r, out bool tk)) ? tk : (bool?)null;
                 var item = ItemJsonWithPreviewLocked(r, starSnap, acctLabels,
                     previews.TryGetValue(r.id, out var pv) ? pv.Preview : PromptPreview(r.prompt),
-                    previews.TryGetValue(r.id, out pv) ? pv.PromptLen : (r.prompt ?? "").Length);
+                    previews.TryGetValue(r.id, out pv) ? pv.PromptLen : (r.prompt ?? "").Length,
+                    preTom);
                 if (starTimesSnap != null && TryGetRecordStarTime(r, starTimesSnap, out long stMs) && stMs > 0)
                     item["starred_at"] = epoch.AddMilliseconds(stMs).ToLocalTime().ToString("yyyy-MM-dd HH:mm");
                 items.Add(item);
@@ -1804,7 +1878,7 @@ internal static partial class Program
 
     private static Dictionary<string, object> ItemJsonWithPreviewLocked(
         ImageRecord r, HashSet<string> starSnap, Dictionary<string, string> acctLabels,
-        string promptPreview, int promptLen)
+        string promptPreview, int promptLen, bool? preTomato = null)
     {
         long displayTicks = DisplayTimeOf(r);
         long safeDisplayTicks = ClampUtcTicks(displayTicks);
@@ -1830,7 +1904,7 @@ internal static partial class Program
             { "time_source", TimeSourceOf(r) },
             { "starred", IsRecordStarred(r, starSnap) }
         };
-        if (r.source == "none" && IsTomatoRecord(r)) d["tomato"] = true;
+        if (r.source == "none" && (preTomato ?? IsTomatoRecord(r))) d["tomato"] = true;
         if (IsAnimRecord(r)) d["anim"] = r.anim == 'w' ? "webp" : "gif";
         return d;
     }
@@ -1871,6 +1945,18 @@ internal static partial class Program
             else if (!string.IsNullOrEmpty(r.content_md5) && r.content_md5.Length == 32) md5s.Add(r.content_md5);
         }
         var fetchedSources = SqliteQuerySourcesForMd5sMac(md5s, out int archGen, out bool srcFailed);
+        // Resolve payload and tomato status BEFORE _srcLock so we never acquire _cacheFileLock inside _srcLock.
+        var preTomatoMap = new Dictionary<ImageRecord, bool>(slice.Count);
+        foreach (var r in slice)
+        {
+            if (r == null) continue;
+            if (r.source == "none" && !preTomatoMap.ContainsKey(r))
+            {
+                bool isLocalCached = r._fileId > 0 && ForeignLibName(r.id) == null;
+                preTomatoMap[r] = isLocalCached ? r._isTomato : (SqliteGetTomatoStateMac(r) == 1);
+            }
+            EnsureRecordPayloadLoadedMac(r);
+        }
         var items = new List<Dictionary<string, object>>(slice.Count);
         lock (_srcLock)
         {
@@ -1879,8 +1965,9 @@ internal static partial class Program
             {
                 if (r.origin_tag != "drop" && ForeignLibName(r.id) == null)
                     HydrateSourceDisplayFieldsLocked(r);
-                EnsureRecordPayloadLoadedMac(r);
-                var item = ItemJsonLocked(r, starSnap, acctLabels);
+                var item = ItemJsonCoreLocked(r, starSnap, acctLabels);
+                if (r.source == "none" && preTomatoMap.TryGetValue(r, out bool isTom) && isTom)
+                    item["tomato"] = true;
                 if (simDist.TryGetValue(r.id, out int sd))
                 {
                     item["sim"] = (int)Math.Round((64 - sd) * 100.0 / 64);
@@ -2488,6 +2575,239 @@ internal static partial class Program
             out addedCount, out upgradedCount, out removedCount, out _);
     }
 
+    private struct WatchRowSnap
+    {
+        public long RepFileId;
+        public string RepPath;
+        public long RepMtime;
+        public long RepSize;
+        public string Source;
+        public string Model;
+        public string SenderQq;
+        public string OriginTag;
+        public string QqMediaKey;
+        public string ContentMd5;
+        public int IsTomato;
+        public string AnimKind;
+        public string AccountsCsv;
+        public int MemberCount;
+        public string FaAnimKind;
+        public int FaTomatoState;
+    }
+
+    private static Dictionary<string, WatchRowSnap> ReadWatchRowSnapsLocked(
+        IntPtr db, string libKey, IEnumerable<string> logicalKeys)
+    {
+        var snaps = new Dictionary<string, WatchRowSnap>(StringComparer.Ordinal);
+        using var stmt = new SqliteStmtScope(db, @"
+            SELECT li.rep_file_id, li.rep_path, li.rep_mtime, li.rep_size,
+                   li.source, li.model, li.sender_qq, li.origin_tag,
+                   li.qq_media_key, li.content_md5, li.is_tomato, li.anim_kind,
+                   li.accounts_csv,
+                   (SELECT COUNT(*) FROM library_image_member m WHERE m.library_image_id = li.id),
+                   COALESCE(fa.anim_kind, ''),
+                   COALESCE(fa.tomato_state, -1)
+            FROM library_image li
+            LEFT JOIN file_analysis fa ON fa.file_id = li.rep_file_id AND fa.mtime = li.rep_mtime AND fa.size = li.rep_size
+            WHERE li.library_key = ?1 AND li.logical_key = ?2
+            LIMIT 1;");
+        foreach (string lk in logicalKeys)
+        {
+            if (string.IsNullOrEmpty(lk) || snaps.ContainsKey(lk)) continue;
+            SqliteNative.Reset(stmt.Stmt);
+            SqliteNative.ClearBindings(stmt.Stmt);
+            SqliteNative.BindText(stmt.Stmt, 1, libKey);
+            SqliteNative.BindText(stmt.Stmt, 2, lk);
+            if (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+            {
+                string src = SqliteNative.ColText(stmt.Stmt, 4);
+                snaps[lk] = new WatchRowSnap
+                {
+                    RepFileId = SqliteNative.ColumnInt64(stmt.Stmt, 0),
+                    RepPath = SqliteNative.ColText(stmt.Stmt, 1),
+                    RepMtime = SqliteNative.ColumnInt64(stmt.Stmt, 2),
+                    RepSize = SqliteNative.ColumnInt64(stmt.Stmt, 3),
+                    Source = string.IsNullOrEmpty(src) ? "none" : src,
+                    Model = SqliteNative.ColText(stmt.Stmt, 5),
+                    SenderQq = SqliteNative.ColText(stmt.Stmt, 6),
+                    OriginTag = SqliteNative.ColText(stmt.Stmt, 7),
+                    QqMediaKey = SqliteNative.ColText(stmt.Stmt, 8),
+                    ContentMd5 = SqliteNative.ColText(stmt.Stmt, 9),
+                    IsTomato = SqliteNative.ColumnInt(stmt.Stmt, 10),
+                    AnimKind = SqliteNative.ColText(stmt.Stmt, 11),
+                    AccountsCsv = SqliteNative.ColText(stmt.Stmt, 12),
+                    MemberCount = Math.Max(1, SqliteNative.ColumnInt(stmt.Stmt, 13)),
+                    FaAnimKind = SqliteNative.ColText(stmt.Stmt, 14),
+                    FaTomatoState = SqliteNative.ColumnInt(stmt.Stmt, 15)
+                };
+            }
+        }
+        return snaps;
+    }
+
+    private static bool TryApplyWatchIncrementalStatsLocked(
+        IntPtr db, string libKey, int dedupedCount,
+        HashSet<string> affectedLogicalKeys,
+        Dictionary<string, WatchRowSnap> beforeSnapshots,
+        Dictionary<string, WatchRowSnap> afterSnapshots)
+    {
+        if (affectedLogicalKeys == null || affectedLogicalKeys.Count > 500) return false;
+
+        Dictionary<string, int> curStats, curQq;
+        int curNtqq, curTomatoTotal, curTomatoDone, curTomatoCount, curUnmatched;
+        bool curIsQqLib, curIsQqExplicit;
+        lock (_stateLock)
+        {
+            if (!string.Equals(_macStatsLibKey, libKey, StringComparison.Ordinal)
+                || !string.Equals(_currentLibraryKey, libKey, StringComparison.Ordinal)
+                || _stats == null || _qqCounts == null)
+                return false;
+            curStats = new Dictionary<string, int>(_stats, StringComparer.Ordinal);
+            curQq = new Dictionary<string, int>(_qqCounts, StringComparer.OrdinalIgnoreCase);
+            curNtqq = _macStatsNtqqCount;
+            curIsQqLib = _isQqLibrary;
+            curIsQqExplicit = _macStatsIsQqExplicit;
+            curUnmatched = _unmatchedAiCount;
+            curTomatoTotal = _tomatoTotal;
+            curTomatoDone = _tomatoDone;
+            curTomatoCount = _tomatoCount;
+        }
+
+        int animDoneDelta = 0;
+        int animCountDelta = 0;
+        var unmatchedChecks = curIsQqLib ? new List<(WatchRowSnap Snap, int Sign)>() : null;
+        var checkMd5s = curIsQqLib ? new List<string>() : null;
+
+        void ApplyRow(WatchRowSnap row, int sign)
+        {
+            string src = string.IsNullOrEmpty(row.Source) ? "none" : row.Source;
+            curStats.TryGetValue("all", out int curAll);
+            curStats["all"] = curAll + sign;
+            curStats.TryGetValue(src, out int curSrc);
+            curStats[src] = curSrc + sign;
+
+            bool isAnim = row.AnimKind == "g" || row.AnimKind == "w";
+            bool isTom = row.IsTomato != 0;
+            if (src != "none" || isTom || isAnim)
+            {
+                curStats.TryGetValue("ai", out int curAi);
+                curStats["ai"] = curAi + sign;
+            }
+            if (src == "none" && isTom)
+            {
+                curStats.TryGetValue("tomato", out int curTomStat);
+                curStats["tomato"] = curTomStat + sign;
+                curTomatoCount += sign;
+            }
+            if (isAnim) animCountDelta += sign;
+            if (!string.IsNullOrEmpty(row.SenderQq))
+            {
+                curQq.TryGetValue(row.SenderQq, out int qc);
+                int nq = qc + sign;
+                if (nq <= 0) curQq.Remove(row.SenderQq);
+                else curQq[row.SenderQq] = nq;
+            }
+            if (!string.IsNullOrEmpty(row.OriginTag) || !string.IsNullOrEmpty(row.QqMediaKey))
+                curNtqq += sign;
+            if (!string.IsNullOrEmpty(row.FaAnimKind))
+                animDoneDelta += sign;
+            if (src == "none" && row.RepSize >= 30 * 1024
+                && !row.RepPath.EndsWith(".gif", StringComparison.OrdinalIgnoreCase))
+            {
+                curTomatoTotal += sign;
+                if (row.FaTomatoState >= 0) curTomatoDone += sign;
+            }
+            if (curIsQqLib && src != "none" && string.IsNullOrEmpty(row.SenderQq))
+            {
+                if (row.QqMediaKey.Length == 0 && row.ContentMd5.Length == 0)
+                    curUnmatched += sign;
+                else
+                {
+                    unmatchedChecks.Add((row, sign));
+                    if (row.QqMediaKey.Length == 32) checkMd5s.Add(row.QqMediaKey);
+                    else if (row.ContentMd5.Length == 32) checkMd5s.Add(row.ContentMd5);
+                }
+            }
+        }
+
+        foreach (string lk in affectedLogicalKeys)
+        {
+            if (beforeSnapshots.TryGetValue(lk, out var bef)) ApplyRow(bef, -1);
+            if (afterSnapshots.TryGetValue(lk, out var aft)) ApplyRow(aft, +1);
+        }
+
+        int newAll = curStats.TryGetValue("all", out int aVal) ? aVal : 0;
+        if (newAll < 0 || curNtqq < 0 || curTomatoTotal < 0 || curTomatoDone < 0 || curTomatoCount < 0)
+            return false;
+        foreach (int sv in curStats.Values)
+            if (sv < 0) return false;
+
+        bool newIsQqLib = curIsQqExplicit || (newAll > 0 && curNtqq * 10 >= newAll * 3);
+        if (newIsQqLib != curIsQqLib)
+            return false;
+
+        if (curIsQqLib && unmatchedChecks != null && unmatchedChecks.Count > 0)
+        {
+            if (checkMd5s.Count > 0)
+            {
+                var fetchedSources = SqliteQuerySourcesForMd5sLocked(db, checkMd5s, out int archGen, out bool srcFailed);
+                if (srcFailed) return false;
+                lock (_srcLock)
+                {
+                    MergeFetchedSourcesIntoMemLocked(fetchedSources, checkMd5s, archGen, false, srcFailed);
+                    foreach (var uc in unmatchedChecks)
+                    {
+                        var sl = GetMatchingSightingsForRecordLocked(uc.Snap.QqMediaKey, uc.Snap.ContentMd5, uc.Snap.RepSize, uc.Snap.RepPath);
+                        if (sl == null || sl.Count == 0) curUnmatched += uc.Sign;
+                    }
+                }
+            }
+            else
+            {
+                lock (_srcLock)
+                {
+                    foreach (var uc in unmatchedChecks)
+                    {
+                        var sl = GetMatchingSightingsForRecordLocked(uc.Snap.QqMediaKey, uc.Snap.ContentMd5, uc.Snap.RepSize, uc.Snap.RepPath);
+                        if (sl == null || sl.Count == 0) curUnmatched += uc.Sign;
+                    }
+                }
+            }
+        }
+        if (curUnmatched < 0) return false;
+
+        lock (_stateLock)
+        {
+            if (!string.Equals(_macStatsLibKey, libKey, StringComparison.Ordinal)
+                || !string.Equals(_currentLibraryKey, libKey, StringComparison.Ordinal))
+                return false;
+            _macStatsNtqqCount = curNtqq;
+            _stats = curStats;
+            _qqCounts = curQq;
+            _unmatchedAiCount = curUnmatched;
+            _dedupedCount = dedupedCount;
+            _animTotal = newAll;
+            if (animDoneDelta != 0)
+            {
+                int nd = Interlocked.Add(ref _animDone, animDoneDelta);
+                if (nd < 0) _animDone = 0;
+            }
+            if (animCountDelta != 0)
+            {
+                int nc = Interlocked.Add(ref _animCount, animCountDelta);
+                if (nc < 0) _animCount = 0;
+            }
+            _tomatoTotal = curTomatoTotal;
+            _tomatoDone = curTomatoDone;
+            _tomatoCount = curTomatoCount;
+        }
+        Interlocked.Increment(ref _animVersion);
+#if KOKOMI_HOST_TESTING
+        Interlocked.Increment(ref _macStatsDeltaRecalcCount);
+#endif
+        return true;
+    }
+
     private static void SqliteApplyWatcherChangesMac(
         List<CacheEntry> toUpsert, List<string> toDelete,
         IReadOnlyList<string> roots, IReadOnlyList<AccountDescriptor> accounts,
@@ -2501,13 +2821,21 @@ internal static partial class Program
         if (string.IsNullOrEmpty(libKey)) return;
 
         var affectedLogicalKeys = new HashSet<string>(StringComparer.Ordinal);
-        var beforeSnapshots = new Dictionary<string, (long RepFileId, string RepPath, long Mtime, long Size, string Source, string Model, string SenderQq, string AcctsCsv)>(StringComparer.Ordinal);
+        Dictionary<string, WatchRowSnap> beforeSnapshots = null;
 
         lock (_cacheFileLock)
         {
             IntPtr db = EnsureCacheDbOpenedLocked();
+            int srcGenBefore = Volatile.Read(ref _macSourceArchiveGen);
+            SqliteEnsureSourcesSyncedLocked(db, out _);
+            SqliteEnsureQqMapSyncedLocked(db, CollectQqMapCandidates(rootsCopy), out _, out _);
+            bool sourcesReloaded = Volatile.Read(ref _macSourceArchiveGen) != srcGenBefore;
+
             SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
             bool committed = false;
+            bool canDelta = false;
+            int dedupedCount = 0;
+            Dictionary<string, WatchRowSnap> afterSnapshots = null;
             try
             {
                 // 1) Collect affected logical keys for deletions and upserts BEFORE mutating file table
@@ -2533,31 +2861,8 @@ internal static partial class Program
                 foreach (string p in toDelete) CaptureExistingByPath(p);
                 foreach (var ce in toUpsert) CaptureExistingByPath(ce.p);
 
-                // Capture before state of affected logical keys in library_image
-                using (var bStmt = new SqliteStmtScope(db,
-                    "SELECT rep_file_id, rep_path, rep_mtime, rep_size, source, model, sender_qq, accounts_csv FROM library_image WHERE library_key = ?1 AND logical_key = ?2 LIMIT 1;"))
-                {
-                    foreach (string lk in affectedLogicalKeys)
-                    {
-                        SqliteNative.Reset(bStmt.Stmt);
-                        SqliteNative.ClearBindings(bStmt.Stmt);
-                        SqliteNative.BindText(bStmt.Stmt, 1, libKey);
-                        SqliteNative.BindText(bStmt.Stmt, 2, lk);
-                        if (SqliteNative.Step(bStmt.Stmt) == SqliteNative.Row)
-                        {
-                            beforeSnapshots[lk] = (
-                                SqliteNative.ColumnInt64(bStmt.Stmt, 0),
-                                SqliteNative.ColText(bStmt.Stmt, 1),
-                                SqliteNative.ColumnInt64(bStmt.Stmt, 2),
-                                SqliteNative.ColumnInt64(bStmt.Stmt, 3),
-                                SqliteNative.ColText(bStmt.Stmt, 4),
-                                SqliteNative.ColText(bStmt.Stmt, 5),
-                                SqliteNative.ColText(bStmt.Stmt, 6),
-                                SqliteNative.ColText(bStmt.Stmt, 7)
-                            );
-                        }
-                    }
-                }
+                // Capture lightweight before state ONLY for affectedLogicalKeys
+                beforeSnapshots = ReadWatchRowSnapsLocked(db, libKey, affectedLogicalKeys);
 
                 // 2) Delete removed files
                 if (toDelete.Count > 0)
@@ -2601,44 +2906,42 @@ internal static partial class Program
                 // 4) Reproject affected logical keys (preserving library_image.id!)
                 ReprojectLogicalKeysLocked(db, libKey, rootsCopy, accounts, recursive, dedupe, affectedLogicalKeys);
 
-                // 5) Compute added/upgraded/removed counts by comparing before/after snapshots
-                using (var aStmt = new SqliteStmtScope(db,
-                    "SELECT rep_file_id, rep_path, rep_mtime, rep_size, source, model, sender_qq, accounts_csv FROM library_image WHERE library_key = ?1 AND logical_key = ?2 LIMIT 1;"))
+                // 5) Compute added/upgraded/removed counts + O(|affectedLogicalKeys|) deduped delta
+                afterSnapshots = ReadWatchRowSnapsLocked(db, libKey, affectedLogicalKeys);
+                int dedupedDelta = 0;
+                foreach (string lk in affectedLogicalKeys)
                 {
-                    foreach (string lk in affectedLogicalKeys)
+                    bool had = beforeSnapshots.TryGetValue(lk, out var bef);
+                    bool hasNow = afterSnapshots.TryGetValue(lk, out var aft);
+                    if (!had && hasNow) addedCount++;
+                    else if (had && !hasNow) removedCount++;
+                    else if (had && hasNow)
                     {
-                        bool had = beforeSnapshots.TryGetValue(lk, out var bef);
-                        SqliteNative.Reset(aStmt.Stmt);
-                        SqliteNative.ClearBindings(aStmt.Stmt);
-                        SqliteNative.BindText(aStmt.Stmt, 1, libKey);
-                        SqliteNative.BindText(aStmt.Stmt, 2, lk);
-                        bool hasNow = SqliteNative.Step(aStmt.Stmt) == SqliteNative.Row;
-                        if (!had && hasNow) addedCount++;
-                        else if (had && !hasNow) removedCount++;
-                        else if (had && hasNow)
+                        if (bef.RepFileId != aft.RepFileId || !string.Equals(bef.RepPath, aft.RepPath, PathComparison) ||
+                            bef.RepMtime != aft.RepMtime || bef.RepSize != aft.RepSize || bef.Source != aft.Source ||
+                            bef.Model != aft.Model || bef.SenderQq != aft.SenderQq || bef.AccountsCsv != aft.AccountsCsv)
                         {
-                            long rFid = SqliteNative.ColumnInt64(aStmt.Stmt, 0);
-                            string rPath = SqliteNative.ColText(aStmt.Stmt, 1);
-                            long rMtime = SqliteNative.ColumnInt64(aStmt.Stmt, 2);
-                            long rSize = SqliteNative.ColumnInt64(aStmt.Stmt, 3);
-                            string rSrc = SqliteNative.ColText(aStmt.Stmt, 4);
-                            string rMdl = SqliteNative.ColText(aStmt.Stmt, 5);
-                            string rSqq = SqliteNative.ColText(aStmt.Stmt, 6);
-                            string rAccts = SqliteNative.ColText(aStmt.Stmt, 7);
-                            if (bef.RepFileId != rFid || !string.Equals(bef.RepPath, rPath, PathComparison) ||
-                                bef.Mtime != rMtime || bef.Size != rSize || bef.Source != rSrc ||
-                                bef.Model != rMdl || bef.SenderQq != rSqq || bef.AcctsCsv != rAccts)
-                            {
-                                upgradedCount++;
-                            }
+                            upgradedCount++;
                         }
                     }
+                    dedupedDelta += (hasNow ? (aft.MemberCount - 1) : 0) - (had ? (bef.MemberCount - 1) : 0);
                 }
 
-                // Recompute deduped count
-                int totalFileCount = 0, totalLogicalCount = 0;
-                if (dedupe)
+                bool statsInited;
+                lock (_stateLock) { statsInited = string.Equals(_macStatsLibKey, libKey, StringComparison.Ordinal) && _stats != null && _qqCounts != null; }
+                canDelta = !sourcesReloaded && statsInited && affectedLogicalKeys.Count <= 500;
+                if (!dedupe)
                 {
+                    dedupedCount = 0;
+                }
+                else if (canDelta && int.TryParse(GetMetaTextLocked(db, "proj_deduped:" + libKey), NumberStyles.Integer, CultureInfo.InvariantCulture, out int prevProjDeduped))
+                {
+                    dedupedCount = Math.Max(0, prevProjDeduped + dedupedDelta);
+                }
+                else
+                {
+                    canDelta = false;
+                    int totalFileCount = 0, totalLogicalCount = 0;
                     using (var c1 = new SqliteStmtScope(db, "SELECT COUNT(*) FROM library_image WHERE library_key = ?1;"))
                     {
                         SqliteNative.BindText(c1.Stmt, 1, libKey);
@@ -2649,8 +2952,9 @@ internal static partial class Program
                         SqliteNative.BindText(c2.Stmt, 1, libKey);
                         if (SqliteNative.Step(c2.Stmt) == SqliteNative.Row) totalFileCount = SqliteNative.ColumnInt(c2.Stmt, 0);
                     }
+                    dedupedCount = Math.Max(0, totalFileCount - totalLogicalCount);
                 }
-                int dedupedCount = dedupe ? Math.Max(0, totalFileCount - totalLogicalCount) : 0;
+
                 SetMetaTextLocked(db, "proj_deduped:" + libKey, dedupedCount.ToString(CultureInfo.InvariantCulture));
                 BumpMetaCounterLocked(db, "proj_file_ver");
                 SetMetaTextLocked(db, "proj_file_ver:" + libKey, GetMetaTextLocked(db, "proj_file_ver"));
@@ -2658,7 +2962,16 @@ internal static partial class Program
                 SqliteNative.ExecOrThrow(db, "COMMIT;");
                 committed = true;
                 InvalidateMacRecordCache();
-                RefreshLibraryStatsFromSqliteLocked(db, libKey, rootsCopy, dedupedCount, curFolder, libKind);
+                if (affectedLogicalKeys.Count > 0)
+                {
+                    if (!canDelta || !TryApplyWatchIncrementalStatsLocked(db, libKey, dedupedCount, affectedLogicalKeys, beforeSnapshots, afterSnapshots))
+                    {
+#if KOKOMI_HOST_TESTING
+                        Interlocked.Increment(ref _macWatchStatsFullRecalcCount);
+#endif
+                        RefreshLibraryStatsFromSqliteLocked(db, libKey, rootsCopy, dedupedCount, curFolder, libKind);
+                    }
+                }
             }
             finally
             {
@@ -2684,6 +2997,8 @@ internal static partial class Program
         lock (_cacheFileLock)
         {
             IntPtr db = EnsureCacheDbOpenedLocked();
+            SqliteEnsureSourcesSyncedLocked(db, out _);
+            SqliteEnsureQqMapSyncedLocked(db, CollectQqMapCandidates(roots), out _, out _);
             SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
             bool committed = false;
             try

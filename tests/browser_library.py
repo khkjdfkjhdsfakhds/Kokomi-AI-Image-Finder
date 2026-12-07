@@ -460,6 +460,93 @@ def test_t9_timeline_ui(binary):
             )
 
 
+    print("PASS Item 17a/18 browser test staged") if False else None
+
+
+def test_t10_item17_18(binary):
+    if os.environ.get("KOKOMI_SKIP_BROWSER") == "1":
+        print("SKIP Item 17a/18 browser test (no local Chromium executable)")
+        return
+    with tempfile.TemporaryDirectory(prefix="kokomi-t10-i1718-") as temp:
+        home = Path(temp).resolve()
+        qq_base = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ"
+        pic_a = qq_base / "nt_qq_i1718a/nt_data/Pic"
+        pic_b = qq_base / "nt_qq_i1718b/nt_data/Pic"
+        (pic_a / "2026-06/Ori").mkdir(parents=True)
+        (pic_b / "2026-06/Ori").mkdir(parents=True)
+
+        m_target = "a1111111111111111111111111111701"
+        m_drill = "bbbbbbbbbbbbbbbbbbbbbbbbbbbb1702"
+        img_target = pic_a / "2026-06/Ori" / f"{m_target}.png"
+        img_drill = pic_a / "2026-06/Ori" / f"{m_drill}.png"
+        png(img_target, {})
+        png(img_drill, {"Software": "NovelAI", "Description": "drill target prompt"})
+        for i in range(30):
+            png(pic_a / "2026-06/Ori" / f"cccccccccccccccccccccccccc{i:06d}.png", {"Software": "NovelAI", "Description": f"filler {i}"})
+
+        img_b = pic_b / "2026-06/Ori" / "dddddddddddddddddddddddddddd1703.png"
+        png(img_b, {"Software": "NovelAI", "Description": "beta_saved_filter sky"})
+
+        staged_dir = home / "staged"
+        staged_dir.mkdir()
+        replacement_src = staged_dir / "replacement_nai.png"
+        png(replacement_src, {
+            "Software": "NovelAI",
+            "Source": "nai-diffusion-4-5-full",
+            "Description": "blue_sky, solo, master_piece, " + ", ".join(["tag"] * 30),
+        })
+
+        exports = home / "exports"
+        exports.mkdir()
+        qce_staged = staged_dir / "late_sync.json"
+        qce_staged.write_text(json.dumps({
+            "chatInfo": {"type": "group", "peerUid": "910888", "name": "SyncGroup88"},
+            "messages": [
+                {
+                    "id": "m-17a-1", "timestamp": 1790000000,
+                    "sender": {"uin": "910088", "nickname": "SyncSender88"},
+                    "content": {"elements": [{"type": "image", "data": {"md5": m_target, "filename": f"{m_target}.png"}}]},
+                },
+                {
+                    "id": "m-17a-2", "timestamp": 1790000010,
+                    "sender": {"uin": "910099", "nickname": "DrillSender99"},
+                    "content": {"elements": [{"type": "image", "data": {"md5": m_drill, "filename": f"{m_drill}.png"}}]},
+                },
+            ],
+        }), encoding="utf-8")
+
+        data = home / "state"
+        data.mkdir()
+        (data / "tiefsee_filter_config.json").write_text(json.dumps({
+            "auto_check_update": False, "auto_sync_qce": False, "qce_export_dir": str(exports),
+            "ai_only": False, "last_folder": str(pic_a), "last_library_kind": "qq_single", "last_recursive": True,
+        }), encoding="utf-8")
+
+        with backend(binary, home, data) as (_, url, _):
+            import time
+            # Sync drill sender initially, keep m_target's sender out until test mutates
+            init_drill = exports / "init_drill.json"
+            init_drill.write_text(json.dumps({
+                "chatInfo": {"type": "group", "peerUid": "910888", "name": "SyncGroup88"},
+                "messages": [{
+                    "id": "m-init-drill", "timestamp": 1700000010,
+                    "sender": {"uin": "910099", "nickname": "DrillSender99"},
+                    "content": {"elements": [{"type": "image", "data": {"md5": m_drill, "filename": f"{m_drill}.png"}}]},
+                }],
+            }), encoding="utf-8")
+            old_ts = time.time() - 10
+            os.utime(init_drill, (old_ts, old_ts))
+            assert request(url, "/api/sync_qce_now", {}).get("files") == 1
+            init_drill.unlink()
+            wait_for(lambda: (st := request(url, "/api/scan_status")) and st.get("folder") and not st["scanning"])
+            subprocess.run(
+                ["node", str(Path(__file__).with_name("library-browser.mjs")),
+                 url, str(home), "--t10-item17-18", str(pic_a), str(pic_b),
+                 str(img_target), str(replacement_src), f"{qce_staged}|{exports}"],
+                timeout=90, check=True,
+            )
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     if sys.argv[2:] == ["--qq-privacy"]:
@@ -476,6 +563,8 @@ if __name__ == "__main__":
         test_t5_live_appear_during_reconcile(binary)
     elif sys.argv[2:] == ["--t9-timeline-ui"]:
         test_t9_timeline_ui(binary)
+    elif sys.argv[2:] == ["--t10-item17-18"]:
+        test_t10_item17_18(binary)
     else:
         if os.environ.get("KOKOMI_SKIP_BROWSER") != "1":
             test_qq_privacy(binary)
@@ -486,4 +575,5 @@ if __name__ == "__main__":
             test_t4_multi_qq_ui(binary)
             test_t5_live_appear_during_reconcile(binary)
             test_t9_timeline_ui(binary)
+            test_t10_item17_18(binary)
         test(binary)

@@ -508,6 +508,7 @@ namespace TiefseeFilterApp
         private static string ResolveSafeQceBaseDir()
         {
 #if MACOS
+            if (NativeMethods.IsSymlinkPath(DefaultQceBaseDir)) return "";
             return LocalMacQcePath(DefaultQceBaseDir);
 #else
             return Directory.Exists(DefaultQceBaseDir) ? DefaultQceBaseDir : "";
@@ -572,14 +573,22 @@ namespace TiefseeFilterApp
                 long dummyJsonlBytes; bool dummyJsonlWarn;
                 InspectQceStorage(out dummyJsonlBytes, out dummyJsonlWarn, out resFiles, out resBytes, out resWarn);
 
+#if MACOS
+                if (NativeMethods.IsSymlinkPath(DefaultQceBaseDir))
+                    return new Dictionary<string, object> { { "error", "QCE 数据目录为符号链接，已拒绝清理。" } };
+#endif
                 string baseDir = ResolveSafeQceBaseDir();
                 if (string.IsNullOrEmpty(baseDir) || !Directory.Exists(baseDir))
                     return new Dictionary<string, object> { { "ok", true }, { "trimmed", false }, { "before_bytes", 0L }, { "after_bytes", 0L }, { "resources_dir_files", resFiles }, { "resources_dir_bytes", resBytes }, { "msg", "未找到 QCE 数据目录，无需清理。" } };
                 string jsonlPath = Path.Combine(baseDir, "resources.jsonl");
 #if MACOS
+                if (NativeMethods.IsSymlinkPath(jsonlPath))
+                    return new Dictionary<string, object> { { "error", "resources.jsonl 为符号链接，已拒绝清理。" } };
                 string verifiedJsonl = LocalMacQcePath(jsonlPath);
                 if (string.IsNullOrEmpty(verifiedJsonl) || !File.Exists(verifiedJsonl))
                     return new Dictionary<string, object> { { "ok", true }, { "trimmed", false }, { "before_bytes", 0L }, { "after_bytes", 0L }, { "resources_dir_files", resFiles }, { "resources_dir_bytes", resBytes }, { "msg", "resources.jsonl 不存在，无需清理。" } };
+                if (NativeMethods.IsSymlinkPath(verifiedJsonl) || !string.Equals(verifiedJsonl, jsonlPath, PathComparison))
+                    return new Dictionary<string, object> { { "error", "resources.jsonl 为符号链接，已拒绝清理。" } };
                 jsonlPath = verifiedJsonl;
 #else
                 if (!File.Exists(jsonlPath))
@@ -609,7 +618,11 @@ namespace TiefseeFilterApp
                     {
                         if (keepBytes > 0)
                         {
+#if MACOS
+                            using (var inFs = NativeMethods.OpenReadNoFollow(jsonlPath))
+#else
                             using (var inFs = new FileStream(jsonlPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+#endif
                             {
                                 long startPos = Math.Max(0, beforeBytes - keepBytes);
                                 inFs.Seek(startPos, SeekOrigin.Begin);
@@ -626,6 +639,10 @@ namespace TiefseeFilterApp
                         }
                         outFs.Flush(true);
                     }
+#if MACOS
+                    if (NativeMethods.IsSymlinkPath(jsonlPath))
+                        throw new IOException("resources.jsonl 在写入前变成了符号链接");
+#endif
                     ReplaceFileAtomic(tmp, jsonlPath, false);
                 }
                 catch (Exception ex)
@@ -822,11 +839,12 @@ namespace TiefseeFilterApp
             return LookupFriendCheckpoint(stateAll, "", peerKey);
         }
 
-        private static void ClaimUnclaimedAndMergeAliases(QceExportStateData stateAll, string selfUin, ICollection<string> liveGroupCodes, List<QceFriendInfo> liveFriends)
+        private static QceExportStateData ClaimUnclaimedAndMergeAliases(string selfUin, ICollection<string> liveGroupCodes, List<QceFriendInfo> liveFriends)
         {
-            if (stateAll == null || string.IsNullOrEmpty(selfUin)) return;
             lock (_qceStateLock)
             {
+                var stateAll = LoadQceExportStateAll();
+                if (string.IsNullOrEmpty(selfUin)) return stateAll;
                 bool changed = false;
                 if (liveGroupCodes != null && liveGroupCodes.Count > 0 && stateAll.Unclaimed.Groups.Count > 0)
                 {
@@ -899,6 +917,7 @@ namespace TiefseeFilterApp
                     }
                 }
                 if (changed) SaveQceExportStateLocked(stateAll);
+                return stateAll;
             }
         }
 
@@ -1070,7 +1089,7 @@ namespace TiefseeFilterApp
                 }
             }
             if (apiUp && !string.IsNullOrEmpty(effectiveSelfUin))
-                ClaimUnclaimedAndMergeAliases(stateAll, effectiveSelfUin, groupsFetched ? (ICollection<string>)byCode.Keys : null, friendsFetched ? friendsList : null);
+                stateAll = ClaimUnclaimedAndMergeAliases(effectiveSelfUin, groupsFetched ? (ICollection<string>)byCode.Keys : null, friendsFetched ? friendsList : null);
 
             bool fromLegacyTopLevel;
             var acctCfg = GetEffectiveQceAccountConfig(effectiveSelfUin, stateAll, hadUnclaimedWithoutOwner, out fromLegacyTopLevel);
@@ -1105,7 +1124,7 @@ namespace TiefseeFilterApp
             {
                 { "api_up", apiUp }, { "api_error", apiError }, { "groups", list },
                 { "include_friends", acctCfg.include_friends }, { "new_group_days", acctCfg.new_group_days },
-                { "quick_login_uin", acctCfg.quick_login_uin ?? "" }, { "self_uin", effectiveSelfUin }
+                { "quick_login_uin", acctCfg.quick_login_uin ?? "" }, { "self_uin", effectiveSelfUin }, { "account_uin", effectiveSelfUin }
             };
             if (fetchFriends)
             {
@@ -1175,6 +1194,14 @@ namespace TiefseeFilterApp
             }
             bool dummyOnline; string liveSelfUin, dummyNick;
             bool apiUp = TryProbeQceAccount(1500, out dummyOnline, out liveSelfUin, out dummyNick);
+            if (apiUp && !string.IsNullOrEmpty(liveSelfUin) && !string.IsNullOrEmpty(cleanExplicit) &&
+                !string.Equals(cleanExplicit, liveSelfUin, StringComparison.OrdinalIgnoreCase))
+            {
+                return new Dictionary<string, object>
+                {
+                    { "error", "当前 QCE 登录账号已切换（弹窗打开时为 " + cleanExplicit + "，当前为 " + liveSelfUin + "），请刷新群/好友列表后再保存。" }
+                };
+            }
             var stateAll = LoadQceExportStateAll();
             string effectiveSelfUin = ResolveEffectiveSelfUin(apiUp, liveSelfUin, cleanExplicit, stateAll);
 
@@ -1259,7 +1286,7 @@ namespace TiefseeFilterApp
         }
 
         // ---------- 一键更新：（必要时启动 QCE）→ 按群/好友分块导出新消息 → 即时同步 →（可选）关闭 ----------
-        private static Dictionary<string, object> StartQceUpdate(bool closeQq, bool keepQq, List<string> groups, List<string> friends = null, string mode = "", string explicitAccountUin = "", string quickLoginUin = "")
+        private static Dictionary<string, object> StartQceUpdate(bool closeQq, bool keepQq, List<string> groups, List<string> friends = null, string mode = "", string explicitAccountUin = "", string quickLoginUin = "", string expectedAccountUin = "")
         {
             lock (_qceJobLock)
             {
@@ -1284,7 +1311,22 @@ namespace TiefseeFilterApp
             bool apiUp = TryProbeQceAccount(1500, out dummyOnline, out liveSelfUin, out dummyNick);
             var stateAll = LoadQceExportStateAll();
             string cleanExplicit = PureQqRe.IsMatch((explicitAccountUin ?? "").Trim()) ? explicitAccountUin.Trim() : "";
+            string cleanExpected = PureQqRe.IsMatch((expectedAccountUin ?? "").Trim()) ? expectedAccountUin.Trim() : "";
+            if (apiUp && !string.IsNullOrEmpty(liveSelfUin) && !string.IsNullOrEmpty(cleanExplicit) &&
+                !string.Equals(cleanExplicit, liveSelfUin, StringComparison.OrdinalIgnoreCase))
+            {
+                return new Dictionary<string, object>
+                {
+                    { "error", "当前 QCE 登录账号已切换（请求针对 " + cleanExplicit + "，当前为 " + liveSelfUin + "），请刷新后再开始更新。" }
+                };
+            }
             string effectiveSelfUin = ResolveEffectiveSelfUin(apiUp, liveSelfUin, cleanExplicit, stateAll);
+            if (!string.IsNullOrEmpty(cleanExpected))
+            {
+                string observedUin = apiUp && !string.IsNullOrEmpty(liveSelfUin) ? liveSelfUin : effectiveSelfUin;
+                if (!string.IsNullOrEmpty(observedUin) && !string.Equals(cleanExpected, observedUin, StringComparison.OrdinalIgnoreCase))
+                    return new Dictionary<string, object> { { "error", "当前 QCE 登录账号已切换（请求针对 " + cleanExpected + "，当前为 " + observedUin + "），请刷新后再开始更新。" } };
+            }
             var acctCfg = GetEffectiveQceAccountConfig(effectiveSelfUin, stateAll);
 
             bool hasExplicit = (groups != null && groups.Count > 0) || (friends != null && friends.Count > 0);
@@ -1342,7 +1384,7 @@ namespace TiefseeFilterApp
                 _qceJob = job;
             }
             string resolvedQuickLogin = PureQqRe.IsMatch((quickLoginUin ?? "").Trim()) ? quickLoginUin.Trim() : (acctCfg.quick_login_uin ?? "");
-            var th = new Thread(() => RunQceUpdate(job, info, !apiUp, closeQq, keepQq, targets, isBackfill, semiAuto, hasExplicit, resolvedQuickLogin, isRecleanse)) { IsBackground = true, Name = "QceUpdate" };
+            var th = new Thread(() => RunQceUpdate(job, info, !apiUp, closeQq, keepQq, targets, isBackfill, semiAuto, hasExplicit, resolvedQuickLogin, isRecleanse, cleanExpected)) { IsBackground = true, Name = "QceUpdate" };
             th.Start();
             return new Dictionary<string, object> { { "ok", true }, { "groups", targets.Count }, { "starting", !apiUp } };
         }
@@ -1364,7 +1406,7 @@ namespace TiefseeFilterApp
             }
         }
 
-        private static void RunQceUpdate(QceJob job, QceInfo info, bool needStart, bool closeQq, bool keepQq, List<QceTarget> targets, bool isBackfill, bool semiAuto, bool hasExplicit = false, string quickLoginUin = "", bool isRecleanse = false)
+        private static void RunQceUpdate(QceJob job, QceInfo info, bool needStart, bool closeQq, bool keepQq, List<QceTarget> targets, bool isBackfill, bool semiAuto, bool hasExplicit = false, string quickLoginUin = "", bool isRecleanse = false, string expectedAccountUin = "")
         {
             var sw = Stopwatch.StartNew();
             try
@@ -1452,6 +1494,9 @@ namespace TiefseeFilterApp
 
                 bool activeOnline; string activeSelfUin, activeNick;
                 TryProbeQceAccount(1500, out activeOnline, out activeSelfUin, out activeNick);
+                if (!string.IsNullOrEmpty(expectedAccountUin) && !string.IsNullOrEmpty(activeSelfUin) &&
+                    !string.Equals(expectedAccountUin, activeSelfUin, StringComparison.OrdinalIgnoreCase))
+                    throw new Exception("QCE 当前登录账号已切换为 " + activeSelfUin + "（与预期账号 " + expectedAccountUin + " 不符），已中止。");
                 var state = LoadQceExportStateAll();
                 bool fromLegacyTopLevel;
                 var activeCfg = GetEffectiveQceAccountConfig(activeSelfUin, state, false, out fromLegacyTopLevel);
@@ -1474,7 +1519,7 @@ namespace TiefseeFilterApp
                 }
 
                 if (!string.IsNullOrEmpty(activeSelfUin))
-                    ClaimUnclaimedAndMergeAliases(state, activeSelfUin, qceGroups.Count > 0 ? (ICollection<string>)qceGroups.Keys : null, qceFriends.Count > 0 ? qceFriends : null);
+                    state = ClaimUnclaimedAndMergeAliases(activeSelfUin, qceGroups.Count > 0 ? (ICollection<string>)qceGroups.Keys : null, qceFriends.Count > 0 ? qceFriends : null);
 
                 if (!hasExplicit && !string.IsNullOrEmpty(activeSelfUin) && (needStart || (fromLegacyTopLevel && qceGroups.Count > 0)))
                 {
@@ -1514,6 +1559,13 @@ namespace TiefseeFilterApp
                 foreach (var target in targets)
                 {
                     if (job.Cancel) break;
+                    string switchedTargetUin;
+                    if (!VerifyQceActiveAccountUnchanged(activeSelfUin, out switchedTargetUin))
+                    {
+                        var swRes = new Dictionary<string, object> { { "code", target.ConfigKey }, { "name", target.DisplayName }, { "status", "failed" }, { "error", "导出过程中 QCE 登录账号已切换为 " + switchedTargetUin + "，已中止" } };
+                        lock (_qceJobLock) { job.Failed++; job.Results.Add(swRes); }
+                        break;
+                    }
                     if (!target.IsFriend)
                     {
                         if (qceGroups.ContainsKey(target.ConfigKey)) target.Name = qceGroups[target.ConfigKey];
@@ -1549,7 +1601,7 @@ namespace TiefseeFilterApp
                     var result = new Dictionary<string, object> { { "code", target.ConfigKey }, { "name", target.DisplayName } };
                     if (!target.IsFriend && qceGroups.Count > 0 && !qceGroups.ContainsKey(target.ConfigKey))
                     {
-                        result["status"] = "skipped"; result["error"] = "QQ 群列表里没有这个群（可能已退群）";
+                        result["status"] = "unavailable"; result["error"] = "QQ 群列表里没有这个群（可能已退群）";
                         lock (_qceJobLock) { job.Failed++; job.Results.Add(result); }
                         continue;
                     }
@@ -1558,7 +1610,7 @@ namespace TiefseeFilterApp
                         !string.Equals(fi.Uid, target.ConfigKey, StringComparison.OrdinalIgnoreCase) &&
                         !string.Equals(fi.Key, target.ConfigKey, StringComparison.OrdinalIgnoreCase)))
                     {
-                        result["status"] = "skipped"; result["error"] = "好友列表里没有这个好友";
+                        result["status"] = "unavailable"; result["error"] = "好友列表里没有这个好友";
                         lock (_qceJobLock) { job.Failed++; job.Results.Add(result); }
                         continue;
                     }
@@ -1694,6 +1746,7 @@ namespace TiefseeFilterApp
             public int ChunksSucceeded;
             public string LastFile = "";
             public bool HitNoMoreFloor;
+            public bool HitWindowNoMore;
             public bool HadFailure;
             public bool BridgeCommitted;
             public string Transport = "";
@@ -1847,6 +1900,19 @@ namespace TiefseeFilterApp
                     return false;
                 }
 
+                staging.IsFullRange = rcp.HitNoMoreFloor && !rcp.HasPendingGap;
+                if (!staging.IsFullRange)
+                    staging.RangeStart = rcp.EarliestDone > 0 ? rcp.EarliestDone : staging.RangeEnd;
+
+                string switchedBeforeRecleanse;
+                if (!VerifyQceActiveAccountUnchanged(activeSelfUin, out switchedBeforeRecleanse))
+                {
+                    result["status"] = "failed";
+                    result["error"] = "重洗提交前 QCE 登录账号已切换为 " + switchedBeforeRecleanse + "，已中止";
+                    lock (_qceJobLock) { job.Failed++; job.Messages += rcp.SessionMsgs; job.Results.Add(result); }
+                    return false;
+                }
+
                 int replacedRows, canonicalRows, unmappedLegacyRows, changedRows;
                 if (!CommitRecleansePeerTransaction(staging, activeSelfUin, out replacedRows, out canonicalRows, out unmappedLegacyRows, out changedRows))
                 {
@@ -1903,9 +1969,7 @@ namespace TiefseeFilterApp
             bool willMarkComplete = false;
             if (isBackfill)
             {
-                long anchor = Math.Max(prevLatest, cp.PendingTailEnd);
-                if (anchor <= 0) anchor = now;
-                long desiredFloor = (prevLatest == 0 && newGroupDays > 0) ? Math.Max(0, anchor - newGroupDays * 86400L) : 0;
+                long desiredFloor = 0;
                 result["range_from"] = formatRangeFrom(desiredFloor);
                 if (prevLatest == 0)
                 {
@@ -2024,10 +2088,12 @@ namespace TiefseeFilterApp
                 return cp.BridgeCommitted;
             }
 
-            if (cp.HitNoMoreFloor)
+            if (cp.HitNoMoreFloor || cp.HitWindowNoMore)
             {
                 result["status"] = "skipped";
-                result["error"] = prevLatest > 0 ? "该会话近期无新消息" : "该群近期无消息或建群时间较短（QCE 返回 no any more msg）";
+                result["error"] = (cp.HitNoMoreFloor && prevLatest == 0)
+                    ? "该群近期无消息或建群时间较短（QCE 返回 no any more msg）"
+                    : "该会话近期无新消息";
                 lock (_qceJobLock) job.Results.Add(result);
                 return cp.BridgeCommitted;
             }
@@ -2055,7 +2121,7 @@ namespace TiefseeFilterApp
             }
             if (cp.HadFailure || job.Cancel) return false;
             if (!string.IsNullOrEmpty(fallbackReason))
-                LogWarn("QCE 桥接不可用，自动降级为标准 HTTP 导出（" + target.DisplayName + "）：" + fallbackReason);
+                LogWarn("QCE 桥接不可用，自动降级为标准 HTTP 导出：" + fallbackReason);
             curEnd = Math.Min(rangeEnd, resumeFallbackEnd);
             if (curEnd <= rangeStart) return true;
 #endif
@@ -2066,6 +2132,13 @@ namespace TiefseeFilterApp
             while (curEnd > rangeStart && !job.Cancel)
             {
                 if (rangeStart == 0 && curEnd <= MinHistoryEpoch) { cp.HitNoMoreFloor = true; break; }
+                string switchedPreChunk;
+                if (!VerifyQceActiveAccountUnchanged(cp.SelfUin, out switchedPreChunk))
+                {
+                    cp.HadFailure = true;
+                    cp.FatalErr = "导出过程中 QCE 登录账号已切换为 " + switchedPreChunk + "，已中止";
+                    return false;
+                }
                 long span = rangeStart > 0 ? Math.Min(maxSpan, curEnd - rangeStart) : maxSpan;
                 long chunkStart = Math.Max(rangeStart, curEnd - span);
 
@@ -2121,6 +2194,13 @@ namespace TiefseeFilterApp
                             Thread.Sleep(_devMode ? 50 : 3000);
                             if (job.Cancel) break;
                         }
+                        string switchedSubUin;
+                        if (!VerifyQceActiveAccountUnchanged(cp.SelfUin, out switchedSubUin))
+                        {
+                            cp.HadFailure = true;
+                            cp.FatalErr = "导出过程中 QCE 登录账号已切换为 " + switchedSubUin + "，已中止";
+                            return false;
+                        }
                         long subStart = Math.Max(rangeStart, curEnd - subSpan);
                         status = RunSingleQceExport(job, target, outDir, subStart, curEnd, out msgCount, out fileName, out filePath, out taskErr);
                         if ((status == "failed" || status == "error") && !job.Cancel && IsQceRetryLimitError(taskErr))
@@ -2168,7 +2248,12 @@ namespace TiefseeFilterApp
                         }
                         continue;
                     }
-                    if (IsQceNoMoreMsgError(taskErr) && !outerWasRetryLimit) { cp.HitNoMoreFloor = true; break; }
+                    if (IsQceNoMoreMsgError(taskErr) && !outerWasRetryLimit)
+                    {
+                        if (rangeStart == 0) cp.HitNoMoreFloor = true;
+                        else cp.HitWindowNoMore = true;
+                        break;
+                    }
                     cp.HadFailure = true;
                     string failMsg = status == "timeout" ? "等待超过 60 分钟" : (taskErr.Length > 0 ? taskErr : "QCE 任务状态：" + status);
                     if (outerWasRetryLimit && IsQceNoMoreMsgError(taskErr) && !string.IsNullOrEmpty(outerRetryErr))
@@ -2184,15 +2269,33 @@ namespace TiefseeFilterApp
             return !cp.HadFailure && !job.Cancel && curEnd <= rangeStart;
         }
 
+        private static bool VerifyQceActiveAccountUnchanged(string expectedSelfUin, out string actualSelfUin)
+        {
+            actualSelfUin = "";
+            if (string.IsNullOrEmpty(expectedSelfUin)) return true;
+            bool dummyOnline; string dummyNick;
+            if (!TryProbeQceAccount(1500, out dummyOnline, out actualSelfUin, out dummyNick)) return true;
+            if (string.IsNullOrEmpty(actualSelfUin)) return true;
+            return string.Equals(expectedSelfUin, actualSelfUin, StringComparison.OrdinalIgnoreCase);
+        }
+
         private static bool CommitChunkCompletion(string outDir, QceExportStateData state, QceTarget target, ChunkRunProgress cp,
             long chunkStart, long chunkEnd, int msgCount, string fileName, string filePath, RecleanseStaging recleanseStaging = null)
         {
+            string switchedUin;
+            if (!VerifyQceActiveAccountUnchanged(cp.SelfUin, out switchedUin))
+            {
+                cp.HadFailure = true;
+                cp.FatalErr = "导出提交前 QCE 登录账号已切换为 " + switchedUin + "，已中止以避免跨账号混淆";
+                return false;
+            }
             string resolved = !string.IsNullOrEmpty(filePath) ? filePath : (!string.IsNullOrEmpty(fileName) && !string.IsNullOrEmpty(outDir) ? Path.Combine(outDir, fileName) : "");
             if (!string.IsNullOrEmpty(resolved))
             {
+                bool needValidMsgs = msgCount > 0;
                 bool syncedOk = recleanseStaging != null
-                    ? StageSingleQceFileForRecleanse(resolved, recleanseStaging)
-                    : SyncSingleQceFile(resolved, true);
+                    ? StageSingleQceFileForRecleanse(resolved, recleanseStaging, needValidMsgs)
+                    : SyncSingleQceFile(resolved, true, needValidMsgs);
                 if (!syncedOk)
                 {
                     cp.HadFailure = true;

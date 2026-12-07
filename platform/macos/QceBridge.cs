@@ -732,7 +732,8 @@ internal static partial class Program
         if (string.IsNullOrEmpty(rawId) && forwarder == 0)
             rawId = "anon-" + uin.ToString(CultureInfo.InvariantCulture) + "-" + t.ToString(CultureInfo.InvariantCulture) + "-" + (++ctx.MsgSeq).ToString(CultureInfo.InvariantCulture);
         string msgId = (outerMsgId != null ? outerMsgId + "/" : "") + rawId;
-        if (forwarder == 0) ctx.Messages++;
+        RecordVisitedMsgId(ctx, rawId, msgId);
+        if (forwarder == 0) { ctx.Messages++; ctx.ValidMessages++; }
 
         string nick = GetJsonPropStr(msg, "sendNickName");
         string cardOrName = FirstNonEmpty(GetJsonPropStr(msg, "sendMemberName"), GetJsonPropStr(msg, "sendRemarkName"));
@@ -842,7 +843,7 @@ internal static partial class Program
                             }
                             else
                             {
-                                LogWarn("跳过无法展开的合并转发子消息（" + fwdErrCode + "）：" + fwdErrMsg);
+                                throw new BridgeDropException("合并转发展开失败（" + fwdErrCode + "）：" + fwdErrMsg);
                             }
                         }
                         catch (Exception ex)
@@ -850,7 +851,7 @@ internal static partial class Program
                             if (ex is BridgeDropException) throw;
                             if (ex is IOException || ex is WebException || ex is JsonException || ex is InvalidDataException)
                                 throw new BridgeDropException("合并转发展开桥接中断：" + ex.Message);
-                            LogWarn("跳过无法展开的合并转发子消息：" + ex.GetType().Name);
+                            throw new BridgeDropException("合并转发展开异常（" + ex.GetType().Name + "）：" + ex.Message);
                         }
                     }
                     continue;
@@ -1179,7 +1180,27 @@ internal static partial class Program
                 {
                     if (firstStats.MinSeq <= 0)
                     {
-                        nextAnchorMsgId = session.OldestSeenMsgId;
+                        if (!string.IsNullOrEmpty(session.OldestSeenMsgId))
+                        {
+                            bool probedOlder = TryProbeAcrossSeqGapViaMsgId(
+                                session, session.OldestSeenMsgId,
+                                out long recoveredMinSeq, out string recoveredOldestMsgId, out bool gapHitWatermark);
+                            if (job.Cancel || cp.HadFailure) return true;
+                            if (gapHitWatermark) return true;
+                            if (probedOlder && recoveredMinSeq > 0)
+                            {
+                                session.OldestSeenMsgId = recoveredOldestMsgId;
+                                nextAnchorSeq = recoveredMinSeq > 1 ? recoveredMinSeq - 1 : 1;
+                            }
+                            else
+                            {
+                                throw new BridgeDropException("群消息缺少有效的 msgSeq，触发标准 HTTP 导出校验");
+                            }
+                        }
+                        else
+                        {
+                            throw new BridgeDropException("群消息缺少有效的 msgSeq，触发标准 HTTP 导出校验");
+                        }
                     }
                     else if (firstStats.RawCount >= session.PageSize && firstStats.MinSeq > 0 &&
                              (firstStats.MaxSeq == firstStats.MinSeq || firstStats.MinSeq == 1))
@@ -1304,8 +1325,31 @@ internal static partial class Program
                     lastQueriedSeq = curAnchor;
                     if (pageStats.MinSeq <= 0)
                     {
-                        if (curAnchor <= 1) { if (rangeStart == 0) cp.HitNoMoreFloor = true; return true; }
-                        nextAnchorSeq = curAnchor - 1;
+                        if (!string.IsNullOrEmpty(session.OldestSeenMsgId))
+                        {
+                            bool probedOlder = TryProbeAcrossSeqGapViaMsgId(
+                                session, session.OldestSeenMsgId,
+                                out long recoveredMinSeq, out string recoveredOldestMsgId, out bool gapHitWatermark);
+                            if (job.Cancel || cp.HadFailure) return true;
+                            if (gapHitWatermark) return true;
+                            if (probedOlder && recoveredMinSeq > 0)
+                            {
+                                session.OldestSeenMsgId = recoveredOldestMsgId;
+                                if (recoveredMinSeq > 1)
+                                    nextAnchorSeq = recoveredMinSeq - 1;
+                                else if (curAnchor > 1)
+                                    nextAnchorSeq = 1;
+                                else
+                                {
+                                    if (rangeStart == 0) cp.HitNoMoreFloor = true;
+                                    return true;
+                                }
+                                zeroProgressIters = 0;
+                                lastQueriedSeq = curAnchor;
+                                continue;
+                            }
+                        }
+                        throw new BridgeDropException("群分页缺少有效的 msgSeq，触发标准 HTTP 导出校验");
                     }
                     else if (pageStats.RawCount >= session.PageSize && pageStats.MinSeq < curAnchor)
                     {

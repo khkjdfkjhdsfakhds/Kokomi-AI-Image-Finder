@@ -82,7 +82,7 @@ class SignedHost:
         if background:
             args.append("--no-browser")
         evidence = os.environ.get("KOKOMI_API_EVIDENCE")
-        env_args = ["--env", f"KOKOMI_API_EVIDENCE={evidence}"] if evidence else []
+        env_args = ["--env", f"KOKOMI_API_EVIDENCE={evidence}"] if evidence and "KOKOMI_API_EVIDENCE" not in (env or {}) else []
         for k, v in (env or {}).items():
             env_args.extend(["--env", f"{k}={v}"])
         launcher = subprocess.Popen(
@@ -263,24 +263,65 @@ def test(app, *, window_only=False, release=False, keyboard=False):
             first, _, _ = make_libraries(home)
             alpha = stealth(picture(), True)
             scramble_square(alpha).save(first / "混淆.png", compress_level=0)
+            data.mkdir(exist_ok=True)
+            (data / "tiefsee_filter_config.json").write_text(json.dumps({
+                "auto_check_update": False,
+                "auto_sync_qce": False,
+                "ai_only": False,
+                "last_folder": str(first),
+                "last_library_kind": "folder",
+                "last_recursive": True,
+            }), encoding="utf-8")
+            release_evidence = home / "release-routes.txt"
             board = "com.kokomi.release." + uuid.uuid4().hex
             readback = home / "read-pasteboard"
+            window_check = home / "check-window"
             subprocess.run(["swiftc", "-O", str(Path(__file__).with_name("PasteboardRead.swift")),
                             "-o", str(readback)], timeout=45, check=True)
+            subprocess.run(["swiftc", "-O", str(Path(__file__).with_name("WindowCheck.swift")),
+                            "-o", str(window_check)], timeout=45, check=True)
             try:
-                with packaged(app, home, data, plist, background=True, env={"KOKOMI_PASTEBOARD_NAME": board}) as (host, launcher):
+                release_env = {
+                    "KOKOMI_PASTEBOARD_NAME": board,
+                    "KOKOMI_API_EVIDENCE": str(release_evidence),
+                }
+                with packaged(app, home, data, plist, background=False, observe=False, env=release_env) as (host, launcher):
                     assert not (data / "host-test").exists(), "Release bundle must not compile HostTestDriver"
+                    # Verify real Quartz NSWindow >= 400x300 without stealing focus
+                    win_info = wait_for(lambda: (
+                        lambda proc: json.loads(proc.stdout) if proc.returncode == 0 else None
+                    )(subprocess.run([str(window_check), str(host.pid), "400", "300"],
+                                     text=True, capture_output=True, timeout=5)), seconds=15)
+                    assert any(w["width"] >= 400 and w["height"] >= 300 and w["layer"] == 0 for w in win_info), win_info
+
+                    # Verify WKWebView rendered web/index.html and autonomously called config/scan_status/query/thumb BEFORE Python queries!
+                    def wkwebview_rendered_routes():
+                        if not release_evidence.exists():
+                            return False
+                        lines = release_evidence.read_text(encoding="utf-8").splitlines()
+                        return (
+                            lines.count("GET /api/config 200") >= 2
+                            and "GET /api/scan_status 200" in lines
+                            and "POST /api/query 200" in lines
+                            and "GET /api/thumb 200" in lines
+                        )
+
+                    try:
+                        wait_for(wkwebview_rendered_routes, seconds=25)
+                    except AssertionError as err:
+                        ev_dump = release_evidence.read_text(encoding="utf-8") if release_evidence.exists() else "<missing>"
+                        raise AssertionError(f"WKWebView routes missing: {ev_dump!r}") from err
                     with urlopen(host.url + "/", timeout=5) as resp:
                         assert resp.status == 200
                         html = resp.read().decode("utf-8", errors="replace")
                     assert "id='grid'" in html and "id='sideImg'" in html
 
-                    records = scan(host.url, first, ai_only=False)
-                    assert len(records) == 6, records
-                    tomato_id = records["混淆.png"]["id"]
-                    wait_for(lambda: tomato_id in request(host.url, "/api/tomato_flags", {"ids": [tomato_id]})["ids"])
+                    wait_for(lambda: not request(host.url, "/api/scan_status")["scanning"])
                     q_res = request(host.url, "/api/query", {"source": "all", "page_size": 20})
                     assert q_res["total"] == 6 and len(q_res["items"]) == 6, q_res
+                    records = {it["name"]: it for it in q_res["items"]}
+                    tomato_id = records["混淆.png"]["id"]
+                    wait_for(lambda: tomato_id in request(host.url, "/api/tomato_flags", {"ids": [tomato_id]})["ids"])
                     target = records["角色.png"]
                     thumb = request(host.url, f"/api/thumb?id={target['id']}")
                     assert isinstance(thumb, (bytes, bytearray)) and len(thumb) > 64
@@ -304,6 +345,11 @@ def test(app, *, window_only=False, release=False, keyboard=False):
                     assert not fixture_pids(host.executable, data)
                     assert not fixture_pids(host.backend, data)
 
+                outer_evidence = os.environ.get("KOKOMI_API_EVIDENCE")
+                if outer_evidence and release_evidence.exists():
+                    with open(outer_evidence, "a", encoding="utf-8") as ef:
+                        ef.write(release_evidence.read_text(encoding="utf-8"))
+
                 log_text = (data / "运行日志.log").read_text(encoding="utf-8-sig")
                 err_lines = [ln for ln in log_text.splitlines() if "[ERROR]" in ln]
                 assert not err_lines, "\n".join(err_lines)
@@ -312,7 +358,7 @@ def test(app, *, window_only=False, release=False, keyboard=False):
                 assert not list(app.rglob("instance.lock"))
             finally:
                 subprocess.run([str(readback), board, "--release"], timeout=5, check=False)
-            print("PASS signed release bundle (no test hooks), HTTP/HTML render, scan/thumb, native pasteboard, Chrome smoke, zero errors, and clean exit")
+            print("PASS signed release bundle (no test hooks), real Quartz NSWindow + WKWebView routes, scan/thumb, native pasteboard, Chrome smoke, zero errors, and clean exit")
             return
 
         first, second, _ = make_libraries(home)

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { withChrome } from './chrome.mjs';
 
 const [url, home, scrollLibOrSlice, newImageSrc, extraArg, arg5, arg6, arg7] = process.argv.slice(2);
-const slice = (scrollLibOrSlice === '--qq-privacy' || scrollLibOrSlice === '--multi-account' || scrollLibOrSlice === '--per-library-filters' || scrollLibOrSlice === '--return-position' || scrollLibOrSlice === '--option-a-ui' || scrollLibOrSlice === '--t4-multi-ui' || scrollLibOrSlice === '--t5-slice4-p1' || scrollLibOrSlice === '--t5-slice4-p2' || scrollLibOrSlice === '--t9-timeline-ui') ? scrollLibOrSlice : '';
+const slice = (scrollLibOrSlice === '--qq-privacy' || scrollLibOrSlice === '--multi-account' || scrollLibOrSlice === '--per-library-filters' || scrollLibOrSlice === '--return-position' || scrollLibOrSlice === '--option-a-ui' || scrollLibOrSlice === '--t4-multi-ui' || scrollLibOrSlice === '--t5-slice4-p1' || scrollLibOrSlice === '--t5-slice4-p2' || scrollLibOrSlice === '--t9-timeline-ui' || scrollLibOrSlice === '--t10-item17-18') ? scrollLibOrSlice : '';
 const scrollLib = slice ? '' : scrollLibOrSlice;
 const singleFolderArg = slice === '--multi-account' ? newImageSrc : '';
 const libBArg = slice === '--per-library-filters' ? extraArg : '';
@@ -508,6 +508,147 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
     console.log(`PASS Chrome Page 2 notice bar without disruption during active reconcile in ${elapsedMs}ms`);
     return;
   }
+  if (slice === '--t10-item17-18') {
+    const libA = newImageSrc;
+    const libB = extraArg;
+    const imgTarget = arg5;
+    const replacementSrc = arg6;
+    const [qceStaged, exportsDir] = (arg7 || '').split('|');
+
+    // 17a) Side panel full refresh on watcher/QCE update without re-clicking
+    await wait('!isScanning && currentItems.length >= 25', 'LibA initial scan loaded');
+    const targetName = 'a1111111111111111111111111111701.png';
+    await evaluate(`(() => {
+      const idx = currentItems.findIndex(x => x.name === ${JSON.stringify(targetName)});
+      const card = document.querySelector('#grid .card[data-id="' + currentItems[idx].id + '"]');
+      selectCard(idx, card);
+    })()`);
+    await wait('document.querySelector("#sideTitle")?.textContent === ' + JSON.stringify(targetName), 'target selected');
+    await wait('document.querySelector("#sideSource")?.textContent?.includes("没有这张图的来源记录")', 'initial no-source shown');
+    const beforeSrc = await evaluate('document.querySelector("#sideImg").src');
+    await evaluate('fetchDragInfo(selectedItem)');
+    await wait('dragInfoCache.has(selectedItem.id)', 'dragInfo cached before update');
+
+    // Mutate file on disk (new NovelAI PNG + mtime/size) AND copy QCE JSON + sync
+    copyFileSync(replacementSrc, imgTarget);
+    const futureSec = Math.floor(Date.now() / 1000) + 120;
+    utimesSync(imgTarget, futureSec, futureSec);
+    const qceOut = join(exportsDir, 'late_sync_17.json');
+    copyFileSync(qceStaged, qceOut);
+    const oldSyncSec = Math.floor(Date.now() / 1000) - 10;
+    utimesSync(qceOut, oldSyncSec, oldSyncSec);
+    const syncRes = await evaluate('api("/api/sync_qce_now", {})');
+    assert.ok(syncRes.files >= 1, JSON.stringify(syncRes));
+
+    await wait(`(() => {
+      if (typeof bgSyncCheck === 'function') bgSyncCheck();
+      return document.querySelector("#sideQqPill")?.textContent?.includes("910088") &&
+        document.querySelector("#sideModelPill")?.textContent?.includes("NAI") &&
+        document.querySelector("#sideSource")?.textContent?.includes("首发") &&
+        document.querySelector("#sideDetail")?.textContent?.includes("blue_sky") &&
+        document.querySelector("#sideMeta")?.textContent?.includes("发送时间");
+    })()`, '17a side panel full refresh (qq, model, source, detail, time_source) without re-clicking', 15000);
+    const afterSrc = await evaluate('document.querySelector("#sideImg").src');
+    assert.notEqual(afterSrc, beforeSrc, '17a #sideImg.src must refresh when mtime/size changes');
+    assert.equal(await evaluate('dragInfoCache.size === 0 || !dragInfoCache.has(selectedItem.id) || selectedItem.mtime > 0'), true);
+
+    // 18b) pendingDrillRestore preserved across superseding bgSyncCheck query
+    await evaluate(`(() => {
+      const ps = document.querySelector('#pageSizeSelect');
+      ps.innerHTML += '<option value="20">20</option>';
+      ps.value = '20';
+      ps.dispatchEvent(new Event('change'));
+      const cs = document.querySelector('#colsSelect');
+      cs.value = '3';
+      cs.dispatchEvent(new Event('change'));
+    })()`);
+    await wait('currentItems.length === 20', 'page size 20 loaded');
+    await evaluate('gotoPage(2)');
+    await wait('currentPage === 2 && currentItems.length === 12', 'moved to Page 2');
+    await wait('Array.from(document.querySelectorAll("#grid .card img")).every(i => i.complete)', 'Page 2 thumbs loaded');
+    const drillTargetName = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbb1702.png';
+    const pos = await evaluate(`(() => {
+      layoutMasonry();
+      const wrap = document.querySelector('.gallery-wrap');
+      const it = currentItems.find(x => x.name === ${JSON.stringify(drillTargetName)});
+      const el = it ? document.querySelector('#grid .card[data-id="' + it.id + '"]') : null;
+      if (!el) return null;
+      const wt = wrap.getBoundingClientRect().top;
+      wrap.scrollTop = Math.max(0, wrap.scrollTop + (el.getBoundingClientRect().top - wt) - 120);
+      return { id: it.id, off: el.getBoundingClientRect().top - wt };
+    })()`);
+    assert.ok(pos && pos.id > 0, 'found drill target on Page 2');
+    await click(`#grid .card[data-id="${pos.id}"] .qq-badge`);
+    await wait('document.querySelector("#qqInput").value !== "" && currentPage === 1', 'entered QQ drill on Page 1');
+
+    // Intercept next non-keepScroll /api/query to hold 350ms while bgSyncCheck supersedes it with keepScroll
+    await evaluate(`(() => {
+      const origFetch = window.fetch.bind(window);
+      let delayedOnce = false;
+      window.__drillRaceDone = false;
+      window.fetch = async (input, init) => {
+        const u = typeof input === 'string' ? input : (input && input.url) || '';
+        if (!delayedOnce && u.includes('/api/query')) {
+          delayedOnce = true;
+          const p = origFetch(input, init);
+          setTimeout(() => { lastDataVersion = Math.max(0, lastDataVersion - 1); bgSyncCheck(); }, 40);
+          await new Promise(r => setTimeout(r, 350));
+          window.fetch = origFetch;
+          window.__drillRaceDone = true;
+          return p;
+        }
+        return origFetch(input, init);
+      };
+    })()`);
+    await click('#qqInput + .clr-x');
+    await wait('window.__drillRaceDone && currentPage === 2 && selectedItem && selectedItem.id === ' + pos.id, '18b drill restore survived superseding bgSyncCheck', 15000);
+    await evaluate('layoutMasonry()');
+    const restoredOff = await evaluate(`(() => {
+      const wrap = document.querySelector('.gallery-wrap');
+      const el = document.querySelector('#grid .card[data-id="${pos.id}"]');
+      return el ? el.getBoundingClientRect().top - wrap.getBoundingClientRect().top : null;
+    })()`);
+    assert.ok(restoredOff !== null && Math.abs(restoredOff - pos.off) <= 6, `18b offset mismatch: ${pos.off} vs ${restoredOff}`);
+
+    // 18a) bgSyncCheck external library switch adopts LibB instead of clobbering LibB saved filters with LibA filters
+    await evaluate(`(() => {
+      const f = document.querySelector('#folderInput');
+      f.value = ${JSON.stringify(libB)};
+      startScan({ kind: 'qq_single' });
+    })()`);
+    await wait('!isScanning && document.querySelector("#folderInput").value === ' + JSON.stringify(libB), 'opened LibB');
+    const libBId = await evaluate('currentLibId');
+    await evaluate(`(() => {
+      const p = document.querySelector('#promptInput');
+      p.value = 'beta_saved_filter';
+      p.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await wait('currentItems.length === 1 && !restorePending', 'LibB filter saved');
+
+    await evaluate(`(() => {
+      const f = document.querySelector('#folderInput');
+      f.value = ${JSON.stringify(libA)};
+      startScan({ kind: 'qq_single' });
+    })()`);
+    await wait('!isScanning && document.querySelector("#folderInput").value === ' + JSON.stringify(libA), 'switched Tab 1 back to LibA');
+    await evaluate(`(() => {
+      const p = document.querySelector('#promptInput');
+      p.value = 'alpha_tab_a_filter';
+      p.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await wait('document.querySelector("#promptInput").value === "alpha_tab_a_filter"', 'Tab 1 LibA filter active');
+
+    // Simulate Tab B switching backend to LibB without Tab 1 calling startScan
+    await evaluate(`api('/api/scan', { folder: ${JSON.stringify(libB)}, kind: 'qq_single', recursive: true, wait: true })`);
+    await wait(`api('/api/scan_status').then(s => !s.scanning && s.folder === ${JSON.stringify(libB)})`, 'backend switched to LibB');
+    await evaluate('bgSyncCheck()');
+    await wait('document.querySelector("#folderInput").value === ' + JSON.stringify(libB) + ' && document.querySelector("#promptInput").value === "beta_saved_filter"', '18a Tab 1 adopted LibB and restored LibB filter');
+    const savedLibB = await evaluate(`JSON.parse(localStorage.getItem('tf_library_state:id:' + ${JSON.stringify(libBId)}) || '{}')`);
+    assert.equal(savedLibB.prompt, 'beta_saved_filter', '18a LibB saved filter clobbered by LibA: ' + JSON.stringify(savedLibB));
+    console.log('PASS Items 17a & 18 side panel full refresh, external bgSyncCheck library adoption, and concurrent drill-restore preservation');
+    return;
+  }
+
   if (slice === '--t9-timeline-ui') {
     const [mChat, mQqMonth, mMtime, mQ0] = [newImageSrc, extraArg, arg5, arg6];
     await wait('currentItems.length === 4 && !isScanning && document.querySelectorAll("#grid .card").length === 4', 'Ticket 09 timeline UI grid loaded');
