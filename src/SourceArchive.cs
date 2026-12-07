@@ -1065,12 +1065,7 @@ namespace TiefseeFilterApp
                                 MsgId = safeMsgId, FileSize = bs.FileSize, FileExt = safeExt,
                                 SelfUin = effSelf, ElemPath = safeElem
                             });
-                        string row = bs.Md5 + "\t" + bs.Qq + "\t" + ctx.Group + "\t" + bs.Time + "\t" + bs.Kind + "\t" + bs.Actor + "\t" + safeMsgId;
-                        if (effSelf > 0 || safeElem.Length > 0)
-                            row += "\t" + bs.FileSize + "\t" + safeExt + "\t" + effSelf + "\t" + safeElem;
-                        else if (bs.FileSize > 0 || safeExt.Length > 0)
-                            row += "\t" + bs.FileSize + "\t" + safeExt;
-                        ctx.NewRows.Add(row);
+                        ctx.NewRows.Add(FormatSourceRow(bs.Md5, bs.Qq, ctx.Group, bs.Time, bs.Kind, bs.Actor, safeMsgId, bs.FileSize, safeExt, effSelf, safeElem));
                     }
                 }
                 AppendSourceRowsLocked(ctx.NewRows);
@@ -1254,6 +1249,7 @@ namespace TiefseeFilterApp
             long scopeGroup = staging.Group;
 
             string targetMapPath = "";
+            bool mapOk = false;
             lock (_qceSyncLock)
             {
                 lock (_srcLock)
@@ -1290,7 +1286,8 @@ namespace TiefseeFilterApp
                         }
                         bool sameGroup = s.Group == scopeGroup;
                         bool sameAccount = s.SelfUin == 0 || (scopeSelfUin > 0 && s.SelfUin == scopeSelfUin);
-                        bool inRange = staging.IsFullRange || s.Time == 0 || !IsValidChatUnixTime(s.Time) || (s.Time >= staging.RangeStart - 60 && s.Time <= staging.RangeEnd + 60);
+                        bool hasExplicitWindow = !staging.IsFullRange && (staging.RangeStart > 0 || staging.RangeEnd > 0);
+                        bool inRange = staging.IsFullRange || (!hasExplicitWindow && (s.Time == 0 || !IsValidChatUnixTime(s.Time))) || (IsValidChatUnixTime(s.Time) && s.Time >= staging.RangeStart - 60 && s.Time <= staging.RangeEnd + 60);
                         if (sameGroup && sameAccount && inRange)
                         {
                             if (!HasValidArchiveMsgId(s.MsgId))
@@ -1377,7 +1374,8 @@ namespace TiefseeFilterApp
                     ClearDataWarning("sources");
                     _directoriesDirty = true;
                     SaveDirectoriesLocked();
-                    RebuildQqMapFromSourceArchiveLocked(removedMd5s, out targetMapPath);
+                    mapOk = RebuildQqMapFromSourceArchiveLocked(removedMd5s, out targetMapPath);
+                    if (!mapOk) _qqMapNeedsRebuild = true;
                 }
             }
 
@@ -1390,6 +1388,11 @@ namespace TiefseeFilterApp
             ApplySourceArchiveToLoaded();
             ApplyQqMapToLoadedRecords();
 #endif
+            if (!mapOk)
+            {
+                LogError("事务性重洗后重建 QQ 映射表失败", null);
+                return false;
+            }
             LogInfo(string.Format(CultureInfo.InvariantCulture,
                 "来源档案事务重洗完成：替换 {0} 条旧行，写入 {1} 条规范行，保留 {2} 条无消息ID旧孤立行（变更 {3} 条）",
                 replacedRows, canonicalRows, unmappedLegacyRows, changedRows));

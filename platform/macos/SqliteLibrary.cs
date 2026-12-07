@@ -1647,92 +1647,8 @@ internal static partial class Program
                 }
                 else
                 {
-                    if (ctx.FavOnly || ctx.QqTargets.Count > 0)
-                        SqliteEnsureSourcesSyncedLocked(db, out _);
-
                     var starTimes = ctx.NeedStarSort ? GetStarTimesSnapshot(true) : null;
-                    var matchedIds = new List<(int Id, long DisplayTime, long Size, long StarTime)>();
-                    string joinSql = ctx.NeedPayloadJoin ? "LEFT JOIN file_payload fp ON fp.file_id = li.rep_file_id" : "";
-                    string selectCols = ctx.NeedCSharpVerify
-                        ? "li.id, li.display_time, li.rep_size, li.rep_path, li.qq_media_key, li.content_md5, li.sender_qq, li.family, li.model"
-                          + (ctx.NeedPayloadJoin ? ", COALESCE(fp.prompt_lower, ''), COALESCE(fp.neg_start, -1)" : "")
-                        : "li.id, li.display_time, li.rep_size";
-
-                    bool needCandPrefetch = ctx.NeedCSharpVerify && (ctx.FavOnly || ctx.QqTargets.Count > 0) &&
-                        !((ctx.FavOnly && ctx.FavSet.Count > 500) || ctx.QqTargets.Count > 500);
-
-                    if (needCandPrefetch)
-                    {
-                        var cands = new List<(int Id, long Dt, long Sz, string Path, string Qmk, string Cmd5, string Sqq, string Fam, string Mdl, string PrLow, int NegStart)>();
-                        var candMd5s = new List<string>();
-                        using (var stmt = new SqliteStmtScope(db, $"SELECT {selectCols} FROM library_image li {joinSql} WHERE {whereSql} {orderSql};"))
-                        {
-                            BindParams(stmt.Stmt, parms);
-                            while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
-                            {
-                                int id = SqliteNative.ColumnInt(stmt.Stmt, 0);
-                                long dt = SqliteNative.ColumnInt64(stmt.Stmt, 1);
-                                long sz = SqliteNative.ColumnInt64(stmt.Stmt, 2);
-                                string rPath = SqliteNative.ColText(stmt.Stmt, 3);
-                                string qqmk = SqliteNative.ColText(stmt.Stmt, 4);
-                                string cmd5 = SqliteNative.ColText(stmt.Stmt, 5);
-                                string sqq = SqliteNative.ColText(stmt.Stmt, 6);
-                                string fam = SqliteNative.ColText(stmt.Stmt, 7);
-                                string mdl = SqliteNative.ColText(stmt.Stmt, 8);
-                                string prLow = ctx.NeedPayloadJoin ? SqliteNative.ColText(stmt.Stmt, 9) : "";
-                                int negStart = ctx.NeedPayloadJoin ? SqliteNative.ColumnInt(stmt.Stmt, 10) : -1;
-                                if (qqmk.Length == 32) candMd5s.Add(qqmk);
-                                else if (cmd5.Length == 32) candMd5s.Add(cmd5);
-                                cands.Add((id, dt, sz, rPath, qqmk, cmd5, sqq, fam, LowerShared(mdl), prLow, negStart));
-                            }
-                        }
-                        if (candMd5s.Count > 0)
-                        {
-                            var fetchedCands = SqliteQuerySourcesForMd5sLocked(db, candMd5s, out int cArchGen, out bool cSrcFailed);
-                            lock (_srcLock) { MergeFetchedSourcesIntoMemLocked(fetchedCands, candMd5s, cArchGen, false, cSrcFailed); }
-                        }
-                        foreach (var c in cands)
-                        {
-                            if (!VerifyCandidateRow(ctx, c.Id, c.Path, c.Sz, c.Qmk, c.Cmd5, c.Sqq, c.Fam, c.Mdl, c.PrLow, c.NegStart))
-                                continue;
-                            long stVal = long.MinValue;
-                            if (starTimes != null && TryGetStarTimeMatch(starTimes, c.Qmk, c.Cmd5, c.Path, out long foundSt)) stVal = foundSt;
-                            matchedIds.Add((c.Id, c.Dt, c.Sz, stVal));
-                        }
-                    }
-                    else
-                    {
-                        using (var stmt = new SqliteStmtScope(db, $"SELECT {selectCols} FROM library_image li {joinSql} WHERE {whereSql} {orderSql};"))
-                        {
-                            BindParams(stmt.Stmt, parms);
-                            while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
-                            {
-                                int id = SqliteNative.ColumnInt(stmt.Stmt, 0);
-                                long dt = SqliteNative.ColumnInt64(stmt.Stmt, 1);
-                                long sz = SqliteNative.ColumnInt64(stmt.Stmt, 2);
-                                if (ctx.NeedCSharpVerify)
-                                {
-                                    string rPath = SqliteNative.ColText(stmt.Stmt, 3);
-                                    string qqmk = SqliteNative.ColText(stmt.Stmt, 4);
-                                    string cmd5 = SqliteNative.ColText(stmt.Stmt, 5);
-                                    string sqq = SqliteNative.ColText(stmt.Stmt, 6);
-                                    string fam = SqliteNative.ColText(stmt.Stmt, 7);
-                                    string mdl = SqliteNative.ColText(stmt.Stmt, 8);
-                                    string prLow = ctx.NeedPayloadJoin ? SqliteNative.ColText(stmt.Stmt, 9) : "";
-                                    int negStart = ctx.NeedPayloadJoin ? SqliteNative.ColumnInt(stmt.Stmt, 10) : -1;
-                                    if (!VerifyCandidateRow(ctx, id, rPath, sz, qqmk, cmd5, sqq, fam, LowerShared(mdl), prLow, negStart))
-                                        continue;
-                                    long stVal = long.MinValue;
-                                    if (starTimes != null && TryGetStarTimeMatch(starTimes, qqmk, cmd5, rPath, out long foundSt)) stVal = foundSt;
-                                    matchedIds.Add((id, dt, sz, stVal));
-                                }
-                                else
-                                {
-                                    matchedIds.Add((id, dt, sz, long.MinValue));
-                                }
-                            }
-                        }
-                    }
+                    var matchedIds = CollectVerifiedCandidatesLocked(db, ctx, whereSql, orderSql, parms, starTimes);
 
                     // Merge transient records if any
                     if (transMatches.Count > 0)
@@ -1989,6 +1905,98 @@ internal static partial class Program
         };
     }
 
+    private static List<(int Id, long DisplayTime, long Size, long StarTime)> CollectVerifiedCandidatesLocked(
+        IntPtr db, PreparedQueryContext ctx, string whereSql, string orderSql, List<SqlBindParam> parms,
+        Dictionary<string, long> starTimes)
+    {
+        if (ctx.FavOnly || ctx.QqTargets.Count > 0)
+            SqliteEnsureSourcesSyncedLocked(db, out _);
+
+        var matchedIds = new List<(int Id, long DisplayTime, long Size, long StarTime)>();
+        string joinSql = ctx.NeedPayloadJoin ? "LEFT JOIN file_payload fp ON fp.file_id = li.rep_file_id" : "";
+        string selectCols = ctx.NeedCSharpVerify
+            ? "li.id, li.display_time, li.rep_size, li.rep_path, li.qq_media_key, li.content_md5, li.sender_qq, li.family, li.model"
+              + (ctx.NeedPayloadJoin ? ", COALESCE(fp.prompt_lower, ''), COALESCE(fp.neg_start, -1)" : "")
+            : "li.id, li.display_time, li.rep_size";
+
+        bool needCandPrefetch = ctx.NeedCSharpVerify && (ctx.FavOnly || ctx.QqTargets.Count > 0) &&
+            !((ctx.FavOnly && ctx.FavSet.Count > 500) || ctx.QqTargets.Count > 500);
+
+        if (needCandPrefetch)
+        {
+            var cands = new List<(int Id, long Dt, long Sz, string Path, string Qmk, string Cmd5, string Sqq, string Fam, string Mdl, string PrLow, int NegStart)>();
+            var candMd5s = new List<string>();
+            using (var stmt = new SqliteStmtScope(db, $"SELECT {selectCols} FROM library_image li {joinSql} WHERE {whereSql} {orderSql};"))
+            {
+                BindParams(stmt.Stmt, parms);
+                while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                {
+                    int id = SqliteNative.ColumnInt(stmt.Stmt, 0);
+                    long dt = SqliteNative.ColumnInt64(stmt.Stmt, 1);
+                    long sz = SqliteNative.ColumnInt64(stmt.Stmt, 2);
+                    string rPath = SqliteNative.ColText(stmt.Stmt, 3);
+                    string qqmk = SqliteNative.ColText(stmt.Stmt, 4);
+                    string cmd5 = SqliteNative.ColText(stmt.Stmt, 5);
+                    string sqq = SqliteNative.ColText(stmt.Stmt, 6);
+                    string fam = SqliteNative.ColText(stmt.Stmt, 7);
+                    string mdl = SqliteNative.ColText(stmt.Stmt, 8);
+                    string prLow = ctx.NeedPayloadJoin ? SqliteNative.ColText(stmt.Stmt, 9) : "";
+                    int negStart = ctx.NeedPayloadJoin ? SqliteNative.ColumnInt(stmt.Stmt, 10) : -1;
+                    if (qqmk.Length == 32) candMd5s.Add(qqmk);
+                    else if (cmd5.Length == 32) candMd5s.Add(cmd5);
+                    cands.Add((id, dt, sz, rPath, qqmk, cmd5, sqq, fam, LowerShared(mdl), prLow, negStart));
+                }
+            }
+            if (candMd5s.Count > 0)
+            {
+                var fetchedCands = SqliteQuerySourcesForMd5sLocked(db, candMd5s, out int cArchGen, out bool cSrcFailed);
+                lock (_srcLock) { MergeFetchedSourcesIntoMemLocked(fetchedCands, candMd5s, cArchGen, false, cSrcFailed); }
+            }
+            foreach (var c in cands)
+            {
+                if (!VerifyCandidateRow(ctx, c.Id, c.Path, c.Sz, c.Qmk, c.Cmd5, c.Sqq, c.Fam, c.Mdl, c.PrLow, c.NegStart))
+                    continue;
+                long stVal = long.MinValue;
+                if (starTimes != null && TryGetStarTimeMatch(starTimes, c.Qmk, c.Cmd5, c.Path, out long foundSt)) stVal = foundSt;
+                matchedIds.Add((c.Id, c.Dt, c.Sz, stVal));
+            }
+        }
+        else
+        {
+            using (var stmt = new SqliteStmtScope(db, $"SELECT {selectCols} FROM library_image li {joinSql} WHERE {whereSql} {orderSql};"))
+            {
+                BindParams(stmt.Stmt, parms);
+                while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                {
+                    int id = SqliteNative.ColumnInt(stmt.Stmt, 0);
+                    long dt = SqliteNative.ColumnInt64(stmt.Stmt, 1);
+                    long sz = SqliteNative.ColumnInt64(stmt.Stmt, 2);
+                    if (ctx.NeedCSharpVerify)
+                    {
+                        string rPath = SqliteNative.ColText(stmt.Stmt, 3);
+                        string qqmk = SqliteNative.ColText(stmt.Stmt, 4);
+                        string cmd5 = SqliteNative.ColText(stmt.Stmt, 5);
+                        string sqq = SqliteNative.ColText(stmt.Stmt, 6);
+                        string fam = SqliteNative.ColText(stmt.Stmt, 7);
+                        string mdl = SqliteNative.ColText(stmt.Stmt, 8);
+                        string prLow = ctx.NeedPayloadJoin ? SqliteNative.ColText(stmt.Stmt, 9) : "";
+                        int negStart = ctx.NeedPayloadJoin ? SqliteNative.ColumnInt(stmt.Stmt, 10) : -1;
+                        if (!VerifyCandidateRow(ctx, id, rPath, sz, qqmk, cmd5, sqq, fam, LowerShared(mdl), prLow, negStart))
+                            continue;
+                        long stVal = long.MinValue;
+                        if (starTimes != null && TryGetStarTimeMatch(starTimes, qqmk, cmd5, rPath, out long foundSt)) stVal = foundSt;
+                        matchedIds.Add((id, dt, sz, stVal));
+                    }
+                    else
+                    {
+                        matchedIds.Add((id, dt, sz, long.MinValue));
+                    }
+                }
+            }
+        }
+        return matchedIds;
+    }
+
     private static List<ImageRecord> ResolveTargetRecordsMac(FilterSpec spec, List<int> ids)
     {
         var ctx = PrepareQueryContextMac(spec);
@@ -2003,36 +2011,8 @@ internal static partial class Program
             lock (_cacheFileLock)
             {
                 IntPtr db = EnsureCacheDbOpenedLocked();
-                string joinSql = ctx.NeedPayloadJoin ? "LEFT JOIN file_payload fp ON fp.file_id = li.rep_file_id" : "";
-                string selectCols = ctx.NeedCSharpVerify
-                    ? "li.id, li.display_time, li.rep_size, li.rep_path, li.qq_media_key, li.content_md5, li.sender_qq, li.family, li.model"
-                      + (ctx.NeedPayloadJoin ? ", COALESCE(fp.prompt_lower, ''), COALESCE(fp.neg_start, -1)" : "")
-                    : "li.id, li.display_time, li.rep_size";
-
-                using (var stmt = new SqliteStmtScope(db, $"SELECT {selectCols} FROM library_image li {joinSql} WHERE {whereSql} {orderSql};"))
-                {
-                    BindParams(stmt.Stmt, parms);
-                    while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
-                    {
-                        int id = SqliteNative.ColumnInt(stmt.Stmt, 0);
-                        long dt = SqliteNative.ColumnInt64(stmt.Stmt, 1);
-                        long sz = SqliteNative.ColumnInt64(stmt.Stmt, 2);
-                        if (ctx.NeedCSharpVerify)
-                        {
-                            string rPath = SqliteNative.ColText(stmt.Stmt, 3);
-                            string qqmk = SqliteNative.ColText(stmt.Stmt, 4);
-                            string cmd5 = SqliteNative.ColText(stmt.Stmt, 5);
-                            string sqq = SqliteNative.ColText(stmt.Stmt, 6);
-                            string fam = SqliteNative.ColText(stmt.Stmt, 7);
-                            string mdl = SqliteNative.ColText(stmt.Stmt, 8);
-                            string prLow = ctx.NeedPayloadJoin ? SqliteNative.ColText(stmt.Stmt, 9) : "";
-                            int negStart = ctx.NeedPayloadJoin ? SqliteNative.ColumnInt(stmt.Stmt, 10) : -1;
-                            if (!VerifyCandidateRow(ctx, id, rPath, sz, qqmk, cmd5, sqq, fam, LowerShared(mdl), prLow, negStart))
-                                continue;
-                        }
-                        matchedIds.Add(id);
-                    }
-                }
+                foreach (var m in CollectVerifiedCandidatesLocked(db, ctx, whereSql, orderSql, parms, null))
+                    matchedIds.Add(m.Id);
             }
         }
         foreach (var tr in transMatches) matchedIds.Add(tr.id);

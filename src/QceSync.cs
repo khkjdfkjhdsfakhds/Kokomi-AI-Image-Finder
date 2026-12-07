@@ -559,7 +559,11 @@ namespace TiefseeFilterApp
                         sb.Append(';').Append(Path.GetFileName(cf)).Append(':').Append(cfi.LastWriteTimeUtc.Ticks).Append('|').Append(cfi.Length);
                     }
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    LogWarn("读取 QCE 分片目录签名失败（" + canonPath + "）：" + ex.Message);
+                    return false;
+                }
             }
             sig = sb.ToString();
             return true;
@@ -641,7 +645,7 @@ namespace TiefseeFilterApp
                     if (TryGetSyncedSignature(syncedState, canon, filePath, out oldSig) && oldSig == sig) return true;
                     var target = new QceImportTarget { RawPath = filePath, CanonicalPath = canon, Signature = sig, IsBundle = isBundle };
                     var res = ImportQceFilesLocked(new List<QceImportTarget> { target }, syncedState, false, false, deferQqMapWrite || _qceBatchDepth > 0);
-                    return GetBodyBool(res, "ok", false);
+                    return GetBodyBool(res, "ok", false) && GetBodyInt(res, "not_marked", 0) == 0;
                 }
                 catch (Exception ex) { LogQceFileError("即时同步 QCE 导出失败", filePath, ex); return false; }
             }
@@ -722,7 +726,7 @@ namespace TiefseeFilterApp
             }
             var res = new Dictionary<string, object>
             {
-                { "ok", failed == 0 }, { "files", succeeded }, { "failed", failed }, { "extracted", extracted.Count },
+                { "ok", failed == 0 }, { "files", succeeded }, { "failed", failed }, { "not_marked", notMarked }, { "extracted", extracted.Count },
                 { "added", added }, { "changed", changed }, { "total", totalMap }, { "updated_imgs", updatedImgs }, { "path", targetMapPath },
                 { "reparsed_all", reparseAll }
             };
