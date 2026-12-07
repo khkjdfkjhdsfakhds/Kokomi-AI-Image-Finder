@@ -486,12 +486,16 @@
   .qce-trigger { user-select: none; }
   .qce-trigger.open { background: var(--btn-hover); color: var(--text); }
   .qce-caret { display: inline-flex; opacity: 0.7; }
-  .qce-pop { position: absolute; left: 0; top: calc(100% + 6px); z-index: 60; width: 320px; background: var(--elevated); border-radius: var(--radius); box-shadow: var(--shadow-pop); padding: 6px; display: flex; flex-direction: column; gap: 4px; }
+  .qce-pop { position: absolute; left: 0; top: calc(100% + 6px); z-index: 60; width: 320px; max-height: calc(100vh - 96px); overflow-y: auto; background: var(--elevated); border-radius: var(--radius); box-shadow: var(--shadow-pop); padding: 6px; display: flex; flex-direction: column; gap: 4px; }
   .qce-pop > button { justify-content: flex-start; width: 100%; padding: 7px 10px; background: transparent; }
   .qce-pop > button:hover { background: var(--btn); }
   .qce-pop > .qce-pill { white-space: normal; padding: 7px 10px; }
   .qce-pop > label.chk { border-top: 1px solid var(--border); padding: 9px 6px 4px; margin-top: 2px; }
   .qce-hint { font-size: 12px; color: var(--muted); line-height: 1.6; padding: 6px 10px; white-space: normal; }
+  .qce-qr-box { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 10px 8px; margin: 2px 0; border-radius: var(--radius); background: var(--card); border: 1px solid var(--border); text-align: center; }
+  .qce-qr-img { width: 184px; height: 184px; background: #fff; padding: 10px; border-radius: 8px; image-rendering: pixelated; object-fit: contain; display: block; }
+  .qce-qr-cap { font-size: 12px; font-weight: 600; color: var(--text); line-height: 1.4; }
+  .qce-qr-sub { font-size: 11.5px; color: var(--yellow); line-height: 1.4; }
   .qce-exp { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; background: var(--card); }
   .qce-exp .warn-text { font-size: 12px; color: var(--faint); line-height: 1.6; margin-top: 4px; }
 
@@ -751,6 +755,7 @@
       <div class='qce-pop' id='qcePop' style='display:none;'>
         <span class='qce-pill' id='qcePill' onclick='closeQceMenu(); onQcePillClick()' title='QCE 状态，点击打开设置'><span class='qce-dot'></span><span id='qcePillText'>QCE 检测中…</span></span>
         <div id='qceJob'></div>
+        <div id='qceQrBox' class='qce-qr-box' style='display:none;'><img id='qceQrImg' class='qce-qr-img' alt='QQ 扫码登录二维码' /><div id='qceQrCap' class='qce-qr-cap'>请用手机 QQ 扫码登录</div><div id='qceQrSub' class='qce-qr-sub' style='display:none;'></div></div>
         <button class='qce-power' id='btnQcePower' onclick='closeQceMenu(); toggleQcePower()' title='开启 / 关闭 QCE'><svg class='i'><use href='#i-power'/></svg><span id='qcePowerText'>开启 QCE</span></button>
         <button class='qce' id='btnQceUpdate' onclick='closeQceMenu(); qceUpdate()' title='（需要时自动开启 QCE）→ 按群只导出上次之后的新消息 → 同步进图片来源档案'><svg class='i'><use href='#i-sync'/></svg>一键更新聊天记录</button>
         <button class='qce' id='btnQceBackfill' onclick='closeQceMenu(); qceUpdate("backfill")' title='针对历史未拉全或上次失败（如 2004007 限频）的群/好友，从上次断点继续向后补拉'><svg class='i'><use href='#i-refresh'/></svg><span id='qceBackfillText'>补拉缺失/断层群</span></button>
@@ -4508,6 +4513,7 @@ async function exportMetaPng() {
 
 // ===== QCE 集成：状态 / 开关 / 一键更新 / 设置 =====
 let qceActivePoll = null;
+let qceQrShownVer = 0, qceQrAutoOpened = false, qceQrLastAutoVer = 0;
 let qceStatus = null, qceBusy = '', qceJobSeen = null, qceGroups = [], qceGroupChecked = new Set(), qceGroupsApiUp = false, qceGroupsLoaded = false;
 let qceFriends = [], qceFriendChecked = new Set(), qceFriendsLoaded = false, qceModalAccountUin = '', lastUnmatchedAiCount = 0;
 
@@ -4612,7 +4618,7 @@ async function refreshQceStatus() {
   renderQceStatus(st);
   // 一键更新任务结束：提示结果、刷新数据
   const job = st.job || {};
-  if (isMac && job.running && qceActivePoll === null) {
+  if (isMac && (job.running || st.need_qr) && qceActivePoll === null) {
     qceActivePoll = setTimeout(() => { qceActivePoll = null; refreshQceStatus(); }, 850);
   }
   if (qceJobSeen === null) { qceJobSeen = job.finished_at || 0; return; }
@@ -4683,8 +4689,52 @@ function renderQceStatus(st) {
   const liveMsg = job.running
     ? (job.message || (st.need_qr ? ('等待扫码登录：' + (st.launcher_hint || st.qr_url || st.qr_path || '')) : (st.launcher_hint || '处理中…')))
     : (st.launcher_error ? ('启动提示：' + st.launcher_error) : (st.need_qr ? ('等待扫码登录：' + (st.launcher_hint || st.qr_url || st.qr_path || '')) : ''));
-  jobEl.textContent = liveMsg;
-  jobEl.title = liveMsg;
+  const qrBox = document.getElementById('qceQrBox');
+  const qrImg = document.getElementById('qceQrImg');
+  const qrCap = document.getElementById('qceQrCap');
+  const qrSub = document.getElementById('qceQrSub');
+  const hasInlineQr = !!(isMac && st.need_qr && st.qr_mtime > 0);
+  if (qrBox && qrImg) {
+    if (hasInlineQr) {
+      qrBox.style.display = '';
+      if (qceQrShownVer !== st.qr_mtime) {
+        qceQrShownVer = st.qr_mtime;
+        qrImg.src = '/api/qce/qr?v=' + encodeURIComponent(String(st.qr_mtime));
+      }
+      if (qrCap) qrCap.textContent = job.running ? '请用手机 QQ 扫码登录，扫完后自动继续同步' : '请用手机 QQ 扫码登录';
+      if (qrSub) {
+        if (st.launcher_error && st.launcher_error.indexOf('快速登录') >= 0) {
+          qrSub.textContent = '原快登凭据已失效，需手机重扫一次';
+          qrSub.style.display = '';
+        } else {
+          qrSub.textContent = '';
+          qrSub.style.display = 'none';
+        }
+      }
+      jobEl.textContent = '';
+      jobEl.title = liveMsg;
+      if (!isQceMenuOpen() && qceQrLastAutoVer !== st.qr_mtime) {
+        document.getElementById('qcePop').style.display = '';
+        document.getElementById('qceTrigger').classList.add('open');
+        qceQrAutoOpened = true;
+      }
+      qceQrLastAutoVer = st.qr_mtime;
+    } else {
+      qrBox.style.display = 'none';
+      qrImg.removeAttribute('src');
+      qceQrShownVer = 0;
+      if (qrSub) { qrSub.textContent = ''; qrSub.style.display = 'none'; }
+      jobEl.textContent = liveMsg;
+      jobEl.title = liveMsg;
+      if (!st.need_qr) {
+        qceQrLastAutoVer = 0;
+        if (qceQrAutoOpened && isQceMenuOpen()) closeQceMenu();
+      }
+    }
+  } else {
+    jobEl.textContent = liveMsg;
+    jobEl.title = liveMsg;
+  }
 
   // 收藏栏左侧的下拉按钮：只显示简短状态，更新进行中时显示进度
   const trig = document.getElementById('qceTrigger'), ttxt = document.getElementById('qceTriggerText');
@@ -4721,6 +4771,7 @@ function isQceMenuOpen() { return document.getElementById('qcePop').style.displa
 function closeQceMenu() {
   document.getElementById('qcePop').style.display = 'none';
   document.getElementById('qceTrigger').classList.remove('open');
+  qceQrAutoOpened = false;
 }
 function onQcePillClick() { if (qceStatus && !qceStatus.configured) openGuide('qce'); else openQceSettings(); }
 function toggleQceMenu(e) {

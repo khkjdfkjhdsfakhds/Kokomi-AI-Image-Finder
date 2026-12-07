@@ -732,6 +732,9 @@ def browser_chrome_lifecycle(binary):
             subprocess.run(["node", str(Path(__file__).with_name("qce-chrome.mjs")), url, str(home), "unavailable"],
                            check=True, timeout=60)
 
+    # 6) Inline QR image preview auto-open, reload, manual close, and post-login auto-close
+    _run_qce_qr_chrome_preview(binary)
+
 
 def signed(app):
     """Use #11's signed-host WebKit seam with the QCE fixture."""
@@ -5132,11 +5135,243 @@ def test_bridge_windowed_recleanse_cutoff_preserves_older_rows_and_checkpoint(bi
     print("PASS test_bridge_windowed_recleanse_cutoff_preserves_older_rows_and_checkpoint")
 
 
+def _write_test_qr_png(path, color=(12, 34, 56)):
+    from PIL import Image
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img = Image.new("RGB", (64, 64), color)
+    img.save(path, format="PNG")
+    return path.read_bytes()
+
+
+def _fetch_qr_response(url, version=None):
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+
+    route = "/api/qce/qr" if version is None else f"/api/qce/qr?v={version}"
+    req = Request(url + route)
+    try:
+        with urlopen(req, timeout=3) as resp:
+            headers = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, headers, resp.read()
+    except HTTPError as err:
+        headers = {k.lower(): v for k, v in err.headers.items()}
+        return err.code, headers, err.read()
+
+
+def _run_qce_qr_chrome_preview(binary):
+    from library import png
+    from images import scan
+
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-qr-ui-", dir="/tmp") as tmp, mock_service(deferred=True) as mock:
+        root = Path(tmp).resolve()
+        home, data, install = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        pic = home / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_qrui/nt_data/Pic/2026-06/Ori"
+        pic.mkdir(parents=True)
+        png(pic / "seed_qr_ui.png", {"Software": "NovelAI", "Description": "seed"})
+
+        executable = build_fixture_process(root)
+        hosted = install / "QQNapCatRuntime.app/Contents/MacOS/QQ"
+        hosted.parent.mkdir(parents=True)
+        hosted.write_bytes(executable)
+        hosted.chmod(0o700)
+
+        qr_img = install / "cache/qrcode.png"
+        qr_bytes_1 = _write_test_qr_png(qr_img, (10, 20, 30))
+        qr_symlink_arg = "/tmp/" + str(qr_img).removeprefix("/private/tmp/")
+        launcher = install / "launcher-user.sh"
+        launcher.write_text(
+            "#!/bin/sh\n"
+            "echo '[Error] 快速登录失败，错误码: 140022010'\n"
+            f'echo "二维码已保存到 {qr_symlink_arg}"\n'
+            'exec "$PWD/QQNapCatRuntime.app/Contents/MacOS/QQ" "--data-dir=$KOKOMI_TEST_DATA_DIR"\n'
+        )
+        launcher.chmod(0o700)
+
+        env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port),
+               "KOKOMI_TEST_DATA_DIR": str(data)}
+        with qce_backend(binary, home, data, env) as url:
+            try:
+                scan(url, pic.parents[2], ai_only=False, dedupe=False)
+                assert request(url, "/api/qce/config", {
+                    "export_dir": str(mock.exports), "groups": ["910002"],
+                    "auto_control": True, "auto_close": False, "auto_sync_qce": False,
+                })["ok"]
+                assert request(url, "/api/qce/update", {"close_qq": True}).get("starting") is True
+                qr_st = wait_for(lambda: (
+                    st if (st := request(url, "/api/qce/status")).get("need_qr") and st.get("qr_mtime", 0) > 0 else None
+                ), seconds=6)
+                code, hdrs, body = _fetch_qr_response(url, qr_st["qr_mtime"])
+                assert code == 200, (code, hdrs, body)
+                assert hdrs.get("content-type") == "image/png", hdrs
+                assert hdrs.get("cache-control") == "no-store", hdrs
+                assert body == qr_bytes_1
+
+                if os.environ.get("KOKOMI_SKIP_BROWSER") == "1":
+                    print("SKIP QCE inline QR Chrome preview (KOKOMI_SKIP_BROWSER=1)")
+                    mock.activate()
+                else:
+                    chrome_proc = subprocess.Popen(
+                        ["node", str(Path(__file__).with_name("qce-chrome.mjs")), url, str(home), "qr_preview"],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    )
+                    try:
+                        refresh_flag = home / "qr_ready_refresh.flag"
+                        wait_for(lambda: True if refresh_flag.exists() else (
+                            (_ for _ in ()).throw(AssertionError(
+                                f"Chrome exited early ({chrome_proc.returncode}): {chrome_proc.stderr.read()}"
+                            )) if chrome_proc.poll() is not None else None
+                        ), seconds=25)
+
+                        qr_bytes_2 = _write_test_qr_png(qr_img, (45, 90, 135))
+                        new_mtime = max(time.time() + 3.0, (qr_st["qr_mtime"] / 1000.0) + 3.0)
+                        os.utime(qr_img, (new_mtime, new_mtime))
+                        qr_st2 = wait_for(lambda: (
+                            st if (st := request(url, "/api/qce/status")).get("qr_mtime", 0) > qr_st["qr_mtime"] else None
+                        ), seconds=6)
+                        code2, hdrs2, body2 = _fetch_qr_response(url, qr_st2["qr_mtime"])
+                        assert code2 == 200 and hdrs2.get("content-type") == "image/png" and hdrs2.get("cache-control") == "no-store"
+                        assert body2 == qr_bytes_2
+
+                        activate_flag = home / "qr_ready_activate.flag"
+                        wait_for(lambda: True if activate_flag.exists() else (
+                            (_ for _ in ()).throw(AssertionError(
+                                f"Chrome exited early ({chrome_proc.returncode}): {chrome_proc.stderr.read()}"
+                            )) if chrome_proc.poll() is not None else None
+                        ), seconds=25)
+
+                        mock.activate()
+                        wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=25)
+                        stdout, stderr = chrome_proc.communicate(timeout=25)
+                        assert chrome_proc.returncode == 0, (chrome_proc.returncode, stdout, stderr)
+                    finally:
+                        if chrome_proc.poll() is None:
+                            chrome_proc.terminate()
+                            chrome_proc.wait(timeout=5)
+
+                after = wait_for(lambda: (
+                    st if (st := request(url, "/api/qce/status")).get("online") and not st.get("need_qr") else None
+                ), seconds=10)
+                assert after.get("qr_mtime") == 0, after
+                code_after, _, _ = _fetch_qr_response(url)
+                assert code_after == 404, code_after
+            finally:
+                with contextlib.suppress(Exception):
+                    request(url, "/api/qce/stop", {"reopen_qq": False}, timeout=12)
+    print("PASS _run_qce_qr_chrome_preview")
+
+
+def test_mac_qce_qr_endpoint_and_inline_ui_preview(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-qce-qr-", dir="/tmp") as tmp, \
+            tempfile.TemporaryDirectory(prefix="kokomi-qce-outside-", dir="/tmp") as outside_tmp, \
+            mock_service(deferred=True) as mock:
+        root = Path(tmp).resolve()
+        outside_dir = Path(outside_tmp).resolve()
+        home, data, install = fixture(root)
+        mock.exports = home / "exports"
+        mock.exports.mkdir()
+        executable = build_fixture_process(root)
+        hosted = install / "QQNapCatRuntime.app/Contents/MacOS/QQ"
+        hosted.parent.mkdir(parents=True)
+        hosted.write_bytes(executable)
+        hosted.chmod(0o700)
+
+        outside_png = outside_dir / "outside.png"
+        _write_test_qr_png(outside_png, (200, 10, 10))
+        symlink_qr = install / "cache/symlink_qr.png"
+        symlink_qr.parent.mkdir(parents=True, exist_ok=True)
+        symlink_qr.symlink_to(outside_png)
+        non_png_txt = install / "cache/not_png.txt"
+        non_png_txt.write_text("not-a-png", encoding="utf-8")
+        fake_png = install / "cache/fake.png"
+        fake_png.write_bytes(b"not-a-valid-png-magic-bytes")
+        valid_qr = install / "cache/qrcode.png"
+        valid_bytes = _write_test_qr_png(valid_qr, (15, 25, 35))
+
+        launcher = install / "launcher-user.sh"
+
+        def write_launcher(qr_line):
+            launcher.write_text(
+                "#!/bin/sh\n"
+                f'echo "{qr_line}"\n'
+                'exec "$PWD/QQNapCatRuntime.app/Contents/MacOS/QQ" "--data-dir=$KOKOMI_TEST_DATA_DIR"\n'
+            )
+            launcher.chmod(0o700)
+
+        env = {"KOKOMI_QCE_TEST_ROOT": str(root), "KOKOMI_QCE_TEST_PORT": str(mock.server_port),
+               "KOKOMI_TEST_DATA_DIR": str(data)}
+        with qce_backend(binary, home, data, env) as url:
+            assert request(url, "/api/qce/config", {
+                "export_dir": str(mock.exports), "groups": ["910002"],
+                "auto_control": True, "auto_close": False, "auto_sync_qce": False,
+            })["ok"]
+
+            # 1) Before need_qr: GET /api/qce/qr -> 404 and qr_mtime == 0
+            st0 = request(url, "/api/qce/status")
+            assert st0.get("need_qr") is False and st0.get("qr_mtime") == 0, st0
+            code0, _, _ = _fetch_qr_response(url)
+            assert code0 == 404, code0
+
+            try:
+                # 2) Security containment & validation boundaries
+                for bad_label, bad_path in (
+                    ("outside PNG", outside_png),
+                    ("symlink outside PNG", symlink_qr),
+                    ("non-PNG txt", non_png_txt),
+                    ("invalid magic .png", fake_png),
+                ):
+                    write_launcher(f"二维码已保存到 {bad_path}")
+                    assert request(url, "/api/qce/start", {"close_qq": True}).get("started") is True
+                    bad_st = wait_for(lambda: (st if (st := request(url, "/api/qce/status")).get("need_qr") else None), seconds=6)
+                    assert bad_st.get("qr_mtime") == 0, (bad_label, bad_st)
+                    bad_code, _, _ = _fetch_qr_response(url)
+                    assert bad_code == 404, (bad_label, bad_code)
+                    assert request(url, "/api/qce/stop", {"reopen_qq": False}, timeout=12).get("ok")
+
+                # 3) Valid PNG inside install referenced via ~/...
+                write_launcher("二维码已保存到 ~/qce/NapCat-QCE-macOS-arm64/cache/qrcode.png")
+                assert request(url, "/api/qce/start", {"close_qq": True}).get("started") is True
+                tilde_st = wait_for(lambda: (
+                    st if (st := request(url, "/api/qce/status")).get("need_qr") and st.get("qr_mtime", 0) > 0 else None
+                ), seconds=6)
+                code_t, hdrs_t, body_t = _fetch_qr_response(url, tilde_st["qr_mtime"])
+                assert code_t == 200 and hdrs_t.get("content-type") == "image/png" and hdrs_t.get("cache-control") == "no-store"
+                assert body_t == valid_bytes
+                assert request(url, "/api/qce/stop", {"reopen_qq": False}, timeout=12).get("ok")
+
+                # 4) Valid PNG inside install referenced via canonical/symlink path, then online transition clears QR
+                write_launcher(f"二维码已保存到 {valid_qr}")
+                assert request(url, "/api/qce/start", {"close_qq": True}).get("started") is True
+                ok_st = wait_for(lambda: (
+                    st if (st := request(url, "/api/qce/status")).get("need_qr") and st.get("qr_mtime", 0) > 0 else None
+                ), seconds=6)
+                code_ok, hdrs_ok, body_ok = _fetch_qr_response(url, ok_st["qr_mtime"])
+                assert code_ok == 200 and hdrs_ok.get("content-type") == "image/png" and hdrs_ok.get("cache-control") == "no-store"
+                assert body_ok == valid_bytes
+
+                mock.activate()
+                done_st = wait_for(lambda: (
+                    st if (st := request(url, "/api/qce/status")).get("online") else None
+                ), seconds=8)
+                assert done_st.get("need_qr") is False and done_st.get("qr_mtime") == 0, done_st
+                code_gone, _, _ = _fetch_qr_response(url)
+                assert code_gone == 404, code_gone
+            finally:
+                with contextlib.suppress(Exception):
+                    request(url, "/api/qce/stop", {"reopen_qq": False}, timeout=12)
+
+    _run_qce_qr_chrome_preview(binary)
+    print("PASS test_mac_qce_qr_endpoint_and_inline_ui_preview")
+
+
 if __name__ == "__main__":
     import sys
     os.environ["no_proxy"] = "127.0.0.1,localhost"
     binary = Path(sys.argv[1]).resolve()
-    for case in (test_bridge_windowed_recleanse_cutoff_preserves_older_rows_and_checkpoint,
+    for case in (test_mac_qce_qr_endpoint_and_inline_ui_preview,
+                 test_bridge_windowed_recleanse_cutoff_preserves_older_rows_and_checkpoint,
                  test_bridge_ntqq_null_element_properties_preserve_reply_and_forward,
                  test_bridge_group_default_page_size_500_and_deferred_sqlite_sync,
                  recleanse_partial_range_and_ownerless_rows_preserved,

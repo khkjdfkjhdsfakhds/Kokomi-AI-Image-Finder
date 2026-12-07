@@ -483,6 +483,7 @@ namespace TiefseeFilterApp
                 { "online", online },
                 { "need_qr", !online && telemetry.NeedQr },
                 { "qr_path", !online ? telemetry.QrPath : "" },
+                { "qr_mtime", !online && telemetry.NeedQr ? GetMacQceQrMtimeMs(telemetry.QrPath) : 0L },
                 { "qr_url", !online ? telemetry.QrUrl : "" },
                 { "launcher_error", !online ? telemetry.Error : "" },
                 { "launcher_hint", telemetry.Hint },

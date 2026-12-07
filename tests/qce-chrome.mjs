@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { withChrome } from './chrome.mjs';
 
 const [url, home, phase] = process.argv.slice(2);
@@ -7,7 +9,74 @@ const [url, home, phase] = process.argv.slice(2);
 await withChrome(join(home, 'chrome-qce-' + phase), async ({ send, evaluate, wait, click }) => {
   await send('Page.navigate', { url });
   await wait('document.body.dataset.platform === "macos"', 'macOS UI initialization');
-  await wait('document.querySelector("#qceTriggerText")?.textContent.includes("运行中")', 'QCE running status');
+  if (phase !== 'qr_preview') {
+    await wait('document.querySelector("#qceTriggerText")?.textContent.includes("运行中")', 'QCE running status');
+  }
+
+  if (phase === 'qr_preview') {
+    await wait(`(() => {
+      const pop = document.querySelector('#qcePop');
+      const trig = document.querySelector('#qceTrigger');
+      const box = document.querySelector('#qceQrBox');
+      const img = document.querySelector('#qceQrImg');
+      if (!pop || pop.style.display === 'none' || pop.offsetWidth <= 0) return false;
+      if (!trig || !trig.classList.contains('open')) return false;
+      if (!box || box.style.display === 'none' || box.offsetWidth <= 0) return false;
+      if (!img || !img.complete || img.naturalWidth <= 0) return false;
+      const src = img.getAttribute('src') || '';
+      return src.includes('/api/qce/qr?v=');
+    })()`, 'inline QR preview auto-open and image load');
+
+    const firstState = await evaluate(`(() => ({
+      src: document.querySelector('#qceQrImg')?.getAttribute('src') || '',
+      cap: document.querySelector('#qceQrCap')?.textContent || '',
+      subDisplay: document.querySelector('#qceQrSub')?.style.display || '',
+      subText: document.querySelector('#qceQrSub')?.textContent || '',
+      jobText: document.querySelector('#qceJob')?.textContent || '',
+    }))()`);
+    assert.ok(firstState.src.includes('/api/qce/qr?v='), firstState);
+    assert.ok(firstState.cap.includes('请用手机 QQ 扫码登录'), firstState);
+    assert.notEqual(firstState.subDisplay, 'none', firstState);
+    assert.equal(firstState.subText.trim(), '原快登凭据已失效，需手机重扫一次', firstState);
+    assert.equal(firstState.jobText.includes('/qrcode.png'), false, firstState);
+
+    // Manual close must NOT be overridden on subsequent status polls for the same qr_mtime
+    await click('#qceTrigger');
+    await wait('document.querySelector("#qcePop").style.display === "none"', 'manual QR popup close');
+    await delay(1100);
+    const stayedClosed = await evaluate('document.querySelector("#qcePop").style.display === "none"');
+    assert.equal(stayedClosed, true, 'manually closed QR popup must stay closed for same qr_mtime');
+
+    // Notify Python to bump qrcode.png (new image & mtime) -> must auto-reopen with new ?v=
+    await writeFile(join(home, 'qr_ready_refresh.flag'), '1');
+    await wait(`(() => {
+      const pop = document.querySelector('#qcePop');
+      const trig = document.querySelector('#qceTrigger');
+      const box = document.querySelector('#qceQrBox');
+      const img = document.querySelector('#qceQrImg');
+      const src = img?.getAttribute('src') || '';
+      return pop && pop.style.display !== 'none' && pop.offsetWidth > 0
+        && trig && trig.classList.contains('open')
+        && box && box.style.display !== 'none' && box.offsetWidth > 0
+        && src.includes('/api/qce/qr?v=') && src !== ${JSON.stringify(firstState.src)}
+        && img.complete && img.naturalWidth > 0;
+    })()`, 'refreshed QR code auto-reopen and image reload');
+
+    // Notify Python to activate QCE online -> QR box must hide and popup must auto-close
+    await writeFile(join(home, 'qr_ready_activate.flag'), '1');
+    await wait(`(() => {
+      const pop = document.querySelector('#qcePop');
+      const trig = document.querySelector('#qceTrigger');
+      const box = document.querySelector('#qceQrBox');
+      const img = document.querySelector('#qceQrImg');
+      return box && box.style.display === 'none'
+        && (!img || !img.hasAttribute('src'))
+        && pop && pop.style.display === 'none'
+        && trig && !trig.classList.contains('open');
+    })()`, 'QR box hidden and popup auto-closed after login', 20000);
+    console.log('PASS Chrome inline QCE QR preview auto-open, reload, manual-close persistence, and auto-close');
+    return;
+  }
 
   if (phase === 'skipped') {
     await click('#qceTrigger');

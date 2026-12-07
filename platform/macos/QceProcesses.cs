@@ -27,10 +27,12 @@ internal static partial class Program
     private static string _macLauncherQrPath = "", _macLauncherQrUrl = "", _macLauncherError = "", _macLauncherHint = "";
     private static int _macDetectedBridgePort;
 
+    private const long MaxMacQceQrBytes = 2L * 1024 * 1024;
     private static readonly Regex AnsiEscapeRe = new(@"\x1B\[[0-9;?]*[ -/]*[@-~]", RegexOptions.Compiled);
     private static readonly Regex BridgePortRe = new(@"(?:bridge\s+ready\s+on\s+port\s+|NapCat\s+bridge:\s*https?://(?:127\.0\.0\.1|localhost):)(\d{2,5})", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex UrlExtractRe = new(@"(https?://[^\s""'<>]+)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex QrPngPathRe = new(@"([/~][^\s""'<>]+?\.png)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex SavedQrPngWithSpacesRe = new(@"二维码已保存到[\s:：]+[""']?((?:~/|/(?!/))[^""'<>]+?\.png)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     internal sealed record MacLauncherTelemetry(
         int Seq, bool Exited, int ExitCode, bool NeedQr,
@@ -52,8 +54,125 @@ internal static partial class Program
         lock (MacLauncherLock)
         {
             _macLauncherNeedQr = false;
+            _macLauncherQrPath = "";
+            _macLauncherQrUrl = "";
             _macLauncherError = "";
         }
+    }
+
+    private static string ExpandMacUserHome(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return "";
+        string trimmed = path.Trim();
+        if (trimmed == "~") return UserHome ?? "";
+        if (trimmed.StartsWith("~/", StringComparison.Ordinal))
+            return string.IsNullOrEmpty(UserHome) ? "" : Path.Combine(UserHome, trimmed.Substring(2));
+        return trimmed;
+    }
+
+    private static string CanonicalizeMacPrefix(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return "";
+        if (path.Equals("/tmp", StringComparison.Ordinal)) return "/private/tmp";
+        if (path.StartsWith("/tmp/", StringComparison.Ordinal)) return "/private" + path;
+        if (path.Equals("/var", StringComparison.Ordinal)) return "/private/var";
+        if (path.StartsWith("/var/", StringComparison.Ordinal)) return "/private" + path;
+        return path;
+    }
+
+    private static bool HasPngMagic(ReadOnlySpan<byte> data)
+        => data.Length >= 4 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47;
+
+    internal static string ResolveMacQceQrPath(string rawPath)
+    {
+        string expanded = ExpandMacUserHome(rawPath);
+        if (string.IsNullOrEmpty(expanded) || !Path.IsPathFullyQualified(expanded) || expanded.StartsWith("//", StringComparison.Ordinal))
+            return "";
+        string fullPath;
+        try { fullPath = Path.GetFullPath(expanded); }
+        catch (Exception) { return ""; }
+        if (!fullPath.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
+            return "";
+        if (NativeMethods.IsSymlinkPath(fullPath))
+            return "";
+
+        string qceDir;
+        lock (MacLauncherLock) { qceDir = _macQceLaunchDir; }
+        if (string.IsNullOrEmpty(qceDir))
+        {
+            lock (_configLock) { qceDir = _config.qce_dir ?? ""; }
+        }
+        qceDir = ExpandMacUserHome(qceDir);
+        if (string.IsNullOrEmpty(qceDir) || !Path.IsPathFullyQualified(qceDir) || qceDir.StartsWith("//", StringComparison.Ordinal))
+            return "";
+        string fullQceDir;
+        try { fullQceDir = Path.GetFullPath(qceDir); }
+        catch (Exception) { return ""; }
+
+        string canonicalQce = LocalMacQcePath(fullQceDir);
+        string canonicalFile = LocalMacQcePath(fullPath);
+        if (canonicalQce.Length == 0 || canonicalFile.Length == 0)
+            return "";
+        canonicalQce = CanonicalizeMacPrefix(canonicalQce.TrimEnd(Path.DirectorySeparatorChar));
+        canonicalFile = CanonicalizeMacPrefix(canonicalFile);
+        if (!canonicalFile.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
+            return "";
+        if (!Within(canonicalFile, canonicalQce) || NativeMethods.IsSymlinkPath(canonicalFile))
+            return "";
+        return canonicalFile;
+    }
+
+    internal static long GetMacQceQrMtimeMs(string rawPath)
+    {
+        string resolved = ResolveMacQceQrPath(rawPath);
+        if (resolved.Length == 0) return 0L;
+        try
+        {
+            var fi = new FileInfo(resolved);
+            if (!fi.Exists || fi.Length < 8 || fi.Length > MaxMacQceQrBytes) return 0L;
+            byte[] magic = new byte[4];
+            using (var fs = new FileStream(resolved, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                int got = 0;
+                while (got < 4)
+                {
+                    int r = fs.Read(magic, got, 4 - got);
+                    if (r <= 0) return 0L;
+                    got += r;
+                }
+            }
+            if (!HasPngMagic(magic)) return 0L;
+            return new DateTimeOffset(fi.LastWriteTimeUtc).ToUnixTimeMilliseconds();
+        }
+        catch (IOException) { return 0L; }
+        catch (UnauthorizedAccessException) { return 0L; }
+    }
+
+    internal static byte[] TryReadMacQceQrPng()
+    {
+        var telemetry = GetMacLauncherTelemetry();
+        if (!telemetry.NeedQr || string.IsNullOrEmpty(telemetry.QrPath)) return null;
+        string resolved = ResolveMacQceQrPath(telemetry.QrPath);
+        if (resolved.Length == 0) return null;
+        try
+        {
+            var fi = new FileInfo(resolved);
+            if (!fi.Exists || fi.Length < 8 || fi.Length > MaxMacQceQrBytes) return null;
+            using var fs = new FileStream(resolved, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var ms = new MemoryStream();
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = fs.Read(buf, 0, buf.Length)) > 0)
+            {
+                if (ms.Length + n > MaxMacQceQrBytes) return null;
+                ms.Write(buf, 0, n);
+            }
+            byte[] data = ms.ToArray();
+            if (data.Length < 8 || !HasPngMagic(data)) return null;
+            return data;
+        }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
     }
 
     // Darwin's struct proc_bsdinfo (sys/proc_info.h, arm64).
@@ -485,48 +604,66 @@ internal static partial class Program
             }
         }
         if (onlyQrArt) return;
-        if (clean.Length > 240) clean = clean[..240];
+        string fullClean = clean.Length > 4096 ? clean[..4096] : clean;
+        string displayClean = clean.Length > 240 ? clean[..240] : clean;
 
         string jobHint = null;
         lock (MacLauncherLock)
         {
             if (seq != _macLauncherSeq) return;
-            var portMatch = BridgePortRe.Match(clean);
+            var portMatch = BridgePortRe.Match(fullClean);
             if (portMatch.Success && int.TryParse(portMatch.Groups[1].Value, out int bport) && bport is >= 1024 and <= 65535)
                 _macDetectedBridgePort = bport;
 
-            bool qrMention = clean.Contains("二维码", StringComparison.Ordinal) ||
-                             clean.Contains("扫码", StringComparison.Ordinal) ||
-                             clean.Contains("qrcode", StringComparison.OrdinalIgnoreCase) ||
-                             clean.Contains("qr code", StringComparison.OrdinalIgnoreCase) ||
-                             clean.Contains("ptlogin2.qq.com", StringComparison.OrdinalIgnoreCase);
+            bool qrMention = fullClean.Contains("二维码", StringComparison.Ordinal) ||
+                             fullClean.Contains("扫码", StringComparison.Ordinal) ||
+                             fullClean.Contains("qrcode", StringComparison.OrdinalIgnoreCase) ||
+                             fullClean.Contains("qr code", StringComparison.OrdinalIgnoreCase) ||
+                             fullClean.Contains("ptlogin2.qq.com", StringComparison.OrdinalIgnoreCase);
             if (qrMention)
             {
                 _macLauncherNeedQr = true;
-                var urlMatch = UrlExtractRe.Match(clean);
+                var urlMatch = UrlExtractRe.Match(fullClean);
                 if (urlMatch.Success) _macLauncherQrUrl = urlMatch.Groups[1].Value;
-                var pngMatch = QrPngPathRe.Match(clean);
-                if (pngMatch.Success) _macLauncherQrPath = pngMatch.Groups[1].Value;
-                _macLauncherHint = clean;
-                jobHint = "等待扫码登录 QQ：" + clean + (_macLauncherQrUrl.Length > 0 && !clean.Contains(_macLauncherQrUrl, StringComparison.Ordinal) ? "（" + _macLauncherQrUrl + "）" : "");
+                string extractedPng = "";
+                foreach (Match pm in QrPngPathRe.Matches(fullClean))
+                {
+                    string candidate = pm.Groups[1].Value;
+                    if (!candidate.StartsWith("//", StringComparison.Ordinal))
+                    {
+                        extractedPng = candidate;
+                        break;
+                    }
+                }
+                if (extractedPng.Length == 0)
+                {
+                    var spaceMatch = SavedQrPngWithSpacesRe.Match(fullClean);
+                    if (spaceMatch.Success) extractedPng = spaceMatch.Groups[1].Value;
+                }
+                if (extractedPng.Length > 0) _macLauncherQrPath = extractedPng;
+                if (fullClean.Contains("快速登录", StringComparison.Ordinal) &&
+                    (fullClean.Contains("失败", StringComparison.Ordinal) || fullClean.Contains("错误", StringComparison.Ordinal)))
+                    _macLauncherError = displayClean;
+                _macLauncherHint = displayClean;
+                jobHint = "等待扫码登录 QQ：" + displayClean + (_macLauncherQrUrl.Length > 0 && !displayClean.Contains(_macLauncherQrUrl, StringComparison.Ordinal) ? "（" + _macLauncherQrUrl + "）" : "");
             }
             else
             {
-                bool errMention = clean.Contains("[Error]", StringComparison.OrdinalIgnoreCase) ||
-                                  clean.Contains("FATAL", StringComparison.OrdinalIgnoreCase) ||
-                                  clean.Contains("Permission denied", StringComparison.OrdinalIgnoreCase) ||
-                                  clean.Contains("Operation not permitted", StringComparison.OrdinalIgnoreCase) ||
-                                  (isStderr && (clean.Contains("Error", StringComparison.OrdinalIgnoreCase) || clean.Contains("失败", StringComparison.Ordinal)));
+                bool errMention = fullClean.Contains("[Error]", StringComparison.OrdinalIgnoreCase) ||
+                                  fullClean.Contains("FATAL", StringComparison.OrdinalIgnoreCase) ||
+                                  fullClean.Contains("Permission denied", StringComparison.OrdinalIgnoreCase) ||
+                                  fullClean.Contains("Operation not permitted", StringComparison.OrdinalIgnoreCase) ||
+                                  (isStderr && (fullClean.Contains("Error", StringComparison.OrdinalIgnoreCase) || fullClean.Contains("失败", StringComparison.Ordinal)));
                 if (errMention)
                 {
-                    _macLauncherError = clean;
-                    _macLauncherHint = clean;
-                    jobHint = clean;
+                    _macLauncherError = displayClean;
+                    _macLauncherHint = displayClean;
+                    jobHint = displayClean;
                 }
                 else if (!_macLauncherNeedQr)
                 {
-                    _macLauncherHint = clean;
-                    jobHint = "正在启动 QCE：" + clean;
+                    _macLauncherHint = displayClean;
+                    jobHint = "正在启动 QCE：" + displayClean;
                 }
             }
         }

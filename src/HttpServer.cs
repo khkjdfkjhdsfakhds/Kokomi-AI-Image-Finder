@@ -244,6 +244,15 @@ namespace TiefseeFilterApp
                 if (path == "/api/tiefsee_detect") { SendJson(ns, DetectTiefseeForUi()); return; }
                 if (path == "/api/qce/find") { SendJson(ns, FindQceForUi()); return; }
                 if (path == "/api/qce/status") { SendJson(ns, GetQceStatus(ParseQueryStr(query, "account_uin", ""))); return; }
+#if MACOS
+                if (path == "/api/qce/qr")
+                {
+                    byte[] qrPng = TryReadMacQceQrPng();
+                    if (qrPng == null) { SendStatus(ns, 404, "Not Found"); return; }
+                    SendBytes(ns, 200, "image/png", qrPng, "Cache-Control: no-store\r\n");
+                    return;
+                }
+#endif
                 if (path == "/api/qce/groups") { SendJson(ns, GetQceGroupsForUi(ParseQueryInt(query, "include_friends", 0) == 1, ParseQueryStr(query, "account_uin", ""))); return; }
                 if (path == "/api/image_sources") { SendJson(ns, GetImageSources(GetRecordById(ParseQueryInt(query, "id", -1)))); return; }
                 if (path == "/api/export_meta_png")
