@@ -1,4 +1,5 @@
 """T7 (#30): Hardened LAN mobile access, virtual Library switch, snapshot delete binding, and HostActivation IPC."""
+import argparse
 import concurrent.futures
 import hashlib
 import hmac
@@ -7,7 +8,6 @@ import os
 from pathlib import Path
 import socket
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -859,8 +859,14 @@ def test_slice6_packaged_host_activation_and_release_mobile(host_test_app, relea
                 wait_for(lambda: host.control("state")["visible"] and host.control("state")["pairAskCount"] == 1, seconds=10)
                 s1 = host.control("state")
                 assert s1["hasWindow"] is True and s1["hasWebView"] is True, s1
-                wait_for(lambda: "/?lan=ask" in host.control("state")["url"], seconds=10)
-                wait_for(lambda: host.javascript("return document.readyState === 'complete'"), seconds=10)
+                def shown(sequence):
+                    return host.javascript(rf"""
+                        return typeof pairAsk !== 'undefined' && pairAsk?.seq === {sequence}
+                            && document.querySelector('#pairAskModal').style.display === 'flex'
+                            && /^\d{{3}} \d{{3}}$/.test(document.querySelector('#pairAskBody .pa-code')?.textContent);
+                    """)
+
+                wait_for(lambda: shown(1), seconds=10)
                 # Backend retains unconsumed ask sequence so cold-spawned WebView can read code immediately
                 st_ask = request(host.url, "/api/lan/status")
                 assert st_ask["ask"]["ask_seq"] == 1 and st_ask["ask"]["unconsumed"] is True and len(st_ask["code"]) == 6, st_ask
@@ -868,9 +874,9 @@ def test_slice6_packaged_host_activation_and_release_mobile(host_test_app, relea
                 pair_device_via_code(host.url, lan_port, ua="KokomiViewer/2.0 (Android 14; ColdWake)", want_token=True)
                 st_paired = request(host.url, "/api/lan/status")
                 assert st_paired["ask"]["unconsumed"] is False and st_paired["ask"]["paired"] is True, st_paired
-
-                # Attach a JS listener in live WebView to observe pair-ask wake events in warm states
-                assert host.javascript("window.__pairAskEvents = 0; window.addEventListener('kokomi:pair-ask', () => { window.__pairAskEvents++; }); return true;")
+                wait_for(lambda: host.javascript(
+                    "return document.querySelector('#pairAskModal').style.display === 'none';"
+                ), seconds=8)
 
                 # State (b): Closed-to-menu-bar (window != nil, visible == false)
                 host.control("close")
@@ -880,13 +886,13 @@ def test_slice6_packaged_host_activation_and_release_mobile(host_test_app, relea
                 p2, _, b2 = lan_http(lan_port, "POST", "/api/lan/pair_ask", {}, headers={"User-Agent": "KokomiViewer/2.0 (Android 14; ClosedWake)"})
                 assert p2 == 200 and json.loads(b2).get("ok") is True, b2
                 wait_for(lambda: host.control("state")["visible"] and host.control("state")["pairAskCount"] == 2, seconds=10)
-                wait_for(lambda: host.javascript("return window.__pairAskEvents >= 1"), seconds=5)
+                wait_for(lambda: shown(2), seconds=5)
 
                 # State (a): Already open / backgrounded (visible == true)
                 p3, _, b3 = lan_http(lan_port, "POST", "/api/lan/pair_ask", {}, headers={"User-Agent": "KokomiViewer/2.0 (Android 14; OpenWake)"})
                 assert p3 == 200 and json.loads(b3).get("ok") is True, b3
                 wait_for(lambda: host.control("state")["visible"] and host.control("state")["pairAskCount"] == 3, seconds=10)
-                wait_for(lambda: host.javascript("return window.__pairAskEvents >= 2"), seconds=5)
+                wait_for(lambda: shown(3), seconds=5)
 
                 assert_zero_error_logs(data)
             finally:
@@ -921,25 +927,16 @@ def test_slice6_packaged_host_activation_and_release_mobile(host_test_app, relea
 
 
 def main():
-    args = sys.argv[1:]
-    host_test_app = None
-    release_app = None
-    binary = None
-    i = 0
-    while i < len(args):
-        if args[i] == "--app" and i + 1 < len(args):
-            host_test_app = Path(args[i + 1]).resolve()
-            i += 2
-        elif args[i] == "--release-app" and i + 1 < len(args):
-            release_app = Path(args[i + 1]).resolve()
-            i += 2
-        elif binary is None:
-            binary = Path(args[i]).resolve()
-            i += 1
-        else:
-            raise SystemExit(f"Unknown argument: {args[i]}")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("backend", nargs="?", type=Path)
+    parser.add_argument("--app", type=Path, help="host-test bundle for native foreground activation")
+    parser.add_argument("--release-app", type=Path, help="production bundle with embedded mobile HTML")
+    args = parser.parse_args()
+    if not (args.backend or args.app or args.release_app):
+        parser.error("provide a backend or at least one app bundle")
 
-    if binary is not None:
+    if args.backend is not None:
+        binary = args.backend.resolve(strict=True)
         test_slice1_default_off_loopback_and_embedded_mobile(binary)
         test_slice2_atomic_pairing_security_matrix_hmac_and_android(binary)
         test_slice3_authenticated_mobile_routes_and_virtual_library_switch(binary)
@@ -947,8 +944,11 @@ def main():
         test_slice5_pre_commit_revocation_races(binary)
         test_slice6_headless_pair_ask_rate_limit_and_wait(binary)
 
-    if host_test_app is not None or release_app is not None:
-        test_slice6_packaged_host_activation_and_release_mobile(host_test_app, release_app)
+    if args.app is not None or args.release_app is not None:
+        test_slice6_packaged_host_activation_and_release_mobile(
+            args.app.resolve(strict=True) if args.app else None,
+            args.release_app.resolve(strict=True) if args.release_app else None,
+        )
 
 
 if __name__ == "__main__":

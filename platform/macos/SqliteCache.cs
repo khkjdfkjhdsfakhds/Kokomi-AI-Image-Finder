@@ -628,6 +628,9 @@ internal static partial class Program
         SqliteNative.ExecOrThrow(db, @"
             CREATE INDEX IF NOT EXISTS idx_file_dev_ino ON file(st_dev, st_ino) WHERE st_ino != 0;
             CREATE INDEX IF NOT EXISTS idx_file_ai_src_mver ON file(source, model_ver) WHERE source != 'none';
+            CREATE INDEX IF NOT EXISTS idx_libimg_rep_file ON library_image(rep_file_id);
+            CREATE INDEX IF NOT EXISTS idx_libimg_key_rep_path ON library_image(library_key, rep_path);
+            CREATE INDEX IF NOT EXISTS idx_analysis_tomato_src_path ON file_analysis(tomato_src_path) WHERE tomato_src_path != '';
             CREATE INDEX IF NOT EXISTS idx_libimg_key_prompt_key ON library_image(library_key, prompt_key) WHERE prompt_key NOT IN (0, 1);
             CREATE INDEX IF NOT EXISTS idx_trash_item_status_exp ON trash_item(status, expires_at_ms);
             CREATE INDEX IF NOT EXISTS idx_trash_file_identity ON trash_file(file_id, st_dev, st_ino, mtime, size);
@@ -2330,7 +2333,7 @@ internal static partial class Program
                     if (distinctAiSources.Count > 0)
                     {
                         using var staleAiStmt = new SqliteStmtScope(db,
-                            "SELECT dir_path, path, mtime, size, st_dev, st_ino FROM file WHERE source = ?1 AND model_ver < ?2;");
+                            "SELECT dir_path, path, mtime, size, st_dev, st_ino FROM file WHERE source = ?1 AND source != 'none' AND model_ver < ?2;");
                         for (int i = 0; i < distinctAiSources.Count; i++)
                         {
                             string aiSrc = distinctAiSources[i];

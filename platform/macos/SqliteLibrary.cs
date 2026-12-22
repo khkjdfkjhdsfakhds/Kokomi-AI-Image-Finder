@@ -2547,6 +2547,9 @@ internal static partial class Program
         public int StarredCount;
     }
 
+    private static long _macQueryLockWaitTicks;
+    private static long _macQueryLockAcquisitions;
+
     private static Dictionary<string, object> QueryRecordsMac(FilterSpec spec, int page, int pageSize, string jumpDate, int jumpId)
     {
         pageSize = ClampPageSize(pageSize);
@@ -2589,8 +2592,11 @@ internal static partial class Program
 
         if (!impossible)
         {
+            long lockStarted = Stopwatch.GetTimestamp();
             lock (_cacheFileLock)
             {
+                Interlocked.Add(ref _macQueryLockWaitTicks, Stopwatch.GetTimestamp() - lockStarted);
+                Interlocked.Increment(ref _macQueryLockAcquisitions);
                 IntPtr db = EnsureCacheDbOpenedLocked();
                 EnsureLibraryPhEvaluatedLocked(db, ctx.LibraryKey);
                 bool canFastPage = !ctx.NeedCSharpVerify && !wantStack && string.IsNullOrEmpty(jumpDate) && jumpId <= 0 && transMatches.Count == 0;
@@ -4936,7 +4942,7 @@ internal static partial class Program
             SELECT f.file_id, f.path, f.mtime, f.size, f.qq_media_key
             FROM file_analysis fa
             JOIN file f ON f.file_id = fa.file_id
-            WHERE fa.tomato_src_path = ?1;"))
+            WHERE fa.tomato_src_path = ?1 AND fa.tomato_src_path != '';"))
         {
             foreach (string p in changedPaths)
             {

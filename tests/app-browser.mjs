@@ -95,7 +95,14 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
   const firstLibrary = await evaluate('document.querySelector("#folderInput").value');
   await evaluate(`(() => { const field = document.querySelector('#folderInput'); field.value = ${JSON.stringify(secondLibrary)}; field.focus(); })()`);
   await key('Enter', 'Enter', 13);
-  await wait('currentItems.length === 1 && currentItems[0].name === "plain.png"', 'second library scan');
+  await wait(`!isScanning && lastScannedFolder === ${JSON.stringify(secondLibrary)} &&
+    document.querySelector('#sourceFilter').value === 'meta' && currentItems.length === 0`, 'fresh library defaults to metadata');
+  await evaluate(`(() => {
+    const source = document.querySelector('#sourceFilter');
+    source.value = 'all';
+    source.dispatchEvent(new Event('change'));
+  })()`);
+  await wait('currentItems.length === 1 && currentItems[0].name === "plain.png"', 'all sources shows the plain image');
   await click('#ffTrigger');
   await click(`.ff-item[title=${JSON.stringify(firstLibrary)}]`);
   await wait('currentItems.length === 5 && currentItems.filter(item => item.starred).length === 1', 'saved library switch and star persistence');

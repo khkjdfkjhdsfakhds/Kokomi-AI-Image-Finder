@@ -63,17 +63,25 @@ python3 -m pip install Pillow
 ./scripts/verify-macos.sh
 ```
 
-脚本使用临时用户目录、合成图片与聊天记录、隔离剪贴板、临时 APFS/FAT32 卷和独立浏览器配置。验证脚本会选用本机 Chrome 或 Edge。也可通过 `KOKOMI_CHROME` 指定 Chromium 可执行文件。缺少浏览器时，输出会列出跳过的浏览器流程，并继续验证 HTTP、原生接口和应用生命周期。
+脚本使用临时用户目录、合成图片与聊天记录、隔离剪贴板、临时 APFS/FAT32 卷和独立浏览器配置。验证脚本会选用本机 Chrome 或 Edge，也可通过 `KOKOMI_CHROME` 指定 Chromium 可执行文件。
 
 调试时可直接运行后端，使用 `--data-dir=绝对路径` 隔离数据，`--port=0` 选择空闲端口，`--no-browser` 关闭自动打开浏览器，`--dev` 优先读取当前目录的 `web/index.html`。完整验收脚本还会隔离用户目录，以免发现真实的 QQ 或 QCE 文件。应用包接受同样的参数。`--no-browser` 启动时仅运行后台，从 Dock 或菜单栏仍可打开主窗口。
 
-`./scripts/verify-macos.sh` 默认仅构建并验证带测试入口的包（`KOKOMI_BUILD_HOST_TESTING=1`）。验证不带测试钩子的生产正式包与独立窗口原生快捷键链时，请额外运行：
+`./scripts/verify-macos.sh` 默认验证独立窗口快捷键、生产包内嵌手机页和桌面与手机接口。也可分别验证指定的应用包。
 
 ```sh
 python3 -u tests/app.py "$PWD/dist/Kokomi-AI-Image-Finder.app" --release
 KOKOMI_BUILD_HOST_TESTING=1 ./scripts/build-macos.sh "$PWD/dist/host-test"
 python3 -u tests/app.py "$PWD/dist/host-test/Kokomi-AI-Image-Finder.app" --keyboard
 ```
+
+大库基准会在临时目录构建 v1.44 并创建 20 万多张合成图片。测试结束时清理临时目录。
+
+```sh
+python3 -u tests/v2_benchmark_200k.py dist/Kokomi-AI-Image-Finder.app/Contents/Resources/Backend/Kokomi.Backend
+```
+
+在 Windows 上可用 `powershell -ExecutionPolicy Bypass -File build.ps1 -BuildOnly -NoPause` 编译程序和安装包。程序在 `obj` 下，可传入 `--port=0`、`--data-dir=<临时目录>` 和 `--no-browser` 运行独立测试实例。
 
 完整已知限制、待修复缺陷列表与测试盲区请参见 [开发交接与问题台账](handoff/README.md)。
 

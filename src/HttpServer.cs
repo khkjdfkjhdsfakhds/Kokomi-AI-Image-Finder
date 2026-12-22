@@ -261,6 +261,16 @@ namespace TiefseeFilterApp
                 }
 #if MACOS
                 if (path == "/api/health") { SendJson(ns, MacHealth()); return; }
+#else
+                if (path == "/api/health")
+                {
+                    SendJson(ns, new Dictionary<string, object>
+                    {
+                        { "app", "Kokomi-AI-Image-Finder" }, { "run_id", RunId },
+                        { "pid", Process.GetCurrentProcess().Id }, { "port", Port }
+                    });
+                    return;
+                }
 #endif
                 if (path == "/api/config")
                 {
@@ -417,6 +427,9 @@ namespace TiefseeFilterApp
 #if MACOS
                             { "tomato_count", _tomatoCount }, { "tomato_done", _tomatoDone }, { "tomato_total", _tomatoTotal }, { "tomato_running", _tomatoRunning },
                             { "reconcile_telemetry", BuildReconcileTelemetryPayloadLocked() },
+                            { "full_reproject_count_total", Interlocked.Read(ref _macFullReprojectCountTotal) },
+                            { "query_lock_acquisitions", Interlocked.Read(ref _macQueryLockAcquisitions) },
+                            { "query_lock_wait_ms", Interlocked.Read(ref _macQueryLockWaitTicks) * 1000.0 / Stopwatch.Frequency },
                             { "ph_telemetry", BuildPhTelemetryPayloadMac() },
 #endif
                             { "sim_done", _simDone }, { "sim_total", _simTotal }, { "sim_running", _simRunning }, { "sim_enabled", _config.sim_index },

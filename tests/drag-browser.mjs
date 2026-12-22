@@ -4,13 +4,18 @@ import { withChrome } from './chrome.mjs';
 
 const [url, home, scrambled, ordinary, disguised] = process.argv.slice(2);
 await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) => {
+  const config = await (await fetch(url + '/api/config')).json();
+  const state = { folder: config.last_folder, source: 'all' };
+  await send('Page.addScriptToEvaluateOnNewDocument', {
+    source: `localStorage.setItem(${JSON.stringify('tf_library_state:' + state.folder)}, ${JSON.stringify(JSON.stringify(state))});`
+  });
   await send('Page.navigate', { url });
   await wait('document.querySelectorAll("#grid .card").length >= 2 && currentItems.some(item => item.name === "隐写.jpg")', 'library grid');
   const gridCount = await evaluate('currentItems.length');
   const id = await evaluate('currentItems.find(item => item.name === "隐写.jpg").id');
   const selector = `#grid .card[data-id="${id}"]`;
   await click(selector);
-  await wait(`dragInfoCache.has(${id})`, 'drag-out metadata');
+  await wait(`selectedItem?.id === ${id} && dragInfoCache.has(dragKey(selectedItem))`, 'drag-out metadata');
   const download = await evaluate(`(() => {
     const card = document.querySelector(${JSON.stringify(selector)});
     const data = new DataTransfer();

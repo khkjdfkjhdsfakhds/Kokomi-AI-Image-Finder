@@ -147,10 +147,13 @@ def test(binary):
         workload, next_library = home / "索引暂停", home / "切换扫描"
         workload.mkdir()
         next_library.mkdir()
+        # Keep the load fixture separate from the sprite used in cross-library similarity checks.
+        load_image = home / "index-load.png"
+        Image.new("RGBA", sprite.size, (44, 76, 112, 255)).save(load_image, compress_level=0)
         for i in range(240):
-            os.link(a / "alpha.png", workload / f"index-{i}.png")
+            os.link(load_image, workload / f"index-{i}.png")
         for i in range(900):
-            os.link(a / "alpha.png", next_library / f"scan-{i}.png")
+            os.link(load_image, next_library / f"scan-{i}.png")
         frozen = {"alpha.png": (a / "alpha.png").read_bytes(),
                   "scrambled.png": (a / "scrambled.png").read_bytes()}
 
@@ -290,10 +293,9 @@ def test(binary):
             forced_tiny = request(url, "/api/drop_untomato", {"id": tiny_drop["id"]})
             assert forced_tiny.get("ok") and forced_tiny["item"].get("untomato"), forced_tiny
 
-            sim_target_id = request(url, "/api/query", {"source": "all", "page": 1})["items"][0]["id"]
             same_match_id = {it["name"]: it for it in request(url, "/api/query", {"source": "all", "page_size": 50})["items"]}["00_same_lib_match.png"]["id"]
             def sim_global_resolved():
-                res = request(url, "/api/query", {"similar_to": same_match_id, "similar_scope": "all", "similar_threshold": 90})
+                res = request(url, "/api/query", {"similar_to": same_match_id, "similar_scope": "all", "similar_threshold": 90, "page_size": 60})
                 by_name = {it["name"]: it for it in res["items"]}
                 return by_name if "00_same_lib_match.png" in by_name and "rotated.png" in by_name else None
             sg = wait_for(sim_global_resolved, seconds=25)

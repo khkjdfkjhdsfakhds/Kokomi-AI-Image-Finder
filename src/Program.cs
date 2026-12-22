@@ -76,7 +76,7 @@ namespace TiefseeFilterApp
         }
         private static readonly string AppDir = Path.GetDirectoryName(Process.GetCurrentProcess().MainModule.FileName);
 #if !MACOS
-        private static string DataDir { get { return AppDir; } }
+        private static string DataDir = AppDir;
 #endif
         private static string ConfigPath { get { return Path.Combine(DataDir, "tiefsee_filter_config.json"); } }
         private static string CachePath { get { return Path.Combine(DataDir, "tiefsee_filter_cache.jsonl"); } }
@@ -170,6 +170,11 @@ namespace TiefseeFilterApp
         private static void Main(string[] args)
         {
             ParseCommandLine(args);
+            if (DataDir != AppDir)
+            {
+                DataDir = Path.GetFullPath(DataDir);
+                Directory.CreateDirectory(DataDir);
+            }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e) { LogError("未处理异常（程序将退出）", e.ExceptionObject as Exception); };
@@ -285,11 +290,8 @@ namespace TiefseeFilterApp
             {
                 string a = (raw ?? "").Trim();
                 int p;
-                if (a.StartsWith("--port=", StringComparison.OrdinalIgnoreCase) && int.TryParse(a.Substring(7), out p) && p > 0 && p < 65536) Port = p;
-#if MACOS
-                else if (a.Equals("--port=0", StringComparison.OrdinalIgnoreCase)) Port = 0;
+                if (a.StartsWith("--port=", StringComparison.OrdinalIgnoreCase) && int.TryParse(a.Substring(7), out p) && p >= 0 && p < 65536) Port = p;
                 else if (a.StartsWith("--data-dir=", StringComparison.OrdinalIgnoreCase) && a.Length > 11) DataDir = a.Substring(11);
-#endif
                 else if (a.Equals("--no-browser", StringComparison.OrdinalIgnoreCase)) _openBrowserOnStart = false;
                 else if (a.Equals("--autostart", StringComparison.OrdinalIgnoreCase)) { _startedByAutoStart = true; _openBrowserOnStart = false; }
                 else if (a.Equals("--dev", StringComparison.OrdinalIgnoreCase)) _devMode = true;

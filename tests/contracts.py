@@ -273,7 +273,11 @@ def test(binary):
             assert request(url, "/api/sync_health")["ok"]
             assert request(url, "/api/qce/open_dir", {})["ok"]
             assert request(url, "/api/open_qce", {})["need_setup"]
-            assert "launcher-user.sh" in request(url, "/api/pick_qce_launcher", {})["error"]
+            windows_only = "/api/pick_qce_launcher"
+            assert "launcher-user.sh" in request(url, windows_only, {})["error"]
+            success_evidence = os.environ.get("KOKOMI_API_EVIDENCE")
+            if success_evidence:
+                Path(success_evidence + ".platform-rejections").write_text(windows_only + "\n", encoding="utf-8")
             for action in ("start", "stop"):
                 response = request(url, f"/api/qce/{action}", {"close_qq": True})
                 assert "自动开关 QCE" in response["error"], response

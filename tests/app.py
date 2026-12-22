@@ -287,6 +287,9 @@ def test(app, *, window_only=False, release=False, keyboard=False):
                 }
                 with packaged(app, home, data, plist, background=False, observe=False, env=release_env) as (host, launcher):
                     assert not (data / "host-test").exists(), "Release bundle must not compile HostTestDriver"
+                    assert not (home / "web").exists()
+                    assert not (app / "Contents/Resources/Backend/web").exists()
+                    assert b"/api/m/info" in request(host.url, "/m"), "Release bundle must embed mobile.html"
                     # Verify real Quartz NSWindow >= 400x300 without stealing focus
                     win_info = wait_for(lambda: (
                         lambda proc: json.loads(proc.stdout) if proc.returncode == 0 else None

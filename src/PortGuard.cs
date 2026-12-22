@@ -109,6 +109,7 @@ namespace TiefseeFilterApp
                     // 彻底禁止监听套接字被任何子进程继承（防止常驻托盘的 Tiefsee.exe 持有端口句柄形成僵尸 LISTENING）
                     _listenerNoInherit = NativeMethods.DisableHandleInheritance(l.Server);
                     _listener = l;
+                    Port = ((IPEndPoint)l.LocalEndpoint).Port;
                     return true;
                 }
                 catch (SocketException)

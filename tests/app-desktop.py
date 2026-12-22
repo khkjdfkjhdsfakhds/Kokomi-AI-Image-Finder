@@ -46,17 +46,26 @@ def saved(host, path):
             "return document.querySelector('#toastWrap').textContent;"))) from error
 
 
+def seed_all_source(host, library):
+    # Drag fixtures deliberately contain ordinary pictures as well as metadata-bearing ones.
+    folder = str(library.resolve())
+    state = json.dumps({"folder": folder, "source": "all"})
+    host.javascript(f"localStorage.setItem({json.dumps('tf_library_state:' + folder)}, {json.dumps(state)});")
+
+
 def workflow(host, library, records, nodes):
     downloads = host.home / "Downloads"
     existing = downloads / "comfy_api.json"
     existing.write_bytes(b"existing file")
     select(host, records["comfy.png"]["id"])
     result = downloads / "comfy_api (1).json"
-    click(host, "#btnExportWf")
+    workflow_button = '#sideRel button[onclick="exportWorkflow()"]'
+    wait_for(lambda: host.javascript(f"return !!document.querySelector({json.dumps(workflow_button)});"))
+    click(host, workflow_button)
     saved(host, result)
     assert json.loads(result.read_bytes()) == nodes
     result = downloads / "comfy_api (2).json"
-    click(host, "#btnExportWf")
+    click(host, workflow_button)
     saved(host, result)
     assert json.loads(result.read_bytes()) == nodes
     assert len(list(downloads.iterdir())) == 3
@@ -296,6 +305,7 @@ def side_drag_cancel_and_cleanup(host, library, records, nodes):
     other_lib = host.home / "切换拖拽库"
     other_lib.mkdir(exist_ok=True)
     picture().save(other_lib / "other.png")
+    seed_all_source(host, other_lib)
 
     stealth_id = records["隐写.jpg"]["id"]
     tomato_id = records["混淆.png"]["id"]
@@ -415,6 +425,7 @@ def bridge_boundary(host, library, records, nodes):
     pv_reset_lib = host.home / "页版本重置图库"
     pv_reset_lib.mkdir(exist_ok=True)
     picture().save(pv_reset_lib / "pv_other.png")
+    seed_all_source(host, pv_reset_lib)
     select(host, id)
     side_gesture(host)
     host.javascript(f"""
@@ -541,6 +552,7 @@ def test(app, case):
         (home / "Downloads").mkdir()
         with packaged(app, home, home / "state", plist) as (host, launcher):
             wait_for_web_ui(host)
+            seed_all_source(host, library)
             records = scan(host.url, library, fast_alpha=False)
             wait_for_settled_library(host, min_anim=1, expect_tomato=True)
             host.javascript("location.reload();")
