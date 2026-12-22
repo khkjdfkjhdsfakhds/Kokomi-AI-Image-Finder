@@ -3,13 +3,13 @@ import { join } from 'node:path';
 import { withChrome } from './chrome.mjs';
 
 const [url, home, scrambled, ordinary, disguised] = process.argv.slice(2);
-await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) => {
+await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click, navigate }) => {
   const config = await (await fetch(url + '/api/config')).json();
   const state = { folder: config.last_folder, source: 'all' };
   await send('Page.addScriptToEvaluateOnNewDocument', {
     source: `localStorage.setItem(${JSON.stringify('tf_library_state:' + state.folder)}, ${JSON.stringify(JSON.stringify(state))});`
   });
-  await send('Page.navigate', { url });
+  await navigate(url);
   await wait('document.querySelectorAll("#grid .card").length >= 2 && currentItems.some(item => item.name === "隐写.jpg")', 'library grid');
   const gridCount = await evaluate('currentItems.length');
   const id = await evaluate('currentItems.find(item => item.name === "隐写.jpg").id');

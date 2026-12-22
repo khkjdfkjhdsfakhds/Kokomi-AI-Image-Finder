@@ -12,7 +12,7 @@ const seed = {
   ['tf_library_state:id:' + ai.library_id]: { library_id: ai.library_id, source: 'ai' },
   tf_last_state: { folder: join(home, 'all'), source: 'all' }
 };
-await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) => {
+await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click, navigate }) => {
   await send('Page.addScriptToEvaluateOnNewDocument', { source: `
     if (!sessionStorage.seeded) {
       Object.entries(${JSON.stringify(seed)}).forEach(([key, value]) => localStorage.setItem(key, JSON.stringify(value)));
@@ -39,7 +39,7 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
       return response;
     };
   ` });
-  await send('Page.navigate', { url });
+  await navigate(url);
   await wait('document.querySelectorAll("#grid .card").length === 1 && !isScanning', 'first library loaded');
   const setSource = source => evaluate(`(() => {
     const select = document.querySelector('#sourceFilter');
@@ -149,7 +149,7 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
   await evaluate('lanNewCode()');
   assert.ok(await evaluate('requests.some(([route]) => route === "/api/lan/pairing")'));
   await evaluate("closeLanModal(); sessionStorage.ask = '1'");
-  await send('Page.navigate', { url: url + '/?lan=ask' });
+  await navigate(url + '/?lan=ask');
   await wait('document.querySelector("#pairAskModal").style.display === "flex"', 'pair ask deep link');
   await evaluate("closePairAsk(); sessionStorage.ask = '2'; window.dispatchEvent(new CustomEvent('kokomi:pair-ask'))");
   await wait('document.querySelector("#pairAskModal").style.display === "flex"', 'native pair ask event');

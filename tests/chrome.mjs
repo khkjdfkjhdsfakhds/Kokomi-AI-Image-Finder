@@ -35,11 +35,15 @@ export async function withChrome(profile, visit, extraArgs = []) {
     ws = new WebSocket(targets.find(target => target.type === 'page').webSocketDebuggerUrl);
     await once(ws, 'open');
     const events = [];
+    const loadedDocuments = new Set();
     const pending = new Map();
     let id = 0;
     ws.addEventListener('message', event => {
       const message = JSON.parse(event.data);
       if (message.method === 'Runtime.exceptionThrown') events.push(message.params.exceptionDetails);
+      if (message.method === 'Page.lifecycleEvent' && message.params.name === 'DOMContentLoaded') {
+        loadedDocuments.add(message.params.loaderId);
+      }
       if (!pending.has(message.id)) return;
       const { resolve, reject, timer } = pending.get(message.id);
       pending.delete(message.id);
@@ -62,13 +66,28 @@ export async function withChrome(profile, visit, extraArgs = []) {
       return result.result.value;
     };
     const wait = (expression, label, timeout) => until(() => evaluate(expression), label, timeout);
+    const navigate = async url => {
+      const { loaderId, errorText } = await send('Page.navigate', { url });
+      if (errorText) throw new Error(errorText);
+      if (loaderId) await until(() => loadedDocuments.has(loaderId), 'the new document to load');
+    };
+    const reload = async () => {
+      const currentLoader = async () => (await send('Page.getFrameTree')).frameTree.frame.loaderId;
+      const previous = await currentLoader();
+      await send('Page.reload');
+      await until(async () => {
+        const loader = await currentLoader();
+        return loader !== previous && loadedDocuments.has(loader);
+      }, 'the reloaded document to load');
+    };
     const click = async selector => {
       await wait('!!document.querySelector(' + JSON.stringify(selector) + ')', selector);
       await evaluate('document.querySelector(' + JSON.stringify(selector) + ').click()');
     };
     await send('Runtime.enable');
     await send('Page.enable');
-    await visit({ send, evaluate, wait, click });
+    await send('Page.setLifecycleEventsEnabled', { enabled: true });
+    await visit({ send, evaluate, wait, click, navigate, reload });
     if (events.length) throw new Error('Uncaught browser exceptions: ' + JSON.stringify(events));
   } finally {
     ws?.close();

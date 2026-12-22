@@ -8,7 +8,7 @@ const slice = (scrollLibOrSlice === '--qq-privacy' || scrollLibOrSlice === '--mu
 const scrollLib = slice ? '' : scrollLibOrSlice;
 const singleFolderArg = slice === '--multi-account' ? newImageSrc : '';
 const libBArg = slice === '--per-library-filters' ? extraArg : '';
-await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) => {
+await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click, navigate, reload }) => {
   // Fixtures that predate the v2 defaults supply the source they used to open with.
   if (['', '--option-a-ui', '--placeholder-ui', '--t10-item17-18'].includes(slice)) {
     const cfg = await (await fetch(url + '/api/config')).json();
@@ -32,7 +32,7 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
     await wait("Array.from(document.querySelectorAll('#grid .card img')).every(img => img.complete && img.naturalWidth > 0)", label);
     await evaluate('layoutMasonry()');
   };
-  await send('Page.navigate', { url });
+  await navigate(url);
   if (slice === '--return-position') {
     const oriDir = newImageSrc;
     const targetName = extraArg;
@@ -342,7 +342,7 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
     await click(`.ff-item[title=${JSON.stringify(newImageSrc)}]`);
     await wait('!isScanning && document.querySelector("#folderInput").value === ' + JSON.stringify(newImageSrc) + ' && document.querySelector("#sideTitle").textContent === "a2222222222222222222222222222222.png"', 'switched back to Library A');
 
-    await send('Page.reload');
+    await reload();
     await wait('!isScanning && typeof currentItems !== "undefined" && document.querySelectorAll("#grid .card").length === 2 && document.querySelector("#sideTitle")?.textContent === "a2222222222222222222222222222222.png"', 'Library A reloaded');
     const retained = await evaluate(`({
       origin: document.querySelector('#originFilter').value,
@@ -516,7 +516,7 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
     await click('#ffTrigger');
     await click('.ff-item[data-lib-kind="qq_multi"]');
     await wait('currentLibKind === "qq_multi" && !isScanning && document.querySelector("#promptInput").value === "bravo" && document.querySelector("#accountFilter").value === ' + JSON.stringify(acctB), 'qq_multi restores isolated filter state by library_id');
-    await send('Page.reload');
+    await reload();
     await wait('currentLibKind === "qq_multi" && !isScanning && document.querySelector("#promptInput")?.value === "bravo" && currentItems.length === 1', 'reload restores qq_multi and isolated filter');
     console.log('PASS Chrome native custom qq_multi picker (guide & dropdown), >=2 guard, zero 3rd-account leakage, and per-library_id filter isolation');
     return;
@@ -856,7 +856,7 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
   await click('#ffTrigger');
   await click('.ff-item[title$="测试库甲"]');
   await wait('document.querySelector("#promptInput").value === "青空" && document.querySelector("#sideTitle").textContent === "角色.png"', 'restored search and selection after library switch');
-  await send('Page.reload');
+  await reload();
   await wait('document.querySelector("#promptInput")?.value === "青空" && document.querySelector("#sideTitle")?.textContent === "角色.png"', 'restored search and selection after browser reload');
   if (scrollLib && newImageSrc) {
     await evaluate(`(() => {

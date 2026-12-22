@@ -6,8 +6,8 @@ const args = process.argv.slice(2);
 if (args[0] === '--release') {
   const [url, home, expectedCountText] = args.slice(1);
   const expectedCount = Number(expectedCountText || 0);
-  await withChrome(join(home, 'chrome-release'), async ({ send, evaluate, wait, click }) => {
-    await send('Page.navigate', { url });
+  await withChrome(join(home, 'chrome-release'), async ({ evaluate, wait, click, navigate }) => {
+    await navigate(url);
     await wait('document.body?.dataset?.platform === "macos"', 'macOS UI initialization');
     await wait('!isScanning && document.querySelectorAll("#grid .card").length >= ' + expectedCount, 'release grid cards');
     await wait('Array.from(document.querySelectorAll("#grid .thumb-box img")).every(img => img.complete && img.naturalWidth > 0)', 'release thumbnails');
@@ -21,7 +21,7 @@ if (args[0] === '--release') {
 }
 
 const [url, home, secondLibrary, dropped] = args;
-await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) => {
+await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click, navigate }) => {
   const key = async (key, code, windowsVirtualKeyCode) => {
     for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key, code, windowsVirtualKeyCode });
   };
@@ -31,7 +31,7 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
     return `#grid .card[data-id="${id}"]`;
   };
 
-  await send('Page.navigate', { url });
+  await navigate(url);
   await wait('document.body.dataset.platform === "macos"', 'macOS UI initialization');
   await wait('document.querySelector("#btnTiefsee").textContent.includes("绑定看图应用")', 'macOS viewer binding');
   assert.match(await evaluate('document.querySelector(\'button[onclick*="revealSelected"]\').title'), /Finder/);

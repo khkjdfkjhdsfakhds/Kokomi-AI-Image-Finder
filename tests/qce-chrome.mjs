@@ -6,8 +6,8 @@ import { withChrome } from './chrome.mjs';
 
 const [url, home, phase] = process.argv.slice(2);
 
-await withChrome(join(home, 'chrome-qce-' + phase), async ({ send, evaluate, wait, click }) => {
-  await send('Page.navigate', { url });
+await withChrome(join(home, 'chrome-qce-' + phase), async ({ evaluate, wait, click, navigate }) => {
+  await navigate(url);
   await wait('document.body.dataset.platform === "macos"', 'macOS UI initialization');
   if (phase !== 'qr_preview') {
     await wait('document.querySelector("#qceTriggerText")?.textContent.includes("运行中")', 'QCE running status');
