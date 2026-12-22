@@ -764,6 +764,12 @@ namespace TiefseeFilterApp
                 if (path == "/api/open_filtered_tiefsee")
                 {
                     if (NeedInstallTiefsee(body)) { SendJson(ns, new Dictionary<string, object> { { "need_tiefsee", true } }); return; }
+#if MACOS
+                    int vStatus;
+                    var vRes = HandleMacOpenFilteredViewer(body, out vStatus);
+                    SendJson(ns, vRes, vStatus);
+                    return;
+#else
                     var vspec = ParseFilterSpec(body);
                     var vids = GetBodyIntList(body, "ids");
                     var targets = ResolveTargetRecords(vspec, vids);
@@ -777,9 +783,16 @@ namespace TiefseeFilterApp
                     }
                     SendJson(ns, OpenFilteredInViewer(targets, GetBodyInt(body, "selected_id", -1), GetBodyStr(body, "selected_path", ""), GetBodyInt(body, "fallback_id", -1), GetBodyBool(body, "use_tiefsee", _config.use_tiefsee)));
                     return;
+#endif
                 }
                 if (path == "/api/batch_export")
                 {
+#if MACOS
+                    int bStatus;
+                    var bRes = HandleMacBatchExport(body, out bStatus);
+                    SendJson(ns, bRes, bStatus);
+                    return;
+#else
                     var ids = GetBodyIntList(body, "ids");
                     string mode = GetBodyStr(body, "mode", "copy");
                     var xl = ResolveTargetRecords(ParseFilterSpec(body), ids);
@@ -787,6 +800,7 @@ namespace TiefseeFilterApp
                         xl = OnePerSame(xl);
                     SendJson(ns, BatchExportMatched(mode, xl, ids.Count > 0, GetBodyStr(body, "target_dir", "").Trim(), GetBodyInt(body, "expected_count", -1)));
                     return;
+#endif
                 }
                 // 批量复制 / 移动先选目标文件夹，前端再弹确认框（写清张数、条件、目标），确认后带着 target_dir 与 expected_count 执行
                 if (path == "/api/pick_export_dir")
@@ -798,15 +812,33 @@ namespace TiefseeFilterApp
                 }
                 if (path == "/api/undo_move") { SendJson(ns, UndoLastMove()); return; }
                 // 删除图片 = 放进临时回收站（ImageTrash.cs / MacTrash.cs），24 小时后才彻底删除；期间可以还原
-                if (path == "/api/delete_images") { SendJson(ns, MoveToTrash(body)); return; }
+                if (path == "/api/delete_images")
+                {
+#if MACOS
+                    int dStatus;
+                    var dRes = HandleMacDeleteImages(body, out dStatus);
+                    SendJson(ns, dRes, dStatus);
+                    return;
+#else
+                    SendJson(ns, MoveToTrash(body));
+                    return;
+#endif
+                }
                 if (path == "/api/trash/restore") { SendJson(ns, RestoreTrash(body)); return; }
                 if (path == "/api/trash/purge") { SendJson(ns, PurgeTrashNow(body)); return; }
                 if (path == "/api/count")
                 {
+#if MACOS
+                    int cStatus;
+                    var cRes = HandleMacCountManifest(body, out cStatus);
+                    SendJson(ns, cRes, cStatus);
+                    return;
+#else
                     var ids = GetBodyIntList(body, "ids");
                     var cl = ResolveTargetRecords(ParseFilterSpec(body), ids);
                     SendJson(ns, new Dictionary<string, object> { { "count", cl.Count }, { "count_one", OnePerSame(cl).Count } });
                     return;
+#endif
                 }
                 if (path == "/api/open_folder") { SendJson(ns, OpenFolderInExplorer(GetBodyStr(body, "dir", ""))); return; }
                 if (path == "/api/reveal") { var rec = GetRecordById(GetBodyInt(body, "id", -1)); SendJson(ns, RevealInExplorer(rec == null ? "" : rec.path)); return; }
@@ -886,7 +918,8 @@ namespace TiefseeFilterApp
             if (dict.Contains("ok") && dict["ok"] is bool && !(bool)dict["ok"]) return true;
             return false;
         }
-        private static void SendJson(NetworkStream ns, object obj) { SendBytes(ns, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(NewJson().Serialize(obj)), "Cache-Control: no-store\r\n", !IsErrorJsonPayload(obj)); }
+        private static void SendJson(NetworkStream ns, object obj) { SendJson(ns, obj, 200); }
+        private static void SendJson(NetworkStream ns, object obj, int statusCode) { SendBytes(ns, statusCode, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(NewJson().Serialize(obj)), "Cache-Control: no-store\r\n", statusCode >= 200 && statusCode < 400 && !IsErrorJsonPayload(obj)); }
         private static void SendStatus(NetworkStream ns, int code, string msg) { SendBytes(ns, code, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes(msg), null, false); }
         private static void SendBytes(NetworkStream ns, int code, string contentType, byte[] data, string extraHeaders, bool recordVerification = true)
         {

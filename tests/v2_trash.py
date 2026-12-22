@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.error import HTTPError
 
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
@@ -548,14 +549,19 @@ def test_path_swap_before_stage_and_symlink_swap(binary):
             assert del_sym.get("error") and not del_sym.get("ok"), del_sym
             assert victim.exists() and victim.read_bytes() == victim_bytes
 
-            # 5) Batch move on trashed item MUST be rejected
+            # 5) Batch move on trashed item MUST be rejected (HTTP 400/409 + JSON error)
             t_any = next(iter(_query_map(url, source="trash")[0].values()))
-            mv_res = request(
-                url,
-                "/api/batch_export",
-                {"mode": "move", "source": "trash", "ids": [t_any["id"]], "target_dir": str(home / "mv_dst"), "expected_count": 1},
-            )
-            assert mv_res.get("error") and not mv_res.get("ok"), mv_res
+            try:
+                mv_res = request(
+                    url,
+                    "/api/batch_export",
+                    {"mode": "move", "source": "trash", "ids": [t_any["id"]], "target_dir": str(home / "mv_dst"), "expected_count": 1},
+                )
+                raise AssertionError(f"Expected 400/409 rejection for trash move, got 200: {mv_res}")
+            except HTTPError as err:
+                assert err.code in (400, 409), err.code
+                mv_res = json.loads(err.read().decode("utf-8"))
+                assert mv_res.get("error") and not mv_res.get("ok"), mv_res
             _assert_zero_log_errors(data)
     print("PASS T2 Slice 2c: pre-stage path swap, symlink swap/rejection, and trash move guard")
 

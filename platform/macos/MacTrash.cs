@@ -1942,6 +1942,27 @@ internal static partial class Program
         return false;
     }
 
+    private static bool IsPhysicalIdentityTrashedMac(long fileId, string path, in PosixFileIdentity id)
+    {
+        if (_trashBlocked || _trashCount == 0) return false;
+        lock (_macTrashLock)
+        {
+            foreach (var it in _macTrashItems)
+            {
+                foreach (var f in it.Files)
+                {
+                    if (f.State != "active" && f.State != "purging" && f.State != "staged") continue;
+                    bool locMatch = (fileId > 0 && f.FileId > 0 && f.FileId == fileId)
+                        || (!string.IsNullOrEmpty(path) && string.Equals(f.Path, path, PathComparison));
+                    if (!locMatch) continue;
+                    if (f.StDev == id.Dev && f.StIno == id.Ino && f.Mtime == id.MtimeTicks && f.Size == id.Size)
+                        return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static bool IsEntryTrashedMac(SimEntry e)
     {
         if (e == null || _trashBlocked || _trashCount == 0) return false;
@@ -2305,6 +2326,14 @@ internal static partial class Program
                 return TrashError("选中的图片已经不在了，请重新选择。");
             }
 
+            return CommitSoftDeleteCandidatesMac(candidates, curLibKey, curFolder, curKind, curRoots);
+        }
+    }
+
+    private static Dictionary<string, object> CommitSoftDeleteCandidatesMac(
+        List<SoftDeleteCandidate> candidates,
+        string curLibKey, string curFolder, string curKind, List<string> curRoots)
+    {
             // Phase 3: Single atomic SQLite transaction committing trash_item + trash_file + cross-library hiding/re-election
             long now = NowUnixMs();
             long expiresAt = now + TrashKeepMs;
@@ -2432,6 +2461,89 @@ internal static partial class Program
                 { "trash_ids", trashIds },
                 { "files", totalFiles }
             };
+    }
+
+    private static Dictionary<string, object> MoveToTrashWithManifestMac(
+        MacBatchManifest manifest, List<MacBatchManifestTarget> targets, Dictionary<string, object> body, out int statusCode)
+    {
+        statusCode = 200;
+        string err = TrashPrecheckMac(body, out bool blocked);
+        if (err != null) return blocked ? TrashBlockedError() : TrashError(err);
+
+        if (targets == null || targets.Count == 0)
+            return TrashError("选中的图片已经不在了，请重新选择。");
+
+        lock (_moveLock)
+        {
+            if (_trashBlocked) return TrashBlockedError();
+
+            CaptureLibraryStateSnapshotMac(null, out string curLibKey, out _, out string curFolder, out string curKind, out var curRoots);
+
+            // Pre-flight open & verify EVERY bound physical member's full 4-tuple (st_dev, st_ino, mtime, size) + fstatfs
+            // Strictly operates ONLY on selected physical members (NEVER touches a SameGroup visual twin!)
+            var candidates = new List<SoftDeleteCandidate>(targets.Count);
+            var seenGlobalMembers = new HashSet<string>(PathComparer);
+            for (int i = 0; i < targets.Count; i++)
+            {
+                var t = targets[i];
+                if (t.SourceRecord == null || t.SourceRecord.origin_tag == "drop" || IsRecordTrashedMac(t.SourceRecord))
+                {
+                    statusCode = 409;
+                    return BatchConflict("target_trashed_or_missing", "目标图片已移入回收站或不存在，已取消本次批量删除。", t.Path);
+                }
+
+                var members = (t.DeleteMembers != null && t.DeleteMembers.Count > 0)
+                    ? t.DeleteMembers
+                    : new List<MacBatchPhysicalMember>
+                    {
+                        new MacBatchPhysicalMember
+                        {
+                            FileId = t.FileId,
+                            Path = t.Path,
+                            ParentDir = t.ParentDir,
+                            FileName = t.FileName,
+                            Vol = t.Vol,
+                            Physical = t.Physical,
+                            Captured = t.Captured
+                        }
+                    };
+
+                var cand = new SoftDeleteCandidate
+                {
+                    Rec = t.SourceRecord,
+                    IsGroup = t.DeleteIsGroup,
+                    QqMediaKey = t.DeleteQqMediaKey ?? "",
+                    AccountId = t.DeleteAccountId ?? ""
+                };
+
+                for (int m = 0; m < members.Count; m++)
+                {
+                    var mem = members[m];
+                    if (!seenGlobalMembers.Add(mem.Path)) continue;
+                    if (!mem.Captured)
+                    {
+                        statusCode = 409;
+                        return BatchConflict("member_not_captured", "目标文件不可读取或为符号链接，已取消本次批量删除。", mem.Path);
+                    }
+                    if (!TryVerifySinglePhysicalMemberNow(mem.ParentDir, mem.FileName, mem.Path, in mem.Vol, in mem.Physical, out string failReason))
+                    {
+                        statusCode = 409;
+                        return BatchConflict(failReason, "目标文件在确认后已变化，已取消本次批量删除（未做任何改动）。", mem.Path);
+                    }
+                    cand.Members.Add((mem.FileId, mem.Path, mem.Vol, mem.Physical));
+                }
+
+                if (cand.Members.Count > 0)
+                    candidates.Add(cand);
+            }
+
+            if (candidates.Count == 0)
+            {
+                statusCode = 409;
+                return BatchConflict("no_valid_targets", "目标图片在确认后已不存在，已取消本次批量删除。", "");
+            }
+
+            return CommitSoftDeleteCandidatesMac(candidates, curLibKey, curFolder, curKind, curRoots);
         }
     }
 

@@ -96,6 +96,8 @@ internal static partial class Program
     private static string LaunchViewerQueue(string[] paths, int start, bool useTiefsee)
     {
         string app = (useTiefsee ? BoundViewer() : null) ?? PreviewApp;
+        if (Environment.GetEnvironmentVariable("KOKOMI_TEST_SKIP_VIEWER_LAUNCH") == "1")
+            return app;
         if (paths.Length == 1 || app != PreviewApp) MacOpen(paths[start], application: app);
         else
         {

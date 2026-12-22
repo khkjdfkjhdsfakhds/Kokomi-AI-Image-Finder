@@ -30,6 +30,13 @@ internal readonly struct PosixFileIdentity
     public bool IsDirectory => (Mode & PosixFs.S_IFMT) == PosixFs.S_IFDIR;
     public bool IsSymlink => (Mode & PosixFs.S_IFMT) == PosixFs.S_IFLNK;
     public ushort Permissions => (ushort)(Mode & 0x1FF);
+
+    public bool MatchesFull4Tuple(in PosixFileIdentity expected)
+        => IsRegularFile
+           && Dev == expected.Dev
+           && Ino == expected.Ino
+           && MtimeTicks == expected.MtimeTicks
+           && Size == expected.Size;
 }
 
 internal readonly struct PosixVolumeIdentity
@@ -154,8 +161,24 @@ internal static class PosixFs
         int tofd, [MarshalAs(UnmanagedType.LPUTF8Str)] string to,
         uint flags);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DarwinTimespec
+    {
+        public long tv_sec;
+        public long tv_nsec;
+    }
+
     [DllImport(LibSystem, EntryPoint = "unlinkat", SetLastError = true)]
     private static extern int UnlinkAtRaw(int dirfd, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flag);
+
+    [DllImport(LibSystem, EntryPoint = "linkat", SetLastError = true)]
+    private static extern int LinkAtRaw(
+        int fromfd, [MarshalAs(UnmanagedType.LPUTF8Str)] string from,
+        int tofd, [MarshalAs(UnmanagedType.LPUTF8Str)] string to,
+        int flag);
+
+    [DllImport(LibSystem, EntryPoint = "futimens", SetLastError = true)]
+    private static extern int FutimensRaw(int fd, [In] DarwinTimespec[] times);
 
     [DllImport(LibSystem, EntryPoint = "getuid")]
     internal static extern uint GetUid();
@@ -506,6 +529,77 @@ internal static class PosixFs
         finally
         {
             if (addedRef) dirHandle.DangerousRelease();
+        }
+    }
+
+    internal static bool TryLinkAt(
+        SafeFileHandle fromDir, string fromName,
+        SafeFileHandle toDir, string toName,
+        out int errno)
+    {
+        errno = 0;
+        if (fromDir == null || fromDir.IsInvalid || fromDir.IsClosed ||
+            toDir == null || toDir.IsInvalid || toDir.IsClosed ||
+            string.IsNullOrEmpty(fromName) || string.IsNullOrEmpty(toName))
+        {
+            errno = ENOENT;
+            return false;
+        }
+        bool fromRef = false, toRef = false;
+        try
+        {
+            fromDir.DangerousAddRef(ref fromRef);
+            toDir.DangerousAddRef(ref toRef);
+            if (LinkAtRaw((int)fromDir.DangerousGetHandle(), fromName, (int)toDir.DangerousGetHandle(), toName, 0) != 0)
+            {
+                errno = Marshal.GetLastPInvokeError();
+                return false;
+            }
+            return true;
+        }
+        finally
+        {
+            if (toRef) toDir.DangerousRelease();
+            if (fromRef) fromDir.DangerousRelease();
+        }
+    }
+
+    internal static bool TryFutimens(SafeFileHandle handle, long mtimeTicks, out int errno)
+    {
+        errno = 0;
+        if (handle == null || handle.IsInvalid || handle.IsClosed)
+        {
+            errno = ENOENT;
+            return false;
+        }
+        long unixTicks = mtimeTicks - UnixEpochTicks;
+        long sec = unixTicks / TimeSpan.TicksPerSecond;
+        long rem = unixTicks % TimeSpan.TicksPerSecond;
+        if (rem < 0)
+        {
+            sec--;
+            rem += TimeSpan.TicksPerSecond;
+        }
+        long nsec = rem * 100L;
+        var ts = new DarwinTimespec[]
+        {
+            new DarwinTimespec { tv_sec = sec, tv_nsec = nsec },
+            new DarwinTimespec { tv_sec = sec, tv_nsec = nsec }
+        };
+        bool addedRef = false;
+        try
+        {
+            handle.DangerousAddRef(ref addedRef);
+            if (FutimensRaw((int)handle.DangerousGetHandle(), ts) != 0)
+            {
+                errno = Marshal.GetLastPInvokeError();
+                return false;
+            }
+            return true;
+        }
+        finally
+        {
+            if (addedRef) handle.DangerousRelease();
         }
     }
 
