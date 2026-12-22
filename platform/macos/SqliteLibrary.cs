@@ -3328,10 +3328,11 @@ internal static partial class Program
 
         var ctx = PrepareQueryContextMac(spec);
         var transMatches = FilterTransientRecords(spec);
-        var matchedIds = new List<int>();
+        var matchedTuple = new List<(int Id, long DisplayTime, long Size, long StarTime)>();
         var parms = new List<SqlBindParam>();
         string whereSql = BuildWhereClause(ctx, parms, out bool impossible);
         string orderSql = BuildOrderByClause(ctx.Sort);
+        var starTimes = ctx.NeedStarSort ? GetStarTimesSnapshot(true) : null;
 
         if (!impossible && !string.IsNullOrEmpty(ctx.LibraryKey))
         {
@@ -3339,11 +3340,51 @@ internal static partial class Program
             {
                 IntPtr db = EnsureCacheDbOpenedLocked();
                 EnsureLibraryPhEvaluatedLocked(db, ctx.LibraryKey);
-                foreach (var m in CollectVerifiedCandidatesLocked(db, ctx, whereSql, orderSql, parms, null))
-                    matchedIds.Add(m.Id);
+                matchedTuple = CollectVerifiedCandidatesLocked(db, ctx, whereSql, orderSql, parms, starTimes);
             }
         }
-        foreach (var tr in transMatches) matchedIds.Add(tr.id);
+        if (transMatches.Count > 0)
+        {
+            foreach (var tr in transMatches)
+            {
+                long stVal = long.MinValue;
+                if (starTimes != null && TryGetRecordStarTime(tr, starTimes, out long foundSt)) stVal = foundSt;
+                matchedTuple.Add((tr.id, DisplayTimeOf(tr), tr.size, stVal));
+            }
+            if (ctx.Sort == "old") matchedTuple.Sort((a, b) => { int c = a.DisplayTime.CompareTo(b.DisplayTime); return c != 0 ? c : b.Id.CompareTo(a.Id); });
+            else if (ctx.Sort == "size_desc") matchedTuple.Sort((a, b) => { int c = b.Size.CompareTo(a.Size); if (c != 0) return c; c = b.DisplayTime.CompareTo(a.DisplayTime); return c != 0 ? c : b.Id.CompareTo(a.Id); });
+            else if (ctx.Sort == "size_asc") matchedTuple.Sort((a, b) => { int c = a.Size.CompareTo(b.Size); if (c != 0) return c; c = b.DisplayTime.CompareTo(a.DisplayTime); return c != 0 ? c : b.Id.CompareTo(a.Id); });
+            else if (!ctx.NeedStarSort) matchedTuple.Sort((a, b) => { int c = b.DisplayTime.CompareTo(a.DisplayTime); return c != 0 ? c : b.Id.CompareTo(a.Id); });
+        }
+        if (ctx.NeedStarSort && matchedTuple.Count > 0)
+        {
+            if (ctx.Sort == "star_new")
+            {
+                matchedTuple.Sort((a, b) =>
+                {
+                    int c = b.StarTime.CompareTo(a.StarTime);
+                    if (c != 0) return c;
+                    c = b.DisplayTime.CompareTo(a.DisplayTime);
+                    return c != 0 ? c : b.Id.CompareTo(a.Id);
+                });
+            }
+            else
+            {
+                matchedTuple.Sort((a, b) =>
+                {
+                    long ta = a.StarTime, tb = b.StarTime;
+                    int ua = ta == long.MinValue ? 1 : 0, ub = tb == long.MinValue ? 1 : 0;
+                    int c = ua.CompareTo(ub);
+                    if (c != 0) return c;
+                    c = ta.CompareTo(tb);
+                    if (c != 0) return c;
+                    c = b.DisplayTime.CompareTo(a.DisplayTime);
+                    return c != 0 ? c : b.Id.CompareTo(a.Id);
+                });
+            }
+        }
+        var matchedIds = new List<int>(matchedTuple.Count);
+        foreach (var m in matchedTuple) matchedIds.Add(m.Id);
 
         if (ids == null || ids.Count == 0)
             return LoadRecordsByOrderedIdsMac(ctx.LibraryKey, matchedIds, transMatches);
@@ -4452,6 +4493,26 @@ internal static partial class Program
                 using var delOutStmt = new SqliteStmtScope(db, "DELETE FROM file WHERE file_id = ?1;");
 
                 var dirtySnapshotDirs = new HashSet<string>(PathComparer);
+                var movedFileIds = new HashSet<long>();
+                var movedMd5s = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var mv in moves)
+                {
+                    string src = mv.Key.path;
+                    SqliteNative.Reset(findStmt.Stmt);
+                    SqliteNative.ClearBindings(findStmt.Stmt);
+                    SqliteNative.BindText(findStmt.Stmt, 1, src);
+                    if (SqliteNative.Step(findStmt.Stmt) == SqliteNative.Row)
+                    {
+                        long cfid = SqliteNative.ColumnInt64(findStmt.Stmt, 0);
+                        string cqqmk = SqliteNative.ColText(findStmt.Stmt, 1);
+                        if (cfid > 0) movedFileIds.Add(cfid);
+                        if (!string.IsNullOrEmpty(cqqmk)) movedMd5s.Add(cqqmk);
+                    }
+                }
+                var affectedByOtherLibs = (movedFileIds.Count > 0 || movedMd5s.Count > 0)
+                    ? CollectAffectedLibrariesForFileIdsLocked(db, movedFileIds, movedMd5s)
+                    : new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+
                 foreach (var mv in moves)
                 {
                     string src = mv.Key.path, dst = mv.Value;
@@ -4508,7 +4569,12 @@ internal static partial class Program
                 InvalidateDirSnapshotsLocked(db, dirtySnapshotDirs);
 
                 if (!string.IsNullOrEmpty(libKey) && affectedKeys.Count > 0)
+                {
                     ReprojectLogicalKeysLocked(db, libKey, roots, accounts, recursive, dedupe, affectedKeys);
+                    affectedByOtherLibs.Remove(libKey);
+                }
+                if (affectedByOtherLibs.Count > 0)
+                    ReprojectAffectedLibrariesLocked(db, affectedByOtherLibs);
 
                 int dedupedCount = 0;
                 if (dedupe && !string.IsNullOrEmpty(libKey))
