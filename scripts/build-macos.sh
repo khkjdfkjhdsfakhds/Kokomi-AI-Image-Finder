@@ -80,7 +80,8 @@ pathlib.Path(path).write_bytes(plistlib.dumps({
     "CFBundleVersion": version,
     "LSMinimumSystemVersion": "14.0",
     "LSUIElement": False,
-    "NSHighResolutionCapable": True
+    "NSHighResolutionCapable": True,
+    "NSAppleEventsUsageDescription": "用于在已打开的浏览器中查找并切换到 Takoma 标签页，避免重复打开新标签。"
 }))
 PY
 codesign_identity="${KOKOMI_CODESIGN_IDENTITY:-}"

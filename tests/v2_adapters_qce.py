@@ -255,6 +255,15 @@ elif action == "open":
         sys.exit(1)
     print(json.dumps({{"opened": True, "browser": cfg.get("open_browser", "Default Browser")}}))
     sys.exit(0)
+elif action in ("focus_app", "open_app"):
+    end_ts = time.time()
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"action": action, "bundle": target_url, "mode": mode, "start": start_ts, "end": end_ts, "pid": os.getpid()}}) + "\\n")
+    if cfg.get("fail_app"):
+        sys.stderr.write("simulated pwa open failure\\n")
+        sys.exit(1)
+    print(json.dumps({{"ok": True, "action": action, "bundle": target_url}}))
+    sys.exit(0)
 sys.exit(2)
 """,
         encoding="utf-8",
@@ -425,6 +434,207 @@ def test_takoma_import_and_focus(binary):
         finally:
             subprocess.run([str(readback), board, "--release"], timeout=5, check=False)
     print("PASS Slice 2: Takoma serialized import/focus, Tomato metadata-preserving copy, 3s hard-kill timeout, denied, open fallback, and clipboard_intact")
+
+
+def _compile_sleeping_binary(target_path):
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["cc", "-x", "c", "-", "-o", str(target_path)],
+        input="#include <unistd.h>\nint main(void) { sleep(60); return 0; }\n",
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    target_path.chmod(0o755)
+
+
+def test_takoma_applescript_and_pwa_priority(binary):
+    """Regression: AppleScript &tab& collision fix, real dictionary osacompile, and Takoma PWA prioritization."""
+    # 1) Static + live osascript/osacompile checks
+    mac_takoma_src = (Path(__file__).resolve().parents[1] / "platform" / "macos" / "MacTakoma.cs").read_text(encoding="utf-8")
+    assert '"focused|"' in mac_takoma_src and "& tab &" not in mac_takoma_src, "MacTakoma.cs still contains bare AppleScript tab token"
+
+    chrome_concat = subprocess.check_output(
+        ["osascript", "-e", 'tell application "Google Chrome" to return "focused|" & "Google Chrome"'],
+        text=True,
+        timeout=10,
+    ).strip()
+    assert chrome_concat == "focused|Google Chrome", f"Unexpected AppleScript string concat: {chrome_concat!r}"
+
+    tier_probe_script = """
+on takomaUrlTier(u)
+  if u is missing value then return 0
+  set s to u as text
+  repeat with h in {"https://staging.takoma.app", "https://takoma.app", "https://www.takoma.app"}
+    set hText to h as text
+    set imgPrefix to hText & "/image"
+    if s starts with imgPrefix then
+      if (length of s) is (length of imgPrefix) then return 2
+      set nextCh to character ((length of imgPrefix) + 1) of s
+      if nextCh is "/" or nextCh is "?" or nextCh is "#" then return 2
+    end if
+    if s is hText or s is (hText & "/") then return 1
+    if s starts with (hText & "/?") or s starts with (hText & "/#") then return 1
+  end repeat
+  return 0
+end takomaUrlTier
+set outList to {}
+repeat with u in {"https://staging.takoma.app/image/", "https://staging.takoma.app/image?a=1", "https://takoma.app/image#top", "https://www.takoma.app/image", "https://staging.takoma.app/", "https://staging.takoma.app", "https://staging.takoma.app/?x=1", "https://staging.takoma.app/admin", "https://staging.takoma.app/images-other", "https://takoma-nai-admin.pages.dev/", missing value}
+  set end of outList to (my takomaUrlTier(u) as text)
+end repeat
+return outList
+"""
+    tiers_raw = subprocess.check_output(["osascript", "-e", tier_probe_script], text=True, timeout=10).strip()
+    assert [x.strip() for x in tiers_raw.split(",")] == ["2", "2", "2", "2", "1", "1", "1", "0", "0", "0", "0"], tiers_raw
+
+    with tempfile.TemporaryDirectory(prefix="kokomi-t8-pwa-", dir="/tmp") as tmp:
+        root = Path(tmp).resolve()
+        compile_test_scpt = root / "takoma_dict_check.scpt"
+        dict_probe = """
+if false then
+  tell application "Google Chrome"
+    set w to window 1
+    set curIdx to active tab index of w
+    set wIdx to index of w
+    set u to URL of tab 1 of w
+    set active tab index of w to 1
+    if minimized of w then set minimized of w to false
+    set index of w to 1
+    activate
+  end tell
+  tell application "Safari"
+    set w to window 1
+    set curIdx to index of current tab of w
+    set wIdx to index of w
+    set u to URL of tab 1 of w
+    set current tab of w to current tab of w
+    if miniaturized of w then set miniaturized of w to false
+    set index of w to 1
+    activate
+  end tell
+end if
+"""
+        subprocess.run(["osacompile", "-o", str(compile_test_scpt), "-e", dict_probe], timeout=10, check=True)
+
+        # 2) Hermetic PWA prioritization tests via KOKOMI_TEST_TAKOMA_APP_DIRS
+        home = root / "home"
+        lib = home / "lib"
+        pwa_dir = root / "pwa_apps"
+        home.mkdir()
+        lib.mkdir()
+        pwa_dir.mkdir()
+
+        nai_png = lib / "pwa_test.png"
+        meta = PngImagePlugin.PngInfo()
+        meta.add_text("Software", "NovelAI")
+        meta.add_text("Description", "1girl, takoma pwa priority")
+        picture().save(nai_png, format="PNG", pnginfo=meta)
+
+        # Admin PWA must be excluded strictly by URL
+        admin_app = pwa_dir / "Takoma NAI · Admin.app"
+        _compile_sleeping_binary(admin_app / "Contents" / "MacOS" / "app_mode_loader")
+        (admin_app / "Contents" / "Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleName": "Takoma NAI · Admin",
+            "CFBundleDisplayName": "Takoma NAI · Admin",
+            "CFBundleIdentifier": "com.google.Chrome.app.testadmin",
+            "CFBundleExecutable": "app_mode_loader",
+            "CrAppModeShortcutURL": "https://takoma-nai-admin.pages.dev/",
+        }, fmt=plistlib.FMT_XML))
+
+        readback, mutator = _compile_pasteboard_helpers(root)
+        board = "com.kokomi.t8.pwa." + uuid.uuid4().hex
+        opener_state = root / "opener_state.json"
+        opener_log = root / "opener_log.jsonl"
+        opener_script = root / "takoma_opener.py"
+        _write_takoma_opener_script(opener_script, opener_state, opener_log, mutator)
+        opener_state.write_text(json.dumps({"mode": "focused", "browser": "Google Chrome"}), encoding="utf-8")
+
+        env = {
+            "KOKOMI_TEST_PASTEBOARD": board,
+            "KOKOMI_TEST_TAKOMA_OPENER": str(opener_script),
+            "KOKOMI_TEST_TAKOMA_APP_DIRS": str(pwa_dir),
+            "KOKOMI_DESKTOP_BACKGROUND": "1",
+        }
+        running_loader = None
+        try:
+            with backend(binary, home, root / "state", env=env) as (_, url, runtime):
+                records = scan(url, lib)
+                rec_id = records["pwa_test.png"]["id"]
+
+                # Case A: Admin-only PWA ignored -> browser tab focus
+                imp_admin = request(url, "/api/takoma_import", {"id": rec_id}, timeout=10)
+                assert imp_admin.get("focus_status") == "focused" and imp_admin.get("browser") == "Google Chrome", imp_admin
+
+                # Case B: Installed Chromium XML-plist Takoma PWA prioritized
+                opener_log.write_text("", encoding="utf-8")
+                chrome_pwa = pwa_dir / "Image Generation - Takoma.app"
+                loader_bin = chrome_pwa / "Contents" / "MacOS" / "app_mode_loader"
+                _compile_sleeping_binary(loader_bin)
+                (chrome_pwa / "Contents" / "Info.plist").write_bytes(plistlib.dumps({
+                    "CFBundleName": "Image Generation - Takoma",
+                    "CFBundleDisplayName": "Image Generation - Takoma",
+                    "CFBundleIdentifier": "com.google.Chrome.beta.app.testtakoma",
+                    "CFBundleExecutable": "app_mode_loader",
+                    "CrAppModeShortcutURL": "https://staging.takoma.app/image/",
+                }, fmt=plistlib.FMT_XML))
+
+                imp_pwa = request(url, "/api/takoma_import", {"id": rec_id}, timeout=10)
+                assert imp_pwa.get("ok") and imp_pwa.get("opened") is True and imp_pwa.get("focused") is False, imp_pwa
+                assert imp_pwa.get("focus_status") == "opened_pwa" and imp_pwa.get("browser") == "Image Generation - Takoma", imp_pwa
+                assert imp_pwa.get("clipboard_intact") is True and "⌘V" in (imp_pwa.get("hint") or ""), imp_pwa
+                logs = [json.loads(ln) for ln in opener_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                assert logs and logs[-1]["action"] == "open_app" and Path(logs[-1]["bundle"]).resolve() == chrome_pwa.resolve(), logs
+
+                # Case C: Running PWA prioritized even if another installed Safari PWA exists
+                safari_pwa = pwa_dir / "Takoma Safari.app"
+                _compile_sleeping_binary(safari_pwa / "Contents" / "MacOS" / "WebApp")
+                (safari_pwa / "Contents" / "Info.plist").write_bytes(plistlib.dumps({
+                    "CFBundleName": "Takoma Safari",
+                    "CFBundleDisplayName": "Takoma Safari",
+                    "CFBundleIdentifier": "com.apple.Safari.WebApp.testtakoma",
+                    "CFBundleExecutable": "WebApp",
+                    "Manifest": {"start_url": "https://takoma.app/image/"},
+                }, fmt=plistlib.FMT_BINARY))
+
+                running_loader = subprocess.Popen([str(loader_bin)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                time.sleep(0.15)
+                assert running_loader.poll() is None
+
+                opener_log.write_text("", encoding="utf-8")
+                imp_run = request(url, "/api/takoma_import", {"id": rec_id}, timeout=10)
+                assert imp_run.get("ok") and imp_run.get("focused") is True and imp_run.get("opened") is False, imp_run
+                assert imp_run.get("focus_status") == "focused_pwa" and imp_run.get("browser") == "Image Generation - Takoma", imp_run
+                assert imp_run.get("clipboard_intact") is True, imp_run
+                logs_run = [json.loads(ln) for ln in opener_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                assert logs_run and logs_run[-1]["action"] == "focus_app" and Path(logs_run[-1]["bundle"]).resolve() == chrome_pwa.resolve(), logs_run
+
+                running_loader.terminate()
+                running_loader.wait(timeout=5)
+                running_loader = None
+
+                # Case D: Remove Chrome PWA -> Safari bplist WebApp discovered and launched
+                shutil.rmtree(chrome_pwa)
+                opener_log.write_text("", encoding="utf-8")
+                foc_saf = request(url, "/api/takoma_focus", {}, timeout=10)
+                assert foc_saf.get("ok") and foc_saf.get("opened") is True and foc_saf.get("focus_status") == "opened_pwa", foc_saf
+                assert foc_saf.get("browser") == "Takoma Safari", foc_saf
+
+                # Case E: PWA open failure falls back cleanly to browser tab focus
+                opener_state.write_text(json.dumps({"mode": "focused", "browser": "Google Chrome", "fail_app": True}), encoding="utf-8")
+                imp_fb = request(url, "/api/takoma_import", {"id": rec_id}, timeout=10)
+                assert imp_fb.get("ok") and imp_fb.get("focused") is True and imp_fb.get("focus_status") == "focused", imp_fb
+                assert imp_fb.get("browser") == "Google Chrome" and imp_fb.get("clipboard_intact") is True, imp_fb
+
+                _assert_zero_error_logs(runtime)
+        finally:
+            if running_loader is not None and running_loader.poll() is None:
+                running_loader.terminate()
+                try:
+                    running_loader.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    running_loader.kill()
+            subprocess.run([str(readback), board, "--release"], timeout=5, check=False)
+    print("PASS Takoma AppleScript &tab& regression, osacompile, and PWA priority (Chromium XML + Safari bplist + Admin exclusion)")
 
 
 def test_finder_and_viewer_contracts(binary):
@@ -885,6 +1095,7 @@ if __name__ == "__main__":
     cases = [
         ("autostart", test_launchagent_autostart),
         ("takoma", test_takoma_import_and_focus),
+        ("takoma_pwa", test_takoma_applescript_and_pwa_priority),
         ("viewer", test_finder_and_viewer_contracts),
         ("qce", test_dual_account_qce_non_regression_and_v148_retry),
     ]

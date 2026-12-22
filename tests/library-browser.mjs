@@ -839,6 +839,29 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click, nav
   await wait('document.querySelectorAll("#grid .card").length === 1', 'saved preset results');
   await click(card);
   await wait('document.querySelector("#sideTitle").textContent === "角色.png"', 'selection');
+  const sideMetaGeom = await evaluate(`(() => {
+    const k = document.querySelector('#sideMeta .src-k');
+    const b = document.querySelector('#sideMeta .meta-body');
+    const a = document.querySelector('#sideMeta .src-act');
+    if (!k || !b || !a || !a.querySelector('svg')) return null;
+    const kr = k.getBoundingClientRect();
+    const br = b.getBoundingClientRect();
+    const ar = a.getBoundingClientRect();
+    return {
+      kText: k.textContent,
+      aText: a.textContent.trim(),
+      kr: { left: kr.left, right: kr.right, top: kr.top, bottom: kr.bottom, width: kr.width },
+      br: { left: br.left, right: br.right, top: br.top, bottom: br.bottom, width: br.width },
+      ar: { left: ar.left, right: ar.right, top: ar.top, bottom: ar.bottom, width: ar.width }
+    };
+  })()`);
+  assert.ok(sideMetaGeom, 'expected #sideMeta .src-k, .meta-body, and icon-only .src-act');
+  assert.equal(sideMetaGeom.kText, '文件');
+  assert.equal(sideMetaGeom.aText, '', '#sideMeta .src-act must render icon-only without overlapping text');
+  assert.ok(sideMetaGeom.br.left >= sideMetaGeom.kr.right - 1,
+    `meta-body (${sideMetaGeom.br.left}) overlaps src-k (${sideMetaGeom.kr.right})`);
+  assert.ok(sideMetaGeom.ar.width > 0 && sideMetaGeom.ar.width <= 24 && sideMetaGeom.br.right <= sideMetaGeom.ar.left + 1,
+    `meta-body (${sideMetaGeom.br.right}) overlaps src-act (${sideMetaGeom.ar.left})`);
   await evaluate(`(() => {
     window.__gridClearedDuringSwitch = false;
     const obs = new MutationObserver(() => {

@@ -14,6 +14,8 @@
 | `BUG-20` | SQLite / 重洗 | 批量重洗期间轮询触发百万级 SQLite 全量重索引 | ✅ 已解决 | `40c1643`（`_macDeferSourceSqliteSync`，实机每 6 群批次严格仅 `1` 次 SQLite 重索引） |
 | `BUG-21` | QCE 桥接 | 好友私聊遇 `max_cnt` / `-2` 降级 HTTP 后停在 90 天空窗 | ⏭️ 已按决策放弃 | 用户决定放弃好友同步，双号保持 `include_friends: false` 仅跑群聊 |
 | `BUG-22` | SQLite 升级 | `v1.44` 升级后已有旧缓存库缺 `ph_ver`/`prm_state` 列导致查库 500 空白 | ✅ 已解决 | 把 `EnsureSchemaV2PlaceholderColumnsLocked` 移出早退分支并补旧库升级回归测试 |
+| `BUG-23` | 右侧栏信息排版 | `#sideMeta` 右侧定位按钮继承绝对定位且输出文字名，与「目录：Thumb 缩略图」重影 | ✅ 已解决 | 左列补「文件」标签、正文 `.meta-body` 独立块换行、右侧改紧凑文件夹图标（Chrome 几何回归防重） |
+| `BUG-24` | macOS 导入到 Takoma | AppleScript 在 Chrome `tell` 块误把 `tab` 解析为类名，且缺少浏览器 PWA 应用优先切换 | ✅ 已解决 | 改 `"focused\|"` + 补充 `NSAppleEventsUsageDescription`，新增运行/已装 PWA（Chromium XML 与 Safari bplist）优先直切与按生图 URL 精准过滤 |
 | `ENV-01` | macOS 系统 / 存储 | 重签掉 TCC 权限；外置稀疏镜像随机 I/O 拖慢扫图与拷贝 | ⚠️ TCC 机制 / ✅ 已迁原生 APFS | 需重开关 TCC；已迁移至 `disk7s2` 原生 APFS（`182k` 遍历 `3.34 s` / 读 `686.1 MB/s` / 启动对账 `2.3 s`） |
 | `ENV-02` | NapCat 运行时 | 原版 `napcat.mjs` 注册登录监听过晚导致卡死无快速登录 | ✅ 本机已热修 | 升级外部 QCE 包时需复查 `.bak-pre-racefix` |
 | `ENV-03` | QQ 服务端 | 含大量撤回空洞的 20–40 万级大群需逐页向腾讯补拉，网络往返受限 | ⚠️ QQ 底层限制 | 提至 `500`/页约快 2 倍，极端大群仍需分批 |
@@ -62,6 +64,22 @@ Parallels Windows 11 实机通过 build.ps1 -BuildOnly -NoPause 编译主程序�
 - 批量确认后的图片可能已变化。桌面版复制、移动、翻看和删除携带确认时的目标清单，遇到冲突时提示刷新并重新确认。回收站会显示离线、文件不符和数据无法读取的状态。
 - 网格继续延迟加载屏幕外的缩略图。回位测试会主动加载当前页缩略图，再检查模型和 QQ 等筛选解除后的页码、选中项及位置。点击卡片模型名也可直接按模型筛选。
 - 大库从 v1.44 升级时，同提示词回填需要按代表文件更新每个图库的记录。缺索引会为每张有元数据的图片反复扫整张索引表。v2 数据库为代表文件、图库内代表路径和小番茄来源路径补齐索引，同时让旧元数据查询使用已有的局部索引。
+
+## v2.0 打包后修复（2026-12-23）
+
+### `BUG-23` — 右侧信息栏 `#sideMeta` 定位按钮与「目录」文本重叠（✅ 已解决）
+- **原因**：`web/index.html` 中 `#sideMeta` 使用 `.info-box .src-line`（左侧留空 `58px`、右侧留空 `24px`），但未放 `.src-k` 标签、多行 `\n` 直接压在行内文本盒子里，同时末尾追加的宽文本 `<a class='src-act'>Thumb</a>` 继承了 `.info-box .src-act { position: absolute; right: 0; top: 0; }`，直接压在首行「生成工具 / 目录」文字上形成重影。
+- **方案**：为 `#sideMeta` 补齐 `<span class='src-k'>文件</span>` 与 `<span class='meta-body'>`（`white-space: pre-line; word-break: break-all;`），右侧定位链接统一改为 `15×15` 文件夹图标，保留全部分辨率、发送时间与路径文本；在 `tests/library-browser.mjs` 增补 Chrome `getBoundingClientRect` 防重叠几何断言。
+
+### `BUG-24` — macOS 「打开 / 导入到 Takoma」重复开新标签且未优先切入浏览器应用（PWA）（✅ 已解决）
+- **原因**：
+  1. `platform/macos/MacTakoma.cs` 生成的 AppleScript 在 `tell application "<Browser>"` 作用域内拼接 `return "focused" & tab & "<Browser>"`，其中 bare keyword `tab` 被 Chromium/Safari 字典解析为 `class tab` 并强转为字面量 `"tab"`，导致真实输出为 `"focusedtabGoogle Chrome"`；C# 只认 `"focused\t"` 前缀，一律误判 `not_found` 并调用 `open <url>` 重复新开标签页、触发前端本地库恢复弹窗。
+  2. 原实现仅查找浏览器标签，未发现已安装或运行中的 macOS 浏览器应用（Chromium `app_mode_loader` / Safari Web App）。
+  3. 打包脚本未声明 `NSAppleEventsUsageDescription`，也缺少脚本异常细节输出与窗口未最小化/排前保护。
+- **方案**：
+  - 将 AppleScript 返回分隔符改为 `"focused|" & "<AppName>"`、新增 `takomaUrlTier` 分级（`/image` 优先于根路径、前台窗口与当前激活标签加权、排除管理端或无关站点）并对每窗/每标签逐级容错且输出显式 `error|...` 日志。
+  - 新增 `FindBestTakomaPwaMac` 扫描并按「运行中 > 已安装、`/image` > 根路径、`staging` 优先」排序浏览器应用（支持 Chromium XML/binary plist 的 `CrAppModeShortcutURL` 与 Safari Web App 的 `com.apple.Safari.WebApp.*` + `Manifest.start_url`），通过无 URL 参数 `open -a <bundle>` 直切或拉起应用、失败时自动回退浏览器标签搜索，并在测试模式受 `KOKOMI_TEST_TAKOMA_APP_DIRS` 隔离。
+  - 在 `scripts/build-macos.sh` `Info.plist` 写入 `NSAppleEventsUsageDescription` 并在 `tests/app.py` 校验，在 `tests/v2_adapters_qce.py` 补全 `osacompile`、真实 `tell application "Google Chrome"` 字符串拼接及多场景 PWA 合成回归。
 
 ## 一、QCE 桥接、重洗与双号实机验收闭环（2026-12-07）
 

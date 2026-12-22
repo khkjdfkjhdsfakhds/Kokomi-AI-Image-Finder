@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Xml.Linq;
 
 namespace TiefseeFilterApp;
 
@@ -11,16 +12,28 @@ internal static partial class Program
 {
     private const int TakomaFocusTimeoutMs = 3000;
     private const int TakomaOpenTimeoutMs = 8000;
+    private const int TakomaPlutilTimeoutMs = 1500;
     private const string TakomaOrigin = "https://staging.takoma.app";
-    private const string TakomaImagePrefix = "https://staging.takoma.app/image";
+
+    private static readonly string[] TakomaOrigins =
+    {
+        "https://staging.takoma.app",
+        "https://takoma.app",
+        "https://www.takoma.app",
+    };
 
     private sealed record MacTakomaBrowser(string AppName, string Kind, string AppBundleMarker);
+    private sealed record MacTakomaPwa(string BundlePath, string DisplayName, string ShortcutUrl, int Tier, bool IsStaging, bool Running);
 
     // Supported macOS browsers for bounded-timeout AppleScript tab matching.
     private static readonly MacTakomaBrowser[] MacTakomaBrowsers =
     {
         new("Google Chrome", "chromium", "/Google Chrome.app/"),
+        new("Google Chrome Beta", "chromium", "/Google Chrome Beta.app/"),
+        new("Google Chrome Canary", "chromium", "/Google Chrome Canary.app/"),
+        new("Chromium", "chromium", "/Chromium.app/"),
         new("Microsoft Edge", "chromium", "/Microsoft Edge.app/"),
+        new("Microsoft Edge Beta", "chromium", "/Microsoft Edge Beta.app/"),
         new("Safari", "safari", "/Safari.app/"),
         new("Arc", "arc", "/Arc.app/"),
         new("Brave Browser", "chromium", "/Brave Browser.app/"),
@@ -32,8 +45,322 @@ internal static partial class Program
         public bool Focused;
         public bool Opened;
         public string Browser = "";
-        public string FocusStatus = "not_found"; // focused | not_found | timeout | denied | error
+        public string FocusStatus = "not_found"; // focused_pwa | opened_pwa | focused | not_found | timeout | denied | error
         public string OpenError = "";
+    }
+
+    private static int TakomaUrlTierMac(string url)
+    {
+        string s = (url ?? "").Trim();
+        if (s.Length == 0) return 0;
+        foreach (string origin in TakomaOrigins)
+        {
+            string imgPrefix = origin + "/image";
+            if (s.StartsWith(imgPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                if (s.Length == imgPrefix.Length) return 2;
+                char next = s[imgPrefix.Length];
+                if (next == '/' || next == '?' || next == '#') return 2;
+            }
+            if (s.Equals(origin, StringComparison.OrdinalIgnoreCase) ||
+                s.Equals(origin + "/", StringComparison.OrdinalIgnoreCase) ||
+                s.StartsWith(origin + "/?", StringComparison.OrdinalIgnoreCase) ||
+                s.StartsWith(origin + "/#", StringComparison.OrdinalIgnoreCase))
+            {
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    private static bool IsPreferredTakomaHostMac(string url)
+        => !string.IsNullOrWhiteSpace(url) && url.Trim().StartsWith(TakomaOrigin, StringComparison.OrdinalIgnoreCase);
+
+    private static string TryGetEnclosingAppBundleMac(string executablePath)
+    {
+        if (string.IsNullOrEmpty(executablePath)) return "";
+        int idx = executablePath.IndexOf(".app/Contents/MacOS/", StringComparison.OrdinalIgnoreCase);
+        if (idx < 0) return "";
+        return executablePath.Substring(0, idx + ".app".Length);
+    }
+
+    private static bool IsCandidateTakomaPwaExecutableMac(string executablePath)
+    {
+        if (string.IsNullOrEmpty(executablePath)) return false;
+        return executablePath.EndsWith("/Contents/MacOS/app_mode_loader", StringComparison.OrdinalIgnoreCase) ||
+               executablePath.EndsWith("/Contents/MacOS/WebApp", StringComparison.OrdinalIgnoreCase) ||
+               executablePath.IndexOf("Apps.localized/", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    private static bool TryReadPlistXmlMac(string plistPath, out XDocument doc)
+    {
+        doc = null;
+        try
+        {
+            bool isBinary = false;
+            using (var fs = new FileStream(plistPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                byte[] header = new byte[6];
+                int n = fs.Read(header, 0, header.Length);
+                isBinary = n == 6 &&
+                           header[0] == (byte)'b' && header[1] == (byte)'p' && header[2] == (byte)'l' &&
+                           header[3] == (byte)'i' && header[4] == (byte)'s' && header[5] == (byte)'t';
+            }
+
+            if (isBinary)
+            {
+                bool ok = RunTakomaSubprocess("/usr/bin/plutil", new[] { "-convert", "xml1", "-o", "-", plistPath },
+                    TakomaPlutilTimeoutMs, out int exitCode, out string stdout, out _, out _);
+                if (!ok || exitCode != 0 || string.IsNullOrWhiteSpace(stdout)) return false;
+                doc = XDocument.Parse(stdout);
+                return doc != null;
+            }
+
+            using var sr = new StreamReader(plistPath, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            string xmlText = sr.ReadToEnd();
+            if (string.IsNullOrWhiteSpace(xmlText)) return false;
+            doc = XDocument.Parse(xmlText);
+            return doc != null;
+        }
+        catch { return false; }
+    }
+
+    private static Dictionary<string, XElement> ReadPlistDictElementsMac(XElement dict)
+    {
+        var map = new Dictionary<string, XElement>(StringComparer.Ordinal);
+        if (dict == null || dict.Name.LocalName != "dict") return map;
+        string pendingKey = null;
+        foreach (XElement el in dict.Elements())
+        {
+            if (el.Name.LocalName == "key")
+            {
+                pendingKey = el.Value;
+                continue;
+            }
+            if (pendingKey != null)
+            {
+                map[pendingKey] = el;
+                pendingKey = null;
+            }
+        }
+        return map;
+    }
+
+    private static MacTakomaPwa TryInspectTakomaPwaBundleMac(string bundlePath, bool running)
+    {
+        if (string.IsNullOrWhiteSpace(bundlePath)) return null;
+        string resolvedBundle;
+        try { resolvedBundle = NativeMethods.ResolveExistingPath(bundlePath); }
+        catch { return null; }
+        if (!Directory.Exists(resolvedBundle)) return null;
+
+        string plistPath = Path.Combine(resolvedBundle, "Contents", "Info.plist");
+        if (!File.Exists(plistPath)) return null;
+
+        string parentName = Path.GetFileName(Path.GetDirectoryName(resolvedBundle) ?? "");
+        bool looksLikeWebApp =
+            File.Exists(Path.Combine(resolvedBundle, "Contents", "MacOS", "app_mode_loader")) ||
+            File.Exists(Path.Combine(resolvedBundle, "Contents", "MacOS", "WebApp")) ||
+            parentName.EndsWith("Apps.localized", StringComparison.OrdinalIgnoreCase);
+        if (!looksLikeWebApp) return null;
+
+        if (!TryReadPlistXmlMac(plistPath, out XDocument doc)) return null;
+        XElement rootDict = doc.Root?.Element("dict");
+        if (rootDict == null) return null;
+
+        var items = ReadPlistDictElementsMac(rootDict);
+        string shortcutUrl = "";
+        if (items.TryGetValue("CrAppModeShortcutURL", out XElement crUrlEl) && crUrlEl.Name.LocalName == "string")
+        {
+            shortcutUrl = crUrlEl.Value.Trim();
+        }
+        else if (items.TryGetValue("CFBundleIdentifier", out XElement bidEl) &&
+                 bidEl.Name.LocalName == "string" &&
+                 bidEl.Value.Trim().StartsWith("com.apple.Safari.WebApp.", StringComparison.OrdinalIgnoreCase) &&
+                 items.TryGetValue("Manifest", out XElement manifestEl) &&
+                 manifestEl.Name.LocalName == "dict")
+        {
+            var manifest = ReadPlistDictElementsMac(manifestEl);
+            if (manifest.TryGetValue("start_url", out XElement startEl) && startEl.Name.LocalName == "string")
+                shortcutUrl = startEl.Value.Trim();
+        }
+
+        int tier = TakomaUrlTierMac(shortcutUrl);
+        if (tier <= 0) return null;
+
+        string displayName = "";
+        foreach (string key in new[] { "CFBundleDisplayName", "CrAppModeShortcutName", "CFBundleName" })
+        {
+            if (items.TryGetValue(key, out XElement el) && el.Name.LocalName == "string" && !string.IsNullOrWhiteSpace(el.Value))
+            {
+                displayName = el.Value.Trim();
+                break;
+            }
+        }
+        if (displayName.Length == 0) displayName = Path.GetFileNameWithoutExtension(resolvedBundle);
+
+        return new MacTakomaPwa(resolvedBundle, displayName, shortcutUrl, tier, IsPreferredTakomaHostMac(shortcutUrl), running);
+    }
+
+    private static List<string> GetConfiguredTestTakomaAppDirsMac()
+    {
+        var dirs = new List<string>();
+        string raw = (Environment.GetEnvironmentVariable("KOKOMI_TEST_TAKOMA_APP_DIRS") ?? "").Trim();
+        if (raw.Length == 0) return dirs;
+        foreach (string entry in raw.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            string trimmed = entry.Trim();
+            if (trimmed.Length == 0) continue;
+            try
+            {
+                if (!Directory.Exists(trimmed)) continue;
+                string resolved = NativeMethods.ResolveExistingPath(trimmed);
+                if (!dirs.Contains(resolved, PathComparer)) dirs.Add(resolved);
+            }
+            catch { }
+        }
+        return dirs;
+    }
+
+    private static void AddMacPwaRootWithLocalizedSubdirs(List<string> roots, string dir)
+    {
+        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) return;
+        try
+        {
+            string resolved = NativeMethods.ResolveExistingPath(dir);
+            if (!roots.Contains(resolved, PathComparer)) roots.Add(resolved);
+            foreach (string sub in Directory.EnumerateDirectories(resolved, "*Apps.localized"))
+            {
+                try
+                {
+                    string subResolved = NativeMethods.ResolveExistingPath(sub);
+                    if (!roots.Contains(subResolved, PathComparer)) roots.Add(subResolved);
+                }
+                catch { }
+            }
+        }
+        catch { }
+    }
+
+    private static MacTakomaPwa FindBestTakomaPwaMac(bool testMode)
+    {
+        var testDirs = GetConfiguredTestTakomaAppDirsMac();
+        // Keep opener unit tests isolated from whatever PWAs are installed on the developer's Mac.
+        if (testMode && testDirs.Count == 0) return null;
+
+        var candidates = new Dictionary<string, MacTakomaPwa>(PathComparer);
+        try
+        {
+            const uint procUidOnly = 4;
+            int bytes = ListMacPids(procUidOnly, MacUid(), null, 0);
+            if (bytes > 0)
+            {
+                var pids = new int[bytes / sizeof(int) + 128];
+                int count = ListMacPids(procUidOnly, MacUid(), pids, pids.Length * sizeof(int)) / sizeof(int);
+                for (int i = 0; i < count; i++)
+                {
+                    var proc = InspectMacProcess(pids[i]);
+                    if (proc == null || !IsCandidateTakomaPwaExecutableMac(proc.Executable)) continue;
+                    string bundlePath = TryGetEnclosingAppBundleMac(proc.Executable);
+                    if (bundlePath.Length == 0) continue;
+                    if (testMode)
+                    {
+                        string resolved;
+                        try { resolved = NativeMethods.ResolveExistingPath(bundlePath); }
+                        catch { continue; }
+                        if (!testDirs.Any(d => Within(resolved, d))) continue;
+                    }
+                    var pwa = TryInspectTakomaPwaBundleMac(bundlePath, running: true);
+                    if (pwa != null) candidates[pwa.BundlePath] = pwa;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LogWarn("检测运行中的 Takoma 应用失败：" + ex.Message);
+        }
+
+        var searchRoots = new List<string>();
+        if (testMode)
+        {
+            foreach (string d in testDirs) AddMacPwaRootWithLocalizedSubdirs(searchRoots, d);
+        }
+        else
+        {
+            AddMacPwaRootWithLocalizedSubdirs(searchRoots, "/Applications");
+            AddMacPwaRootWithLocalizedSubdirs(searchRoots, Path.Combine(UserHome, "Applications"));
+        }
+
+        foreach (string root in searchRoots)
+        {
+            IEnumerable<string> apps;
+            try { apps = Directory.EnumerateDirectories(root, "*.app"); }
+            catch { continue; }
+            foreach (string appDir in apps)
+            {
+                string resolved;
+                try { resolved = NativeMethods.ResolveExistingPath(appDir); }
+                catch { continue; }
+                if (candidates.TryGetValue(resolved, out var existing) && existing.Running) continue;
+                var pwa = TryInspectTakomaPwaBundleMac(resolved, running: false);
+                if (pwa != null) candidates[pwa.BundlePath] = pwa;
+            }
+        }
+
+        return candidates.Values
+            .OrderByDescending(c => c.Running)
+            .ThenByDescending(c => c.Tier)
+            .ThenByDescending(c => c.IsStaging)
+            .ThenBy(c => c.BundlePath, StringComparer.Ordinal)
+            .FirstOrDefault();
+    }
+
+    private static bool TryOpenOrFocusTakomaPwaMac(MacTakomaPwa pwa, string testOpener, out MacTakomaNavResult nav)
+    {
+        nav = null;
+        if (pwa == null) return false;
+
+        if (!string.IsNullOrEmpty(testOpener))
+        {
+            string action = pwa.Running ? "focus_app" : "open_app";
+            bool ok = RunTakomaSubprocess(testOpener, new[] { action, pwa.BundlePath }, TakomaOpenTimeoutMs,
+                out int code, out _, out string stderr, out bool timedOut);
+            if (ok && code == 0)
+            {
+                nav = new MacTakomaNavResult
+                {
+                    Focused = pwa.Running,
+                    Opened = !pwa.Running,
+                    Browser = pwa.DisplayName,
+                    FocusStatus = pwa.Running ? "focused_pwa" : "opened_pwa",
+                };
+                return true;
+            }
+            string detail = timedOut ? "超时" : (stderr.Length > 0 ? stderr : "退出码 " + code);
+            LogWarn("打开 Takoma 应用失败，回退到浏览器：" + detail);
+            return false;
+        }
+
+        var openArgs = new List<string>();
+        if (Environment.GetEnvironmentVariable("KOKOMI_DESKTOP_BACKGROUND") == "1") openArgs.Add("-g");
+        openArgs.Add("-a");
+        openArgs.Add(pwa.BundlePath);
+        bool completed = RunTakomaSubprocess("/usr/bin/open", openArgs.ToArray(), TakomaOpenTimeoutMs,
+            out int openCode, out _, out string openErr, out bool openTimedOut);
+        if (completed && openCode == 0)
+        {
+            nav = new MacTakomaNavResult
+            {
+                Focused = pwa.Running,
+                Opened = !pwa.Running,
+                Browser = pwa.DisplayName,
+                FocusStatus = pwa.Running ? "focused_pwa" : "opened_pwa",
+            };
+            return true;
+        }
+        string errText = openTimedOut ? "超时" : (openErr.Length > 0 ? openErr : "退出码 " + openCode);
+        LogWarn("打开 Takoma 应用失败，回退到浏览器：" + errText);
+        return false;
     }
 
     private static bool RunTakomaSubprocess(string executable, string[] args, int timeoutMs,
@@ -138,63 +465,161 @@ internal static partial class Program
     private static string BuildTakomaAppleScriptMac(List<MacTakomaBrowser> browsers)
     {
         var sb = new StringBuilder();
-        sb.AppendLine("on matchesTakomaUrl(u)");
-        sb.AppendLine("  if u is missing value then return false");
+        sb.AppendLine("on takomaUrlTier(u)");
+        sb.AppendLine("  if u is missing value then return 0");
         sb.AppendLine("  set s to u as text");
-        sb.AppendLine("  if s starts with \"" + TakomaImagePrefix + "\" then return true");
-        sb.AppendLine("  if s is \"" + TakomaOrigin + "\" or s is \"" + TakomaOrigin + "/\" then return true");
-        sb.AppendLine("  if s starts with \"" + TakomaOrigin + "/?\" or s starts with \"" + TakomaOrigin + "/#\" then return true");
-        sb.AppendLine("  return false");
-        sb.AppendLine("end matchesTakomaUrl");
+        sb.AppendLine("  repeat with h in {\"https://staging.takoma.app\", \"https://takoma.app\", \"https://www.takoma.app\"}");
+        sb.AppendLine("    set hText to h as text");
+        sb.AppendLine("    set imgPrefix to hText & \"/image\"");
+        sb.AppendLine("    if s starts with imgPrefix then");
+        sb.AppendLine("      if (length of s) is (length of imgPrefix) then return 2");
+        sb.AppendLine("      set nextCh to character ((length of imgPrefix) + 1) of s");
+        sb.AppendLine("      if nextCh is \"/\" or nextCh is \"?\" or nextCh is \"#\" then return 2");
+        sb.AppendLine("    end if");
+        sb.AppendLine("    if s is hText or s is (hText & \"/\") then return 1");
+        sb.AppendLine("    if s starts with (hText & \"/?\") or s starts with (hText & \"/#\") then return 1");
+        sb.AppendLine("  end repeat");
+        sb.AppendLine("  return 0");
+        sb.AppendLine("end takomaUrlTier");
         sb.AppendLine("set deniedAny to false");
+        sb.AppendLine("set lastErr to \"\"");
 
         foreach (var b in browsers)
         {
             sb.AppendLine("try");
             sb.AppendLine("  tell application \"" + b.AppName + "\"");
+            sb.AppendLine("    set bestScore to -1");
+            sb.AppendLine("    set bestWin to missing value");
+            sb.AppendLine("    set bestTab to missing value");
+            sb.AppendLine("    set bestTabIdx to 0");
+            sb.AppendLine("    set winIdx to 0");
             sb.AppendLine("    repeat with w in windows");
+            sb.AppendLine("      set winIdx to winIdx + 1");
+            sb.AppendLine("      try");
             if (b.Kind == "chromium")
             {
-                sb.AppendLine("      set tabIdx to 0");
-                sb.AppendLine("      repeat with t in tabs of w");
-                sb.AppendLine("        set tabIdx to tabIdx + 1");
-                sb.AppendLine("        if my matchesTakomaUrl(URL of t) then");
-                sb.AppendLine("          set active tab index of w to tabIdx");
-                sb.AppendLine("          set index of w to 1");
-                sb.AppendLine("          activate");
-                sb.AppendLine("          return \"focused\" & tab & \"" + b.AppName + "\"");
-                sb.AppendLine("        end if");
-                sb.AppendLine("      end repeat");
+                sb.AppendLine("        set curIdx to 0");
+                sb.AppendLine("        try");
+                sb.AppendLine("          set curIdx to active tab index of w");
+                sb.AppendLine("        end try");
+                sb.AppendLine("        set wIdx to winIdx");
+                sb.AppendLine("        try");
+                sb.AppendLine("          set wIdx to index of w");
+                sb.AppendLine("        end try");
+                sb.AppendLine("        set tabIdx to 0");
+                sb.AppendLine("        repeat with t in tabs of w");
+                sb.AppendLine("          set tabIdx to tabIdx + 1");
+                sb.AppendLine("          set tabUrl to missing value");
+                sb.AppendLine("          try");
+                sb.AppendLine("            set tabUrl to URL of t");
+                sb.AppendLine("          end try");
+                sb.AppendLine("          set tier to my takomaUrlTier(tabUrl)");
+                sb.AppendLine("          if tier > 0 then");
+                sb.AppendLine("            set sc to tier * 100");
+                sb.AppendLine("            if wIdx is 1 then set sc to sc + 20");
+                sb.AppendLine("            if tabIdx is curIdx then set sc to sc + 10");
+                sb.AppendLine("            if sc > bestScore then");
+                sb.AppendLine("              set bestScore to sc");
+                sb.AppendLine("              set bestWin to w");
+                sb.AppendLine("              set bestTabIdx to tabIdx");
+                sb.AppendLine("            end if");
+                sb.AppendLine("          end if");
+                sb.AppendLine("        end repeat");
             }
             else if (b.Kind == "safari")
             {
-                sb.AppendLine("      repeat with t in tabs of w");
-                sb.AppendLine("        if my matchesTakomaUrl(URL of t) then");
-                sb.AppendLine("          set current tab of w to t");
-                sb.AppendLine("          set index of w to 1");
-                sb.AppendLine("          activate");
-                sb.AppendLine("          return \"focused\" & tab & \"" + b.AppName + "\"");
-                sb.AppendLine("        end if");
-                sb.AppendLine("      end repeat");
+                sb.AppendLine("        set curIdx to 0");
+                sb.AppendLine("        try");
+                sb.AppendLine("          set curIdx to index of current tab of w");
+                sb.AppendLine("        end try");
+                sb.AppendLine("        set wIdx to winIdx");
+                sb.AppendLine("        try");
+                sb.AppendLine("          set wIdx to index of w");
+                sb.AppendLine("        end try");
+                sb.AppendLine("        set tabIdx to 0");
+                sb.AppendLine("        repeat with t in tabs of w");
+                sb.AppendLine("          set tabIdx to tabIdx + 1");
+                sb.AppendLine("          set tabUrl to missing value");
+                sb.AppendLine("          try");
+                sb.AppendLine("            set tabUrl to URL of t");
+                sb.AppendLine("          end try");
+                sb.AppendLine("          set tier to my takomaUrlTier(tabUrl)");
+                sb.AppendLine("          if tier > 0 then");
+                sb.AppendLine("            set sc to tier * 100");
+                sb.AppendLine("            if wIdx is 1 then set sc to sc + 20");
+                sb.AppendLine("            if tabIdx is curIdx then set sc to sc + 10");
+                sb.AppendLine("            if sc > bestScore then");
+                sb.AppendLine("              set bestScore to sc");
+                sb.AppendLine("              set bestWin to w");
+                sb.AppendLine("              set bestTab to t");
+                sb.AppendLine("            end if");
+                sb.AppendLine("          end if");
+                sb.AppendLine("        end repeat");
             }
             else if (b.Kind == "arc")
             {
-                sb.AppendLine("      repeat with t in tabs of w");
-                sb.AppendLine("        if my matchesTakomaUrl(URL of t) then");
-                sb.AppendLine("          select t");
-                sb.AppendLine("          set index of w to 1");
-                sb.AppendLine("          activate");
-                sb.AppendLine("          return \"focused\" & tab & \"" + b.AppName + "\"");
-                sb.AppendLine("        end if");
-                sb.AppendLine("      end repeat");
+                sb.AppendLine("        set wIdx to winIdx");
+                sb.AppendLine("        try");
+                sb.AppendLine("          set wIdx to index of w");
+                sb.AppendLine("        end try");
+                sb.AppendLine("        repeat with t in tabs of w");
+                sb.AppendLine("          set tabUrl to missing value");
+                sb.AppendLine("          try");
+                sb.AppendLine("            set tabUrl to URL of t");
+                sb.AppendLine("          end try");
+                sb.AppendLine("          set tier to my takomaUrlTier(tabUrl)");
+                sb.AppendLine("          if tier > 0 then");
+                sb.AppendLine("            set sc to tier * 100");
+                sb.AppendLine("            if wIdx is 1 then set sc to sc + 20");
+                sb.AppendLine("            if sc > bestScore then");
+                sb.AppendLine("              set bestScore to sc");
+                sb.AppendLine("              set bestWin to w");
+                sb.AppendLine("              set bestTab to t");
+                sb.AppendLine("            end if");
+                sb.AppendLine("          end if");
+                sb.AppendLine("        end repeat");
             }
+            sb.AppendLine("      end try");
             sb.AppendLine("    end repeat");
+            sb.AppendLine("    if bestWin is not missing value then");
+            if (b.Kind == "chromium")
+            {
+                sb.AppendLine("      set active tab index of bestWin to bestTabIdx");
+                sb.AppendLine("      try");
+                sb.AppendLine("        if minimized of bestWin then set minimized of bestWin to false");
+                sb.AppendLine("      end try");
+            }
+            else if (b.Kind == "safari")
+            {
+                sb.AppendLine("      set current tab of bestWin to bestTab");
+                sb.AppendLine("      try");
+                sb.AppendLine("        if miniaturized of bestWin then set miniaturized of bestWin to false");
+                sb.AppendLine("      end try");
+            }
+            else if (b.Kind == "arc")
+            {
+                sb.AppendLine("      select bestTab");
+                sb.AppendLine("      try");
+                sb.AppendLine("        if minimized of bestWin then set minimized of bestWin to false");
+                sb.AppendLine("      end try");
+            }
+            sb.AppendLine("      try");
+            sb.AppendLine("        set index of bestWin to 1");
+            sb.AppendLine("      end try");
+            sb.AppendLine("      activate");
+            sb.AppendLine("      return \"focused|\" & \"" + b.AppName + "\"");
+            sb.AppendLine("    end if");
             sb.AppendLine("  end tell");
             sb.AppendLine("on error errMsg number errNum");
-            sb.AppendLine("  if errNum is -1743 then set deniedAny to true");
+            sb.AppendLine("  if errNum is -1743 then");
+            sb.AppendLine("    set deniedAny to true");
+            sb.AppendLine("  else if lastErr is \"\" then");
+            sb.AppendLine("    set lastErr to \"" + b.AppName + " (\" & (errNum as text) & \"): \" & errMsg");
+            sb.AppendLine("  end if");
             sb.AppendLine("end try");
         }
         sb.AppendLine("if deniedAny then return \"denied\"");
+        sb.AppendLine("if lastErr is not \"\" then return \"error|\" & lastErr");
         sb.AppendLine("return \"not_found\"");
         return sb.ToString();
     }
@@ -220,6 +645,10 @@ internal static partial class Program
     {
         var nav = new MacTakomaNavResult();
         string testOpener = (Environment.GetEnvironmentVariable("KOKOMI_TEST_TAKOMA_OPENER") ?? "").Trim();
+
+        var pwa = FindBestTakomaPwaMac(testMode: testOpener.Length > 0);
+        if (TryOpenOrFocusTakomaPwaMac(pwa, testOpener, out var pwaNav))
+            return pwaNav;
 
         if (testOpener.Length > 0)
         {
@@ -305,13 +734,24 @@ internal static partial class Program
                 nav.FocusStatus = "denied";
                 LogWarn("未授予浏览器自动化控制权限，回退为打开 Takoma 网页");
             }
-            else if (completed && code == 0 && stdout.StartsWith("focused\t", StringComparison.Ordinal))
+            else if (completed && code == 0 && stdout.StartsWith("focused|", StringComparison.Ordinal))
             {
                 nav.Focused = true;
-                nav.Browser = stdout.Substring("focused\t".Length).Trim();
+                nav.Browser = stdout.Substring("focused|".Length).Trim();
                 nav.FocusStatus = "focused";
                 TryRememberMacTakomaBrowser(nav.Browser);
                 return nav;
+            }
+            else if (completed && stdout.StartsWith("error|", StringComparison.Ordinal))
+            {
+                nav.FocusStatus = "error";
+                LogWarn("Takoma 浏览器标签检测出错，回退为打开 Takoma 网页：" + stdout.Substring("error|".Length).Trim());
+            }
+            else if (!completed || code != 0)
+            {
+                nav.FocusStatus = "error";
+                if (!string.IsNullOrWhiteSpace(stderr))
+                    LogWarn("Takoma 浏览器标签检测失败，回退为打开 Takoma 网页：" + stderr);
             }
             else
             {
@@ -366,7 +806,12 @@ internal static partial class Program
             var nav = FocusOrOpenTakomaMac();
             bool ok = nav.Focused || nav.Opened;
             string error = ok ? "" : (nav.OpenError.Length > 0 ? nav.OpenError : "无法切换或打开 Takoma");
-            LogInfo("打开 Takoma：" + (nav.Focused ? "切到 " + nav.Browser : (nav.Opened ? "浏览器新开（" + nav.FocusStatus + "）" : "失败：" + error)));
+            string actionDesc = nav.FocusStatus == "focused_pwa" ? "切到 Takoma 应用（" + nav.Browser + "）"
+                : nav.FocusStatus == "opened_pwa" ? "打开 Takoma 应用（" + nav.Browser + "）"
+                : nav.Focused ? "切到 " + nav.Browser
+                : nav.Opened ? "浏览器新开（" + nav.FocusStatus + "）"
+                : "失败：" + error;
+            LogInfo("打开 Takoma：" + actionDesc);
             return new Dictionary<string, object>
             {
                 { "ok", ok },
@@ -436,15 +881,26 @@ internal static partial class Program
                 hint = "剪贴板在切换浏览器期间已被其他程序改动，请重新点击导入后在 Takoma 页面按 ⌘V";
                 reason = "剪贴板内容已变化";
             }
+            else if (nav.FocusStatus == "focused_pwa")
+            {
+                hint = "已复制图片并切到 Takoma 应用（" + (nav.Browser.Length > 0 ? nav.Browser : "Takoma") + "），请按 ⌘V 粘贴导入";
+                reason = "macOS 需手动按 ⌘V 粘贴";
+            }
             else if (nav.Focused)
             {
                 hint = "已复制图片并切到 " + (nav.Browser.Length > 0 ? nav.Browser : "浏览器") + " 中的 Takoma，请按 ⌘V 粘贴导入";
                 reason = "macOS 需手动按 ⌘V 粘贴";
             }
+            else if (nav.FocusStatus == "opened_pwa")
+            {
+                hint = "已复制图片并打开 Takoma 应用（" + (nav.Browser.Length > 0 ? nav.Browser : "Takoma") + "），请在页面加载后按 ⌘V 粘贴导入";
+                reason = "已打开 Takoma 应用，请按 ⌘V 粘贴";
+            }
             else if (nav.Opened)
             {
                 string extra = nav.FocusStatus == "denied" ? "（未授予浏览器自动化权限，已改为打开网页）"
                     : nav.FocusStatus == "timeout" ? "（检测已开标签超时，已改为打开网页）"
+                    : nav.FocusStatus == "error" ? "（检测已开标签出错，已改为打开网页）"
                     : "（未检测到已打开的 Takoma 标签，已用浏览器打开）";
                 hint = "已复制图片并打开 Takoma" + extra + "，请在页面加载后按 ⌘V 粘贴导入";
                 reason = "已打开 Takoma 网页，请按 ⌘V 粘贴";

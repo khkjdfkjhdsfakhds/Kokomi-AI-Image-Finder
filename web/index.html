@@ -380,6 +380,7 @@
   .side-resizer:hover::after, .side-resizer.dragging::after { background: var(--accent); }
   body.col-resizing, body.col-resizing * { cursor: col-resize !important; user-select: none !important; }
   .meta-line { word-break: break-all; }
+  #sideMeta .meta-body { display: block; white-space: pre-line; word-break: break-all; }
   .model-pill, .qq-pill { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; border-radius: var(--radius); padding: 3px 9px; word-break: break-all; cursor: pointer; transition: background 0.12s; background: var(--btn); }
   .model-pill { color: var(--peach); }
   .qq-pill { color: var(--blue); }
@@ -4364,15 +4365,24 @@ function renderSideMeta(it) {
   lines.push(`${timeLabel}：${it.date || ''}${timeHint}　·　${fmtBytes(it.size || 0)}` + (it._dims ? `　·　${it._dims}` : ''));
   if (!it.drop) lines.push(`路径：${it.path}`);
   const meta = $('sideMeta');
-  meta.textContent = lines.join('\n');
+  meta.innerHTML = '';
+  const k = document.createElement('span');
+  k.className = 'src-k';
+  k.textContent = '文件';
+  const body = document.createElement('span');
+  body.className = 'meta-body';
+  body.textContent = lines.join('\n');
+  meta.append(k, body);
   if (!it.drop) {
     const f = folderOf(it);
     const link = document.createElement('a');
     link.className = 'src-act'; link.href = '#';
-    link.title = [isMac ? '在 Finder 中显示' : '在资源管理器里定位', f?.tip, it.path].filter(Boolean).join('\n');
-    link.textContent = (f?.name || (isMac ? 'Finder' : '文件位置'));
+    const actLabel = isMac ? '在 Finder 中显示' : '在资源管理器里定位';
+    link.setAttribute('aria-label', actLabel);
+    link.title = [actLabel, f?.tip, it.path].filter(Boolean).join('\n');
+    link.innerHTML = ico('folder-open', 'sm');
     link.onclick = e => { e.preventDefault(); revealSelected(); };
-    meta.append(document.createTextNode(' '), link);
+    meta.append(link);
   }
 }
 // 自己没有参数、有带参数的同一张图：写清楚下面的参数是哪一份的
@@ -5698,8 +5708,7 @@ async function importToTakoma() {
   if (res.error) return toast('导入失败：' + res.error, 'err');
   if (isMac) {
     if (!res.copied || !res.clipboard_intact) return toast(res.hint || '剪贴板中的图片已变化，请重试。', 'warn');
-    const state = res.focused ? '已切到 Takoma' : res.opened ? '已打开 Takoma' : '图片已复制';
-    return toast(`${state}。${res.hint || '请在 Takoma 中按 ⌘V 粘贴。'}`, 'ok', { timeout: 9000 });
+    return toast(res.hint || `${res.focused ? '已切到 Takoma' : res.opened ? '已打开 Takoma' : '图片已复制'}，请在 Takoma 中按 ⌘V 粘贴。`, 'ok', { timeout: 9000 });
   }
   if (res.pasted) toast(res.firefox ? '已切到 Firefox 里的 Takoma 并粘贴；没弹出导入窗口的话，在 Takoma 里点一下再按 Ctrl+V' : `已${res.opened ? '打开' : '切到'} ${res.browser} 里的 Takoma 并粘贴`, 'ok', { timeout: 4000 });
   else toast(`图片已复制到剪贴板。${res.reason}，请在 Takoma 里按 Ctrl+V`, 'warn', { timeout: 9000 });

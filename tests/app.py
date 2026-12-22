@@ -46,6 +46,8 @@ def verify_bundle(app):
     plist = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     assert not plist.get("LSUIElement", False), "The signed app must be a regular Dock application"
     assert plist["LSMinimumSystemVersion"] == "14.0"
+    assert isinstance(plist.get("NSAppleEventsUsageDescription"), str) and plist["NSAppleEventsUsageDescription"].strip(), \
+        "Missing NSAppleEventsUsageDescription in Info.plist"
     assert (app / "Contents/Resources" / plist["CFBundleIconFile"]).is_file()
     return plist
 
