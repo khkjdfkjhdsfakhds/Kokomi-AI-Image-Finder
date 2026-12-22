@@ -7,7 +7,13 @@ export KOKOMI_CODESIGN_IDENTITY="${KOKOMI_CODESIGN_IDENTITY:--}"
 python3 -c 'import PIL' || { echo "Install Pillow in the Python environment used for verification." >&2; exit 1; }
 
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/kokomi-verification.XXXXXX")"
+qce_pid=""
 cleanup() {
+    # Let the independent QCE runner close its own fixtures before deleting scratch.
+    if [[ -n "$qce_pid" ]]; then
+        wait "$qce_pid" || true
+        cat "$scratch/qce.log"
+    fi
     python3 - "$scratch" <<'PY'
 import shutil
 import sys
@@ -51,6 +57,13 @@ KOKOMI_BUILD_HOST_TESTING=1 ./scripts/build-macos.sh "$scratch/output"
 app="$scratch/output/Kokomi-AI-Image-Finder.app"
 backend="$app/Contents/Resources/Backend/Kokomi.Backend"
 test_count=0
+
+# The backend QCE suite uses private data directories and loopback servers.
+# Keep its evidence and output separate while the other suites run.
+echo "Running tests/qce.py (isolated background suite)"
+KOKOMI_API_EVIDENCE="$scratch/qce-routes.txt" /usr/bin/time -p python3 -u tests/qce.py "$backend" >"$scratch/qce.log" 2>&1 &
+qce_pid=$!
+
 run() {
     local test="$1"
     shift
@@ -75,7 +88,13 @@ fi
 echo "Running tests/app-desktop.py signed WebKit integration"
 /usr/bin/time -p python3 -u tests/app-desktop.py "$app"
 test_count=$((test_count + 1))
-run qce "$backend"
+qce_status=0
+wait "$qce_pid" || qce_status=$?
+qce_pid=""
+cat "$scratch/qce.log"
+if [[ "$qce_status" != "0" ]]; then exit "$qce_status"; fi
+cat "$scratch/qce-routes.txt" >> "$KOKOMI_API_EVIDENCE"
+test_count=$((test_count + 1))
 echo "Running tests/qce.py browser integration"
 /usr/bin/time -p python3 -u tests/qce.py "$backend" browser
 test_count=$((test_count + 1))

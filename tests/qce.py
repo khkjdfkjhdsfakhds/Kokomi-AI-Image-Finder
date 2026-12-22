@@ -1733,8 +1733,10 @@ def bridge_discovery_verification_and_fallback(binary):
                 # Reconnect verification: bridge1 stops and bridge2 comes up on a brand-new random ephemeral port
                 old_port = bridge1.bridge_port
                 with mock_bridge(install) as bridge2:
+                    # The export captures its upper time bound before issuing the bridge RPC.
+                    reconnect_time = int(time.time()) - 1
                     bridge2.on_rpc = lambda m, p, c: (
-                        {"result": 0, "msgList": [make_raw_pic_msg("b-reconn", 205, int(time.time()), "910013", md5_reconn, "ReconnUser")]}
+                        {"result": 0, "msgList": [make_raw_pic_msg("b-reconn", 205, reconnect_time, "910013", md5_reconn, "ReconnUser")]}
                         if m.endswith("getAioFirstViewLatestMsgs") else {"result": 0, "msgList": []}
                     )
                     (root / "processes").write_text(f"{bridge2.bridge_pid}\n")
@@ -1744,7 +1746,8 @@ def bridge_discovery_verification_and_fallback(binary):
                     assert request(url, "/api/qce/update", {"mode": "incremental"})["ok"]
                     wait_for(lambda: not request(url, "/api/qce/status")["job"]["running"], seconds=20)
                     assert len(mock.tasks) == tasks_before, "Reconnected bridge2 must handle incremental without Tier 1!"
-                    assert request(url, f"/api/image_sources?id={recs[md5_reconn + '.png']['id']}")["primary"]["qq"] == "910013"
+                    reconnect_source = request(url, f"/api/image_sources?id={recs[md5_reconn + '.png']['id']}")
+                    assert reconnect_source.get("primary", {}).get("qq") == "910013", reconnect_source
     print("PASS Ticket 08 Slice 1 bridge discovery, zombie/uin rejection, mid-run Tier 1 fallback, and reconnect re-verification")
 
 
