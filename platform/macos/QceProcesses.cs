@@ -148,11 +148,74 @@ internal static partial class Program
         catch (UnauthorizedAccessException) { return 0L; }
     }
 
+    private static readonly TimeSpan MacQceExternalQrFreshWindow = TimeSpan.FromMinutes(5);
+
+    private static bool HasManagedMacQceLauncher()
+    {
+        lock (MacLauncherLock) { return _macQceLauncher != null; }
+    }
+
+    private static string FindFreshMacQceFallbackQrPath(QceInfo info, bool qceRunning, bool online, out long qrMtimeMs)
+    {
+        qrMtimeMs = 0L;
+        if (!qceRunning || online || HasManagedMacQceLauncher() || info == null || !info.Exists || info.Edition == "unknown") return "";
+        string[] relCandidates =
+        {
+            Path.Combine("cache", "qrcode.png"),
+            "qrcode.png",
+            Path.Combine("napcat", "cache", "qrcode.png")
+        };
+        DateTime cutoffUtc = DateTime.UtcNow - MacQceExternalQrFreshWindow;
+        string bestPath = "";
+        long bestMtime = 0L;
+        foreach (string rel in relCandidates)
+        {
+            string candidate = Path.Combine(info.Dir, rel);
+            string resolved = ResolveMacQceQrPath(candidate);
+            if (resolved.Length == 0) continue;
+            long mtime = GetMacQceQrMtimeMs(resolved);
+            if (mtime <= 0L) continue;
+            DateTime writeUtc = DateTimeOffset.FromUnixTimeMilliseconds(mtime).UtcDateTime;
+            if (writeUtc < cutoffUtc) continue;
+            if (bestPath.Length == 0 || mtime > bestMtime)
+            {
+                bestPath = resolved;
+                bestMtime = mtime;
+            }
+        }
+        qrMtimeMs = bestMtime;
+        return bestPath;
+    }
+
     internal static byte[] TryReadMacQceQrPng()
     {
         var telemetry = GetMacLauncherTelemetry();
-        if (!telemetry.NeedQr || string.IsNullOrEmpty(telemetry.QrPath)) return null;
-        string resolved = ResolveMacQceQrPath(telemetry.QrPath);
+        string resolved = "";
+        if (telemetry.NeedQr || !string.IsNullOrEmpty(telemetry.QrPath))
+        {
+            if (!telemetry.NeedQr || string.IsNullOrEmpty(telemetry.QrPath)) return null;
+            resolved = ResolveMacQceQrPath(telemetry.QrPath);
+        }
+        else
+        {
+            // Fallback for externally-started QCE (or launcher without stdout path): serve fresh cache/qrcode.png while running offline.
+            string qceDir;
+            lock (_configLock) { qceDir = _config.qce_dir ?? ""; }
+            var info = DetectQce(qceDir);
+            bool portUp = IsQcePortOpen(150), apiOk = false, online = false;
+            if (portUp)
+            {
+                try
+                {
+                    var r = QceApiCall("GET", "/api/system/info", null, 1500);
+                    apiOk = QceOk(r);
+                    online = apiOk && MacQceOnline(r);
+                }
+                catch { }
+            }
+            bool qceRunning = apiOk || portUp || ScanQqProcesses().Injected.Count > 0;
+            resolved = FindFreshMacQceFallbackQrPath(info, qceRunning, online, out _);
+        }
         if (resolved.Length == 0) return null;
         try
         {

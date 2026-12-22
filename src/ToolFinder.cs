@@ -232,12 +232,12 @@ namespace TiefseeFilterApp
             return found;
         }
 
-        private static Dictionary<string, object> DetectTiefseeForUi()
+        private static Dictionary<string, object> DetectTiefseeForUi(bool quick = false)
         {
             var sw = Stopwatch.StartNew();
             string cur = (_config.tiefsee_exe ?? "").Trim();
-            var cands = FindTiefseeCandidates(true);
-            LogInfo("查找 Tiefsee：找到 " + cands.Count + " 个，耗时 " + sw.ElapsedMilliseconds + " ms");
+            var cands = FindTiefseeCandidates(!quick);
+            if (!quick) LogInfo("查找 Tiefsee：找到 " + cands.Count + " 个，耗时 " + sw.ElapsedMilliseconds + " ms");
             return new Dictionary<string, object> { { "ok", true }, { "current", cur }, { "current_ok", cur.Length > 0 && File.Exists(cur) }, { "candidates", cands } };
         }
 

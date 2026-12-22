@@ -175,6 +175,8 @@ namespace TiefseeFilterApp
             // 启动即在后台：自动备份 → 清理上次残留的翻看队列 → 载入缓存与来源档案并扫描上次的图库（打开网页时通常已经可用，审查 P2）
             var startupThread = new Thread(StartupBackgroundWork) { IsBackground = true, Name = "Startup", Priority = ThreadPriority.BelowNormal };
             startupThread.Start();
+            try { FixAutoStartPath(); } catch { }   // 开机启动指向旧版本文件名时改成现在这个
+            if (_startedByAutoStart) LogInfo("这次是开机自动启动的");
             StartUpdateChecker(); // 启动约 30 秒后查一次 GitHub 上有没有新版本（可在网页里关掉）
 
             _uiForm = new Form();
@@ -277,6 +279,7 @@ namespace TiefseeFilterApp
                 else if (a.StartsWith("--data-dir=", StringComparison.OrdinalIgnoreCase) && a.Length > 11) DataDir = a.Substring(11);
 #endif
                 else if (a.Equals("--no-browser", StringComparison.OrdinalIgnoreCase)) _openBrowserOnStart = false;
+                else if (a.Equals("--autostart", StringComparison.OrdinalIgnoreCase)) { _startedByAutoStart = true; _openBrowserOnStart = false; }
                 else if (a.Equals("--dev", StringComparison.OrdinalIgnoreCase)) _devMode = true;
                 else if (a.Equals("--update-no-github", StringComparison.OrdinalIgnoreCase)) _updNoGithubForTest = true;   // 测试检查更新的 Gitee 备用
                 else if (a.StartsWith("--trash-seconds=", StringComparison.OrdinalIgnoreCase) && int.TryParse(a.Substring(16), out p) && p > 0) _trashSecondsOverride = p;

@@ -58,6 +58,13 @@ func pick(_ mode: String, initialDirectory: String, title: String) throws {
                    "verifiedCancelled": verifyCancellation && response == .cancel])
 }
 
+func resolvePasteboard() -> NSPasteboard {
+    let env = ProcessInfo.processInfo.environment
+    let name = (env["KOKOMI_TEST_PASTEBOARD"]?.isEmpty == false ? env["KOKOMI_TEST_PASTEBOARD"] : nil)
+        ?? (env["KOKOMI_PASTEBOARD_NAME"]?.isEmpty == false ? env["KOKOMI_PASTEBOARD_NAME"] : nil)
+    return name.map { NSPasteboard(name: .init($0)) } ?? .general
+}
+
 func copyFile(_ original: String, png: String) throws {
     let url = URL(fileURLWithPath: original)
     let data = try Data(contentsOf: URL(fileURLWithPath: png))
@@ -66,10 +73,24 @@ func copyFile(_ original: String, png: String) throws {
           item.setData(data, forType: .png) else {
         throw BridgeError("无法准备文件和 PNG 剪贴板数据")
     }
-    let name = ProcessInfo.processInfo.environment["KOKOMI_PASTEBOARD_NAME"]
-    let pasteboard = name.map { NSPasteboard(name: .init($0)) } ?? .general
+    let pasteboard = resolvePasteboard()
     pasteboard.clearContents()
     guard pasteboard.writeObjects([item]) else { throw BridgeError("macOS 剪贴板写入失败") }
+    try writeJSON(["ok": true, "changeCount": pasteboard.changeCount])
+}
+
+func pasteboardState() throws {
+    let pasteboard = resolvePasteboard()
+    let item = pasteboard.pasteboardItems?.first
+    let pngData = item?.data(forType: .png)
+    let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+    let filePath = urls?.first?.path ?? ""
+    try writeJSON([
+        "changeCount": pasteboard.changeCount,
+        "hasPng": pngData != nil && !(pngData?.isEmpty ?? true),
+        "pngSize": pngData?.count ?? 0,
+        "filePath": filePath
+    ] as [String: Any])
 }
 
 
@@ -119,6 +140,13 @@ func writeViewerIcon(_ path: String) throws {
 }
 
 @MainActor
+func revealFile(_ path: String) throws {
+    let url = URL(fileURLWithPath: path)
+    NSWorkspace.shared.activateFileViewerSelecting([url])
+    try writeJSON(["ok": true, "front": true])
+}
+
+@MainActor
 func openViewerGroup(_ app: String, manifest: String) async throws {
     let data = try Data(contentsOf: URL(fileURLWithPath: manifest))
     let paths = try JSONDecoder().decode([String].self, from: data)
@@ -140,10 +168,14 @@ enum DesktopBridge {
                 try pick(args[2], initialDirectory: args[3], title: args[4])
             case "copy" where args.count == 4:
                 try copyFile(args[2], png: args[3])
+            case "pasteboard-state":
+                try pasteboardState()
             case "viewers":
                 try discoverViewers()
             case "icon" where args.count == 3:
                 try writeViewerIcon(args[2])
+            case "reveal" where args.count == 3:
+                try revealFile(args[2])
             case "open-group" where args.count == 4:
                 try await openViewerGroup(args[2], manifest: args[3])
             default:

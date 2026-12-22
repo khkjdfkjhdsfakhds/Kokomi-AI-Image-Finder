@@ -295,8 +295,77 @@ namespace TiefseeFilterApp
             }
         }
 
+        /// <summary>接口里已经有登录的 QQ 号（v1.48：部分版本 online 字段缺失时据此兜底）。</summary>
+        private static bool QceHasAccount(Dictionary<string, object> r)
+        {
+            string uin = "", nick = "";
+            FindQceAccount(JGet(r, "data"), 0, ref uin, ref nick);
+            return uin.Length >= 5;
+        }
+
 #if !MACOS
         private static bool IsQcePortOpen(int timeoutMs) { return IsTcpPortOpen(QcePort, timeoutMs); }
+
+        private static bool IsQceOnline(Dictionary<string, object> r)
+        {
+            if (!QceOk(r)) return false;
+            var data = JGet(r, "data") as IDictionary<string, object>;
+            var napcat = JGet(data, "napcat") as IDictionary<string, object>;
+            if (napcat != null)
+            {
+                object onVal = JGet(napcat, "online");
+                if (onVal is bool) return (bool)onVal;
+                return QceHasAccount(r);
+            }
+            object rootOn = JGet(data, "online");
+            if (rootOn is bool) return (bool)rootOn;
+            return true;
+        }
+
+        private static byte[] TryReadQceQrPng()
+        {
+            var info = DetectQce(_config.qce_dir);
+            if (!info.Exists || info.Edition == "unknown") return null;
+            bool portUp = IsQcePortOpen(150), apiOk = false, online = false;
+            if (portUp)
+            {
+                try
+                {
+                    var r = QceApiCall("GET", "/api/system/info", null, 1500);
+                    apiOk = QceOk(r);
+                    online = apiOk && IsQceOnline(r);
+                }
+                catch { }
+            }
+            if (online) return null;
+            var procs = ScanQqProcesses();
+            bool qceRunning = apiOk || portUp || procs.Injected.Count > 0;
+            if (!qceRunning) return null;
+            string[] rels = new[] { Path.Combine("cache", "qrcode.png"), "qrcode.png", Path.Combine("napcat", "cache", "qrcode.png") };
+            DateTime cutoff = DateTime.UtcNow.AddMinutes(-5);
+            string best = null; DateTime bestUtc = DateTime.MinValue;
+            foreach (string rel in rels)
+            {
+                try
+                {
+                    string p = Path.GetFullPath(Path.Combine(info.Dir, rel));
+                    if (!p.StartsWith(info.Dir, StringComparison.OrdinalIgnoreCase)) continue;
+                    var fi = new FileInfo(p);
+                    if (!fi.Exists || (fi.Attributes & FileAttributes.ReparsePoint) != 0 || fi.Length < 8 || fi.Length > 2L * 1024 * 1024) continue;
+                    if (fi.LastWriteTimeUtc < cutoff) continue;
+                    if (best == null || fi.LastWriteTimeUtc > bestUtc) { best = p; bestUtc = fi.LastWriteTimeUtc; }
+                }
+                catch { }
+            }
+            if (best == null) return null;
+            try
+            {
+                byte[] data = File.ReadAllBytes(best);
+                if (data.Length < 8 || data[0] != 0x89 || data[1] != 0x50 || data[2] != 0x4E || data[3] != 0x47) return null;
+                return data;
+            }
+            catch { return null; }
+        }
 #endif
         private static bool TryProbeQceAccount(int timeoutMs, out bool online, out string selfUin, out string selfNick)
         {
@@ -309,7 +378,7 @@ namespace TiefseeFilterApp
 #if MACOS
                 online = MacQceOnline(response);
 #else
-                online = true;
+                online = IsQceOnline(response) || QceHasAccount(response);
 #endif
                 FindQceAccount(JGet(response, "data"), 0, ref selfUin, ref selfNick);
                 return online;
@@ -460,6 +529,21 @@ namespace TiefseeFilterApp
             probeUp = apiOk && online;
             if (online) ClearMacLauncherQrOnReady();
             var telemetry = GetMacLauncherTelemetry();
+            bool qceRunning = apiOk || portUp || procs.Injected.Count > 0;
+            bool effectiveNeedQr = !online && telemetry.NeedQr;
+            string effectiveQrPath = !online ? telemetry.QrPath : "";
+            long effectiveQrMtime = effectiveNeedQr ? GetMacQceQrMtimeMs(telemetry.QrPath) : 0L;
+            if (!online && !telemetry.NeedQr && string.IsNullOrEmpty(telemetry.QrPath) && qceRunning)
+            {
+                long fbMtime;
+                string fbPath = FindFreshMacQceFallbackQrPath(info, qceRunning, online, out fbMtime);
+                if (fbPath.Length > 0 && fbMtime > 0L)
+                {
+                    effectiveNeedQr = true;
+                    effectiveQrPath = fbPath;
+                    effectiveQrMtime = fbMtime;
+                }
+            }
             bool bridgeReady = false;
             int statusBridgePort = telemetry.BridgePort;
             if (online) ProbeMacQceBridgeStatus(uin, telemetry.BridgePort, out bridgeReady, out statusBridgePort);
@@ -481,9 +565,9 @@ namespace TiefseeFilterApp
                 { "effective_uin", effectiveSelfUin }, { "quick_login_uin", acctCfg.quick_login_uin ?? "" },
 #if MACOS
                 { "online", online },
-                { "need_qr", !online && telemetry.NeedQr },
-                { "qr_path", !online ? telemetry.QrPath : "" },
-                { "qr_mtime", !online && telemetry.NeedQr ? GetMacQceQrMtimeMs(telemetry.QrPath) : 0L },
+                { "need_qr", effectiveNeedQr },
+                { "qr_path", effectiveQrPath },
+                { "qr_mtime", effectiveQrMtime },
                 { "qr_url", !online ? telemetry.QrUrl : "" },
                 { "launcher_error", !online ? telemetry.Error : "" },
                 { "launcher_hint", telemetry.Hint },
@@ -2204,13 +2288,41 @@ namespace TiefseeFilterApp
                 long span = rangeStart > 0 ? Math.Min(maxSpan, curEnd - rangeStart) : maxSpan;
                 long chunkStart = Math.Max(rangeStart, curEnd - span);
 
-                int msgCount; string fileName, filePath, taskErr;
-                string status = RunSingleQceExport(job, target, outDir, chunkStart, curEnd, out msgCount, out fileName, out filePath, out taskErr);
-                if ((status == "failed" || status == "error") && !job.Cancel && IsQceRetryLimitError(taskErr))
+                int msgCount = 0; string fileName = "", filePath = "", taskErr = "", status = "";
+                // v1.48 同范围自动重试：最多再试 2 次（5 秒 / 15 秒），导出范围不变；不重试 2004000 触底或 result=-2 等永久错误
+                for (int attempt = 0; ; attempt++)
                 {
-                    Thread.Sleep(_devMode ? 50 : 5000);
-                    if (!job.Cancel)
+                    try
+                    {
                         status = RunSingleQceExport(job, target, outDir, chunkStart, curEnd, out msgCount, out fileName, out filePath, out taskErr);
+                    }
+                    catch (Exception ex)
+                    {
+                        if (ex is IOException || ex is WebException)
+                        {
+                            status = "failed";
+                            taskErr = ex.Message;
+                        }
+                        else throw;
+                    }
+                    bool retryable = (status == "failed" || status == "error") &&
+                        !job.Cancel &&
+                        attempt < 2 &&
+                        !IsQceNoMoreMsgError(taskErr) &&
+                        !IsQcePermanentNoRetryError(taskErr);
+                    if (!retryable) break;
+                    int waitSec = attempt == 0 ? 5 : 15;
+                    LogWarn("QCE 导出「" + target.DisplayName + "」出错，" + waitSec + " 秒后重试（第 " + (attempt + 1) + " 次）：" + taskErr);
+                    SetJob(job, null, "导出「" + target.DisplayName + "」出错，" + waitSec + " 秒后自动重试（第 " + (attempt + 1) + " 次）" + (taskErr.Length > 0 ? "：" + taskErr : ""));
+                    if (_devMode)
+                    {
+                        Thread.Sleep(attempt == 0 ? 50 : 150);
+                    }
+                    else
+                    {
+                        for (int wi = 0; wi < waitSec * 2 && !job.Cancel; wi++) Thread.Sleep(500);
+                    }
+                    if (job.Cancel) { status = "cancelled"; break; }
                 }
 
                 cp.LastStatus = status;
@@ -2417,6 +2529,16 @@ namespace TiefseeFilterApp
             return !string.IsNullOrEmpty(err) &&
                 (err.IndexOf("2004007", StringComparison.OrdinalIgnoreCase) >= 0 ||
                  err.IndexOf("reach max retry time limit", StringComparison.OrdinalIgnoreCase) >= 0);
+        }
+
+        private static bool IsQcePermanentNoRetryError(string err)
+        {
+            return !string.IsNullOrEmpty(err) &&
+                (err.IndexOf("result=-2", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 err.IndexOf("result=-1", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 err.IndexOf("2004010", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 err.IndexOf("不是群成员", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 err.IndexOf("not in group", StringComparison.OrdinalIgnoreCase) >= 0);
         }
 
         private static string RunSingleQceExport(QceJob job, QceTarget target, string outDir, long start, long endTime,

@@ -217,33 +217,45 @@ internal static partial class Program
     private static bool TryGetBridgeHealthz(int port, int timeoutMs, out string err)
     {
         err = "";
-        try
+        int maxAttempts = timeoutMs >= 2000 ? 2 : 1;
+        int perAttemptMs = timeoutMs >= 2000 ? Math.Min(2500, timeoutMs) : Math.Min(1200, timeoutMs);
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
-            using var resp = SendBridgeRawRequest("GET", port, "/healthz", null, Math.Min(1200, timeoutMs));
-            int code = (int)resp.StatusCode;
-            if (code < 200 || code >= 300)
+            try
             {
-                err = "healthz 返回 HTTP " + code;
+                using var resp = SendBridgeRawRequest("GET", port, "/healthz", null, perAttemptMs);
+                int code = (int)resp.StatusCode;
+                if (code < 200 || code >= 300)
+                {
+                    err = "healthz 返回 HTTP " + code;
+                    return false;
+                }
+                using var stream = resp.Content != null ? resp.Content.ReadAsStream() : Stream.Null;
+                using var sr = new StreamReader(stream, Encoding.UTF8);
+                string body = sr.ReadToEnd();
+                using var doc = JsonDocument.Parse(body.TrimStart('\uFEFF'));
+                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                    doc.RootElement.TryGetProperty("ok", out var okEl) &&
+                    okEl.ValueKind == JsonValueKind.True)
+                {
+                    return true;
+                }
+                err = "healthz 响应未确认 ok=true";
                 return false;
             }
-            using var stream = resp.Content != null ? resp.Content.ReadAsStream() : Stream.Null;
-            using var sr = new StreamReader(stream, Encoding.UTF8);
-            string body = sr.ReadToEnd();
-            using var doc = JsonDocument.Parse(body.TrimStart('\uFEFF'));
-            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
-                doc.RootElement.TryGetProperty("ok", out var okEl) &&
-                okEl.ValueKind == JsonValueKind.True)
+            catch (Exception ex) when (ex is IOException or WebException or JsonException or ObjectDisposedException)
             {
-                return true;
+                err = "healthz 探测失败：" + ex.Message;
+                bool isTransientTimeout = ex.InnerException is TaskCanceledException or OperationCanceledException;
+                if (attempt + 1 < maxAttempts && isTransientTimeout)
+                {
+                    Thread.Sleep(250);
+                    continue;
+                }
+                return false;
             }
-            err = "healthz 响应未确认 ok=true";
-            return false;
         }
-        catch (Exception ex) when (ex is IOException or WebException or JsonException or ObjectDisposedException)
-        {
-            err = "healthz 探测失败：" + ex.Message;
-            return false;
-        }
+        return false;
     }
 
     private static string ExtractJsonStringOrNumber(JsonElement el)

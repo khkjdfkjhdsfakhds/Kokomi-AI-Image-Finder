@@ -112,29 +112,110 @@ internal static partial class Program
         => PickMacPaths("exports", "", "选择 QQ 聊天记录导出文件（可多选）");
 
     private static Dictionary<string, object> CopyImageToClipboard(ImageRecord record)
+        => CopyImageToClipboardWithState(record, out _, out _);
+
+    private static Dictionary<string, object> CopyImageToClipboardWithState(ImageRecord record, out long changeCount, out string copiedFilePath)
     {
+        changeCount = -1;
+        copiedFilePath = "";
         if (record == null || !File.Exists(record.path))
             return new() { { "error", "未找到该图片文件，请刷新后重试" } };
         try
         {
-            byte[] png = ConvertImageToPng(ReadAllBytesShared(record.path));
-            return CopyPngToClipboard(ClipboardFileFor(record), png);
+            byte[] raw = ReadAllBytesShared(record.path);
+            // Preserve exact PNG bytes (including tEXt/zTXt/iTXt metadata chunks & Stealth LSBs) when already PNG.
+            byte[] png = HasPngSig(raw) ? raw : ConvertImageToPng(raw);
+            string original = ClipboardFileFor(record);
+            copiedFilePath = original;
+            return CopyPngToClipboardWithState(original, png, out changeCount);
         }
         catch (Exception ex) { return ClipboardError(ex); }
     }
 
-    private static Dictionary<string, object> CopyPngToClipboard(string original, byte[] png)
+    private static Dictionary<string, object> CopyResolvedRecordToClipboardMac(ImageRecord record)
+        => CopyResolvedRecordToClipboardMac(record, out _, out _);
+
+    private static Dictionary<string, object> CopyResolvedRecordToClipboardMac(ImageRecord record, out long changeCount, out string copiedFilePath)
     {
+        changeCount = -1;
+        copiedFilePath = "";
+        var chosen = ResolveTakomaOutputRecord(record);
+        if (chosen == null || !File.Exists(chosen.path))
+            return new() { { "error", "未找到该图片文件，请刷新后重试" } };
+        if (IsTomatoRecord(chosen))
+        {
+            // Route Tomato records through Tomato restoration + metadata-preserving PNG copy (never raw CopyImageToClipboard).
+            byte[] restoredPng = GetTomatoRestoredPng(chosen);
+            if (restoredPng == null)
+                return new() { { "error", "还原小番茄混淆图失败，请刷新后重试" } };
+            string restoredFile;
+            try
+            {
+                string directory = Path.Combine(TomatoOutDir, chosen.id.ToString());
+                Directory.CreateDirectory(directory);
+                string stem = Path.GetFileNameWithoutExtension(string.IsNullOrEmpty(chosen.name) ? chosen.path : chosen.name);
+                foreach (char c in Path.GetInvalidFileNameChars()) stem = stem.Replace(c, '_');
+                restoredFile = Path.Combine(directory, (stem.Length == 0 ? "image" : stem) + "_已还原.png");
+                WriteImageAtomic(restoredFile, restoredPng);
+            }
+            catch (Exception ex) { return ClipboardError(ex); }
+            copiedFilePath = restoredFile;
+            return CopyPngToClipboardWithState(restoredFile, restoredPng, out changeCount);
+        }
+        return CopyImageToClipboardWithState(chosen, out changeCount, out copiedFilePath);
+    }
+
+    private static Dictionary<string, object> CopyPngToClipboard(string original, byte[] png)
+        => CopyPngToClipboardWithState(original, png, out _);
+
+    private static Dictionary<string, object> CopyPngToClipboardWithState(string original, byte[] png, out long changeCount)
+    {
+        changeCount = -1;
         string tmp = Path.Combine(DropDir, "drop_clipboard_" + Guid.NewGuid().ToString("N") + ".png");
         try
         {
             Directory.CreateDirectory(DropDir);
             File.WriteAllBytes(tmp, png);
-            RunDesktopBridge(10000, "copy", original, tmp);
+            string output = RunDesktopBridge(10000, "copy", original, tmp);
+            if (!string.IsNullOrWhiteSpace(output))
+            {
+                try
+                {
+                    var parsed = NewJson().DeserializeObject(output) as Dictionary<string, object>;
+                    if (parsed != null && parsed.TryGetValue("changeCount", out object ccObj) && ccObj != null)
+                        long.TryParse(ccObj.ToString(), out changeCount);
+                }
+                catch { }
+            }
             return new() { { "ok", true }, { "with_bitmap", true } };
         }
         catch (Exception ex) { return ClipboardError(ex); }
         finally { try { File.Delete(tmp); } catch (IOException) { } }
+    }
+
+    private static bool TryReadPasteboardStateMac(out long changeCount, out bool hasPng, out string filePath)
+    {
+        changeCount = -1;
+        hasPng = false;
+        filePath = "";
+        try
+        {
+            string output = RunDesktopBridge(5000, "pasteboard-state");
+            var parsed = NewJson().DeserializeObject(output) as Dictionary<string, object>;
+            if (parsed == null) return false;
+            if (parsed.TryGetValue("changeCount", out object ccObj) && ccObj != null)
+                long.TryParse(ccObj.ToString(), out changeCount);
+            if (parsed.TryGetValue("hasPng", out object hpObj) && hpObj is bool b)
+                hasPng = b;
+            if (parsed.TryGetValue("filePath", out object fpObj) && fpObj != null)
+                filePath = fpObj.ToString() ?? "";
+            return changeCount >= 0;
+        }
+        catch (Exception ex)
+        {
+            LogWarn("读取 macOS 剪贴板状态失败：" + ex.Message);
+            return false;
+        }
     }
 
     private static void WriteImageAtomic(string path, byte[] png)
@@ -191,15 +272,42 @@ internal static partial class Program
     {
         if (string.IsNullOrEmpty(path) || (!File.Exists(path) && !Directory.Exists(path)))
             return new() { { "error", "文件或文件夹不存在" } };
+        bool background = Environment.GetEnvironmentVariable("KOKOMI_DESKTOP_BACKGROUND") == "1";
         try
         {
+            if (reveal && !background)
+            {
+                try
+                {
+                    RunDesktopBridge(10000, "reveal", Path.GetFullPath(path));
+                    return new() { { "ok", true }, { "front", true } };
+                }
+                catch (Exception ex)
+                {
+                    LogWarn("通过 NSWorkspace 定位文件失败，回退为 open -R：" + ex.Message);
+                }
+            }
             MacOpen(path, reveal: reveal);
-            return new() { { "ok", true } };
+            return new() { { "ok", true }, { "front", !background } };
         }
         catch (Exception ex)
         {
             LogError("在 macOS 打开路径失败", ex);
             return new() { { "error", "打开失败：" + ex.Message } };
         }
+    }
+
+    private static Dictionary<string, object> RevealInExplorer(string path)
+    {
+        if (string.IsNullOrEmpty(path) || !File.Exists(path))
+            return new() { { "error", "这张图的文件已经不在了，点一下「刷新」重新同步。" } };
+        return OpenMacPath(path, reveal: true);
+    }
+
+    private static Dictionary<string, object> OpenFolderInExplorer(string dir)
+    {
+        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+            return new() { { "error", "文件夹不存在：" + dir } };
+        return OpenMacPath(dir, reveal: false);
     }
 }

@@ -199,9 +199,19 @@ internal static partial class Program
 
     private static bool MacQceOnline(Dictionary<string, object> response)
     {
+        if (!QceOk(response)) return false;
         var data = JGet(response, "data") as IDictionary<string, object>;
         var napcat = JGet(data, "napcat") as IDictionary<string, object>;
-        return JGet(napcat, "online") is bool online && online;
+        if (napcat != null)
+        {
+            object onVal = JGet(napcat, "online");
+            if (onVal is bool online) return online;
+            // Some QCE versions omit napcat.online once logged in; fall back to logged-in account detection.
+            return QceHasAccount(response);
+        }
+        object rootOn = JGet(data, "online");
+        if (rootOn is bool rootOnline) return rootOnline;
+        return QceHasAccount(response);
     }
 
     private static Dictionary<string, object> OpenQceWebOrLauncher(bool ignored)
