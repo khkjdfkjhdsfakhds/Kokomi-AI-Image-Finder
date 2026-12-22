@@ -46,6 +46,7 @@ namespace TiefseeFilterApp
             spec.similar_flip = GetBodyBool(body, "similar_flip", true);
             spec.same_prompt_to = GetBodyInt(body, "same_prompt_to", -1);
             spec.same_image_to = GetBodyInt(body, "same_image_to", -1);
+            object phr; if (body.TryGetValue("ph_rule", out phr) && phr != null) spec.ph_rule = ResolvePhRuleFromQuery(phr, out spec.ph_rule_error);
             return spec;
         }
 
@@ -210,6 +211,7 @@ namespace TiefseeFilterApp
 
         private static List<ImageRecord> FilterMatchedRecords(FilterSpec spec)
         {
+            if (spec.ph_rule != null || spec.ph_rule_error != null) return PhRuleRecords(spec);
             if (string.Equals((spec.source ?? "").Trim(), "trash", StringComparison.OrdinalIgnoreCase))
                 return FilterRecordsFromSnapshot(TrashRecords(), spec);
             List<ImageRecord> snapshot;
@@ -264,22 +266,9 @@ namespace TiefseeFilterApp
                 else if (long.TryParse(spec.group, out groupFilter)) hasGroupFilter = true;
             }
 
-            // 搜索词：空格 = AND，-词 = 排除；加英文/中文双引号 = 精确匹配完整标签（"girl" 不匹配 1girl，可含空格如 "long hair"）
-            var includes = new List<string>(); var excludes = new List<string>();
-            var exactInc = new List<string>(); var exactExc = new List<string>();
-            foreach (Match tm in SearchTokenRe.Matches(spec.prompt ?? ""))
-            {
-                string tok = tm.Value.Trim();
-                bool neg = tok.Length > 1 && tok[0] == '-';
-                if (neg) tok = tok.Substring(1);
-                bool exact = tok.Length >= 2 && ((tok[0] == '"' && tok[tok.Length - 1] == '"') || (tok[0] == '“' && tok[tok.Length - 1] == '”'));
-                if (exact) tok = tok.Substring(1, tok.Length - 2).Trim();
-                tok = tok.ToLowerInvariant();
-                if (tok.Length == 0 || tok == "-") continue;
-                if (exact) (neg ? exactExc : exactInc).Add(tok);
-                else (neg ? excludes : includes).Add(tok);
-            }
-            bool hasTextFilter = includes.Count + excludes.Count + exactInc.Count + exactExc.Count > 0;
+            // 搜索词的写法见 SearchTerms.cs（和手机共用）：逗号隔开几个标签，空格 = 下划线，-词 = 排除，双引号 = 完整标签
+            var terms = ParseSearchTerms(spec.prompt);
+            bool hasTextFilter = terms.Count > 0;
             // 中文搜索词只按原文搜（v3.5 去掉了「中文 → 英文标签」词典，用户要求不要关联英文）
             string scope = spec.prompt_scope == "neg" || spec.prompt_scope == "all" ? spec.prompt_scope : "pos";
             bool modelCounts = scope != "neg"; // 只搜负向时不拿模型名匹配
@@ -288,6 +277,7 @@ namespace TiefseeFilterApp
             HashSet<int> keepIds = spec.starred_only && spec.keep_ids != null && spec.keep_ids.Count > 0 ? new HashSet<int>(spec.keep_ids) : null;
             HashSet<int> onlyIds = spec.only_ids != null && spec.only_ids.Count > 0 ? new HashSet<int>(spec.only_ids) : null;
 
+            HashSet<SameGroup> dupGroups = normSrc == "dup" ? DupGroupsOf(snapshot) : null; // 要在按群过滤之前数：另一份在别的群里也算「相同的图」
             if (hasGroupFilter)
             {
                 // 先按群过滤（在该群出现过），再走其余条件
@@ -314,7 +304,6 @@ namespace TiefseeFilterApp
             }
             var matched = new List<ImageRecord>();
             bool phOn = _config.ph_filter && !spec.starred_only;
-            HashSet<SameGroup> dupGroups = normSrc == "dup" ? DupGroupsOf(snapshot) : null;
             char genCode = GenCodeOf(normSrc);
             foreach (var r in snapshot)
             {
@@ -370,22 +359,10 @@ namespace TiefseeFilterApp
                     bool hasModel = modelCounts && !string.IsNullOrEmpty(m.model_lower);
                     if (!hasText && !hasModel) continue; // 与以前一致：有搜索词时不显示没有提示词的图
                     bool ok = true;
-                    foreach (string tag in exactInc) if (!MatchesExactTag(m, tag, hasText, from, to, hasModel)) { ok = false; break; }
-                    if (!ok) continue;
-                    foreach (string tag in exactExc) if (MatchesExactTag(m, tag, hasText, from, to, hasModel)) { ok = false; break; }
-                    if (!ok) continue;
-                    foreach (string inc in includes)
+                    foreach (var t in terms)
                     {
-                        bool inP = hasText && ContainsIn(m.prompt_lower, inc, from, to);
-                        bool inM = hasModel && m.model_lower.IndexOf(inc, StringComparison.Ordinal) >= 0;
-                        if (!inP && !inM) { ok = false; break; }
-                    }
-                    if (!ok) continue;
-                    foreach (string exc in excludes)
-                    {
-                        bool inP = hasText && ContainsIn(m.prompt_lower, exc, from, to);
-                        bool inM = hasModel && m.model_lower.IndexOf(exc, StringComparison.Ordinal) >= 0;
-                        if (inP || inM) { ok = false; break; }
+                        bool hit = (hasText && TermInText(m.prompt_lower, t, from, to)) || (hasModel && TermInModel(m.model_lower, t));
+                        if (hit == t.Not) { ok = false; break; }
                     }
                     if (!ok) continue;
                 }
@@ -414,47 +391,6 @@ namespace TiefseeFilterApp
             return to > 0;
         }
 
-        private static bool ContainsIn(string text, string tok, int from, int to)
-        {
-            int count = to - from;
-            if (count < tok.Length) return false;
-            return text.IndexOf(tok, from, count, StringComparison.Ordinal) >= 0;
-        }
-
-        // 英文逗号、顿号也当分隔符：「1girl,solo」等于「1girl solo」（以前英文逗号连着写会当成一个词，审查 S5）
-        private static readonly System.Text.RegularExpressions.Regex SearchTokenRe =
-            new System.Text.RegularExpressions.Regex(@"-?""[^""]*""|-?“[^”]*”|[^\s，,、]+", System.Text.RegularExpressions.RegexOptions.Compiled);
-        private const string TagDelimiters = ",，、\r\n()（）[]{}:：|<>\u0001";
-
-        /// <summary>精确标签匹配：两侧必须是标签分隔符（逗号、换行、括号、冒号等）或区间边界；空格与下划线视为等价；也可精确等于模型名。</summary>
-        private static bool MatchesExactTag(ImageRecord r, string tag, bool hasText, int from, int to, bool hasModel)
-        {
-            if (hasModel && r.model_lower == tag) return true;
-            if (!hasText) return false;
-            string text = r.prompt_lower;
-            if (ContainsDelimitedTag(text, tag, from, to)) return true;
-            if (tag.IndexOf(' ') >= 0 && ContainsDelimitedTag(text, tag.Replace(' ', '_'), from, to)) return true;
-            if (tag.IndexOf('_') >= 0 && ContainsDelimitedTag(text, tag.Replace('_', ' '), from, to)) return true;
-            return false;
-        }
-
-        private static bool ContainsDelimitedTag(string text, string tag, int from, int to)
-        {
-            int idx = from;
-            while (idx <= to - tag.Length && (idx = text.IndexOf(tag, idx, to - idx, StringComparison.Ordinal)) >= 0)
-            {
-                if (IsTagBoundary(text, idx - 1, -1, from, to) && IsTagBoundary(text, idx + tag.Length, 1, from, to)) return true;
-                idx++;
-            }
-            return false;
-        }
-
-        private static bool IsTagBoundary(string s, int i, int dir, int from, int to)
-        {
-            while (i >= from && i < to && (s[i] == ' ' || s[i] == '\t')) i += dir;
-            return i < from || i >= to || TagDelimiters.IndexOf(s[i]) >= 0;
-        }
-
         private static List<ImageRecord> SortRecords(List<ImageRecord> list, string sort)
         {
             if (sort == "star_new" || sort == "star_old")
@@ -468,7 +404,7 @@ namespace TiefseeFilterApp
             }
             switch (sort ?? "new")
             {
-                case "old": return list.OrderBy(DisplayTimeOf).ThenBy(r => r.id).ToList();
+                case "old": return list.OrderBy(DisplayTimeOf).ThenByDescending(r => r.id).ToList();
                 case "size_desc": return list.OrderByDescending(r => r.size).ThenByDescending(DisplayTimeOf).ThenByDescending(r => r.id).ToList();
                 case "size_asc": return list.OrderBy(r => r.size).ThenByDescending(DisplayTimeOf).ThenByDescending(r => r.id).ToList();
                 default: return list.OrderByDescending(DisplayTimeOf).ThenByDescending(r => r.id).ToList(); // 稳定排序，新图在前
@@ -576,6 +512,8 @@ namespace TiefseeFilterApp
             ScheduleThumbPrewarm(end < nextEnd ? matched.GetRange(end, nextEnd - end) : new List<ImageRecord>());
             var res = new Dictionary<string, object> { { "total", total }, { "page", page }, { "pages", pages }, { "page_size", pageSize }, { "run_id", RunId }, { "items", items } };
             if (jumpedIndex >= 0 && jumpedIndex < total) res["jump_id"] = matched[jumpedIndex].id;
+            if (spec.ph_rule != null || spec.ph_rule_error != null)
+                res["special"] = new Dictionary<string, object> { { "kind", "rule" }, { "ok", spec.ph_rule != null }, { "error", spec.ph_rule_error ?? "" }, { "needs_params", spec.ph_rule != null && PhRuleNeedsParams(spec.ph_rule) } };
             if (spec.similar_to > 0)
                 res["similar"] = new Dictionary<string, object>
                 {
@@ -598,13 +536,15 @@ namespace TiefseeFilterApp
             var tr = TrashInfoOf(r.id);
             if (tr != null) d["trash"] = tr;
             string ph = PhRuleOf(r);
+            string phExc = r.phExcRule;
+            var tw = TwinOf(r);
+            if (ph == null && phExc == null && tw != null) { PhRuleOf(tw); phExc = tw.phExcRule; }
             if (ph != null) d["ph"] = ph;                       // 命中的过滤规则（右栏提示「命中过滤规则」）
-            else if (r.phExcRule != null) d["ph_exc"] = r.phExcRule; // 本来会命中，用户标了「不是占位图」
+            else if (phExc != null) d["ph_exc"] = phExc; // 本来会命中，用户标了「不是占位图」（含同图捐助者例外）
             var g = SameOf(r);
             if (g != null) { d["same_n"] = g.Members.Length; d["same_gid"] = g.Key; }
             int sp = SamePromptCount(r);
             if (sp > 0) d["same_prompt_n"] = sp;
-            var tw = TwinOf(r);
             if (tw != null) d["twin"] = new Dictionary<string, object>
             {
                 { "source", tw.source }, { "model", tw.model }, { "family", ModelFamilyOf(tw) },
@@ -815,7 +755,7 @@ namespace TiefseeFilterApp
                 { "accounts", GetAccountFacets(snapshot) },
                 { "subdirs", GetSubdirFacets(snapshot) },
                 { "origins", new Dictionary<string, object> { { "ori", ori }, { "thumb", thumb }, { "other", other } } },
-                { "source", srcSel }
+                { "source", srcSel.Length > 0 ? srcSel : "all" }
             };
 #endif
         }

@@ -375,6 +375,7 @@ namespace TiefseeFilterApp
 #if MACOS
                             { "tomato_count", _tomatoCount }, { "tomato_done", _tomatoDone }, { "tomato_total", _tomatoTotal }, { "tomato_running", _tomatoRunning },
                             { "reconcile_telemetry", BuildReconcileTelemetryPayloadLocked() },
+                            { "ph_telemetry", BuildPhTelemetryPayloadMac() },
 #endif
                             { "sim_done", _simDone }, { "sim_total", _simTotal }, { "sim_running", _simRunning }, { "sim_enabled", _config.sim_index },
                             { "sim_all_done", _simAllDone }, { "sim_all_total", _simAllTotal },
@@ -430,7 +431,7 @@ namespace TiefseeFilterApp
                     SendBytes(ns, 200, imgMime, imgBytes, "Cache-Control: private, max-age=600\r\nContent-Disposition: " + disp + "\r\n");
                     return;
                 }
-                if (path == "/api/ph_rules" && method == "GET") { SendJson(ns, GetPhRulesPayload()); return; }   // 过滤图规则（PlaceholderFilter.cs）
+                if (path == "/api/ph_rules" && method == "GET") { SendJson(ns, GetPhRulesPayload(ParseQueryInt(query, "quick", 0) == 1)); return; }   // 过滤图规则（PlaceholderFilter.cs）
                 if (path == "/api/drag_info") { SendJson(ns, GetDragInfo(ResolveOutputFileForExport(GetRecordById(ParseQueryInt(query, "id", -1))))); return; }
                 if (path == "/api/img_dims") { SendJson(ns, GetImageDims(GetRecordById(ParseQueryInt(query, "id", -1)))); return; }   // 分辨率（右栏 / 大图信息栏）
                 SendStatus(ns, 404, "Not Found");
@@ -459,6 +460,7 @@ namespace TiefseeFilterApp
                 if (path == "/api/ph_rules") { SendJson(ns, SavePhRules(body)); return; }
                 if (path == "/api/ph_preview") { SendJson(ns, PreviewPhRule(body)); return; }
                 if (path == "/api/ph_exception") { SendJson(ns, SetPhException(body)); return; }
+                if (path == "/api/ph_switch") { SendJson(ns, SwitchPhFilter(GetBodyBool(body, "on", false))); return; }
                 if (path == "/api/ph_reset") { SendJson(ns, ResetPhRules()); return; }
                 if (path == "/api/tiefsee_set") { SendJson(ns, SetTiefseePath(GetBodyStr(body, "path", ""))); return; }
 #if MACOS
@@ -755,6 +757,7 @@ namespace TiefseeFilterApp
                     var vids = GetBodyIntList(body, "ids");
                     var targets = ResolveTargetRecords(vspec, vids);
                     if (vspec.stack && vids.Count == 0 && vspec.similar_to <= 0 && vspec.same_image_to <= 0
+                        && vspec.ph_rule == null && vspec.ph_rule_error == null
                         && !string.Equals(vspec.source, "trash", StringComparison.OrdinalIgnoreCase))
                     {
                         Dictionary<ImageRecord, StackInfo> vi;

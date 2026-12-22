@@ -128,6 +128,17 @@ namespace TiefseeFilterApp
         public List<string> open_stacks = new List<string>(); // 已点开展开的叠图组键
         public int same_prompt_to = -1;         // 同提示词的图：目标图 id（忽略其它筛选条件，全部图库）
         public int same_image_to = -1;          // 相同的图：目标图 id（忽略其它筛选条件，全部图库）
+        public PhRule ph_rule;                  // 按过滤规则查图：只看当前图库里命中这条规则的图（忽略其它筛选）
+        public string ph_rule_error;            // 规则写得不对：列表是空的，网页显示原因
+    }
+
+    /// <summary>一张图对各条过滤规则的判断结果：每条规则占一位。后面几项记的是按什么内容判的，图的参数变了就重新判。</summary>
+    internal sealed class PhHitMemo
+    {
+        public int Gen;
+        public ulong Done, Hit;
+        public string Source, Model, Prompt;
+        public PhParams Prm;
     }
 
     public class ImageRecord
@@ -182,6 +193,7 @@ namespace TiefseeFilterApp
         internal int phVer;
         internal string phRule, phExcRule;
         internal PhParams prm = null;
+        internal PhHitMemo phMemo = null;
     }
 
     public class CacheEntry

@@ -156,7 +156,11 @@ namespace TiefseeFilterApp
                     _currentLibraryKey = "";
                     _macStatsLibKey = "";
                     _macPhFilteredTotal = 0;
+                    _macPhFilteredAi = 0;
+                    _macPhFilteredTomato = 0;
+                    _macPhFilteredAnim = 0;
                     _macPhFilteredBySrc = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                    _macPhFilteredGenBySrc = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
                     _macTransientRecords.Clear();
                     InvalidateMacRecordCache();
 #endif

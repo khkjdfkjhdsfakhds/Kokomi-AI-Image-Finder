@@ -22,9 +22,68 @@ namespace TiefseeFilterApp
         private static int _phVer = 1;
         private static string _phRuleSig = "";
 
-        private static string PhKey(ImageRecord r) { return !string.IsNullOrEmpty(r.md5) ? "m:" + r.md5.ToLowerInvariant() : "p:" + r.path.ToLowerInvariant(); }
+        private static string PhKey(ImageRecord r)
+        {
+            if (r == null) return "";
+            return !string.IsNullOrEmpty(r.md5) ? "m:" + r.md5.ToLowerInvariant() : "p:" + PathKey(r.path);
+        }
+
+        private static string AlternatePathPhKey(string path)
+        {
+#if MACOS
+            if (string.IsNullOrEmpty(path)) return "";
+            if (path.StartsWith("/private/var/", StringComparison.Ordinal) ||
+                path.StartsWith("/private/tmp/", StringComparison.Ordinal) ||
+                path.StartsWith("/private/etc/", StringComparison.Ordinal))
+                return "p:" + PathKey(path.Substring("/private".Length));
+            if (path.StartsWith("/var/", StringComparison.Ordinal) ||
+                path.StartsWith("/tmp/", StringComparison.Ordinal) ||
+                path.StartsWith("/etc/", StringComparison.Ordinal))
+                return "p:" + PathKey("/private" + path);
+#endif
+            return "";
+        }
+
+        private static bool IsPhExceptionHit(HashSet<string> exc, string qqMediaKey, string path)
+        {
+            if (exc == null || exc.Count == 0) return false;
+            if (!string.IsNullOrEmpty(qqMediaKey)) return exc.Contains("m:" + qqMediaKey.ToLowerInvariant());
+            if (string.IsNullOrEmpty(path)) return false;
+            if (exc.Contains("p:" + PathKey(path))) return true;
+            string alt = AlternatePathPhKey(path);
+            return alt.Length > 0 && exc.Contains(alt);
+        }
+
+        private static bool IsPhExceptionHit(HashSet<string> exc, ImageRecord r)
+        {
+            if (r == null) return false;
+            return IsPhExceptionHit(exc, r.md5, r.path);
+        }
+
+        private static ImageRecord PhExceptionDonorOf(ImageRecord r)
+        {
+            if (r == null) return null;
+            var m = MetaOf(r);
+            return m ?? r;
+        }
 
         private static List<PhRule> CurrentPhRules() { return _config.ph_rules ?? DefaultPhRules(); }
+
+        // 默认规则的版本：2 = v1.47 加了「NAI 图没有任何提示词」。用户自己改过规则（ph_rules 不是 null）时，升级后把新加的那条补进去一次；
+        // 之后用户停用 / 删掉它都照用户的来，不会再补
+        private const int PhDefaultsVer = 2;
+        private static void AddNewDefaultPhRules()
+        {
+            if (_config.ph_rules == null || _config.ph_rules_ver >= PhDefaultsVer) return;
+            foreach (var d in DefaultPhRules())
+            {
+                if (d.id != "d-empty") continue;
+                if (_config.ph_rules.Any(x => x != null && (x.id == d.id || string.Equals((x.name ?? "").Trim(), d.name, StringComparison.OrdinalIgnoreCase)))) continue;
+                _config.ph_rules.Add(d);
+                LogInfo("过滤图：补上新版本的默认规则「" + d.name + "」");
+            }
+            _config.ph_rules_ver = PhDefaultsVer;
+        }
 
         private static string ComputePhRuleSig(List<PhRule> rules, HashSet<string> exc)
         {
@@ -103,7 +162,7 @@ namespace TiefseeFilterApp
             EnsurePhRulesSnapshot(out rules, out exc, out initVer, out sig);
             v = initVer;
             string hit = rules.Count == 0 ? null : MatchPhRules(rules, PhInputOf(r));
-            bool isExc = hit != null && exc.Contains(PhKey(r));
+            bool isExc = hit != null && IsPhExceptionHit(exc, r);
             r.phExcRule = isExc ? hit : null;
             r.phRule = isExc ? null : hit;
             r.phVer = v;
@@ -115,9 +174,13 @@ namespace TiefseeFilterApp
         // ---------- 来源计数（总开关打开时把命中的图从各来源挪到「过滤图」） ----------
 #if MACOS
         private static int _macPhFilteredTotal;
+        private static int _macPhFilteredAi;
+        private static int _macPhFilteredTomato;
+        private static int _macPhFilteredAnim;
         private static Dictionary<string, int> _macPhFilteredBySrc = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private static Dictionary<string, int> _macPhFilteredGenBySrc = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
-        /// <summary>在 _stateLock 里调用：返回加上「filtered」（过滤图张数）的来源计数；总开关打开时各来源、全部和 ai 扣掉命中的图。</summary>
+        /// <summary>在 _stateLock 里调用：返回加上「filtered」（过滤图张数）的来源计数；总开关打开时各来源、全部、ai 和 NAI 生成方式扣掉命中的图。</summary>
         private static Dictionary<string, int> StatsWithPhLocked(Dictionary<string, int> stats)
         {
             if (stats == null) return null;
@@ -131,10 +194,19 @@ namespace TiefseeFilterApp
                     int c;
                     if (res.TryGetValue(kv.Key, out c)) res[kv.Key] = Math.Max(0, c - kv.Value);
                 }
+                foreach (var kv in _macPhFilteredGenBySrc)
+                {
+                    int c;
+                    if (res.TryGetValue(kv.Key, out c)) res[kv.Key] = Math.Max(0, c - kv.Value);
+                }
                 int all;
                 if (res.TryGetValue("all", out all)) res["all"] = Math.Max(0, all - total);
                 int ai;
-                if (res.TryGetValue("ai", out ai)) res["ai"] = Math.Max(0, ai - total);
+                if (res.TryGetValue("ai", out ai)) res["ai"] = Math.Max(0, ai - _macPhFilteredAi);
+                int tom;
+                if (_macPhFilteredTomato > 0 && res.TryGetValue("tomato", out tom)) res["tomato"] = Math.Max(0, tom - _macPhFilteredTomato);
+                int anim;
+                if (_macPhFilteredAnim > 0 && res.TryGetValue("anim", out anim)) res["anim"] = Math.Max(0, anim - _macPhFilteredAnim);
             }
             return res;
         }
@@ -180,11 +252,11 @@ namespace TiefseeFilterApp
             };
         }
 
-        /// <summary>规则列表 + 每条规则在当前图库里命中几张（单独算，不管别的规则）+ 参数读取进度。</summary>
-        private static Dictionary<string, object> GetPhRulesPayload()
+        /// <summary>规则列表 + 每条规则在当前图库里命中几张（单独算，不管别的规则）+ 参数读取进度。quick = 打开窗口时先要一次，脏行超过阈值时立刻回 counting=true。</summary>
+        private static Dictionary<string, object> GetPhRulesPayload(bool quick = false)
         {
 #if MACOS
-            return GetPhRulesPayloadMac();
+            return GetPhRulesPayloadMac(quick);
 #else
             var rules = CurrentPhRules();
             List<ImageRecord> snap;
@@ -201,17 +273,74 @@ namespace TiefseeFilterApp
                 {
                     if (compiled[i] == null) continue;
                     if (inp == null) inp = PhInputOf(r);
-                    if (MatchPhRule(compiled[i], inp) && !exc.Contains(PhKey(r))) counts[i]++;
+                    if (MatchPhRule(compiled[i], inp) && !IsPhExceptionHit(exc, r)) counts[i]++;
                 }
                 if (PhRuleOf(r) != null) matched++;
             }
             return new Dictionary<string, object>
             {
                 { "ok", true }, { "filter_on", _config.ph_filter }, { "matched", matched }, { "exceptions", exc.Count },
-                { "using_defaults", _config.ph_rules == null },
+                { "using_defaults", _config.ph_rules == null }, { "counting", false },
                 { "rules", rules.Select((r, i) => (object)PhRuleJson(r, counts[i])).ToList() },
                 { "params", PhParamsStatus() }
             };
+#endif
+        }
+
+        private static PhRule ResolvePhRuleFromQuery(object o, out string err)
+        {
+            err = null;
+            if (o is string)
+            {
+                string rid = ((string)o).Trim();
+                if (rid.Length == 0) { err = "规则格式不对"; return null; }
+                var found = CurrentPhRules().FirstOrDefault(x => x != null && string.Equals(x.id ?? "", rid, StringComparison.OrdinalIgnoreCase));
+                if (found == null) { err = "找不到这条过滤规则：" + rid; return null; }
+                return ClonePhRuleForBrowse(found);
+            }
+            var d = o as IDictionary<string, object>;
+            if (d != null && !d.ContainsKey("conditions") && d.ContainsKey("id"))
+            {
+                string rid = (Convert.ToString(GetObj(d, "id") ?? "") ?? "").Trim();
+                if (rid.Length > 0)
+                {
+                    var found = CurrentPhRules().FirstOrDefault(x => x != null && string.Equals(x.id ?? "", rid, StringComparison.OrdinalIgnoreCase));
+                    if (found != null) return ClonePhRuleForBrowse(found);
+                }
+            }
+            return PhRuleFromBody(o, out err);
+        }
+
+        private static PhRule ClonePhRuleForBrowse(PhRule src)
+        {
+            var copy = new PhRule { id = src.id ?? "", name = (src.name ?? "").Trim(), enabled = true };
+            if (src.conditions != null)
+                foreach (var c in src.conditions)
+                    if (c != null)
+                    {
+                        var pc = new PhCondition { field = c.field ?? "", op = c.op ?? "", value = c.value ?? "" };
+                        NormalizePhCondition(pc);
+                        copy.conditions.Add(pc);
+                    }
+            return copy;
+        }
+
+        private static List<ImageRecord> PhRuleRecords(FilterSpec spec)
+        {
+#if MACOS
+            return PhRuleRecordsMac(spec);
+#else
+            if (spec == null || spec.ph_rule == null) return new List<ImageRecord>();
+            var rule = ClonePhRuleForBrowse(spec.ph_rule);
+            var cr = CompilePhRule(rule);
+            if (cr == null) return new List<ImageRecord>();
+            List<ImageRecord> snap;
+            lock (_stateLock) { snap = new List<ImageRecord>(_records); }
+            HashSet<string> exc; lock (_phLock) { exc = _phExceptions ?? new HashSet<string>(_config.ph_exceptions ?? new List<string>(), StringComparer.Ordinal); }
+            var hits = new List<ImageRecord>();
+            foreach (var r in snap)
+                if (r.source != "none" && !IsPhExceptionHit(exc, r) && MatchPhRule(cr, PhInputOf(r))) hits.Add(r);
+            return SortRecords(hits, (spec.sort ?? "").StartsWith("star_", StringComparison.Ordinal) ? "new" : spec.sort);
 #endif
         }
 
@@ -251,7 +380,8 @@ namespace TiefseeFilterApp
         /// <summary>保存规则 / 总开关（body：rules = 全部规则、filter_on = 总开关，可只传其中一个）。</summary>
         private static Dictionary<string, object> SavePhRules(Dictionary<string, object> body)
         {
-            if (body.ContainsKey("rules"))
+            bool rulesChanged = body.ContainsKey("rules");
+            if (rulesChanged)
             {
                 var arr = body["rules"] as IEnumerable;
                 if (arr == null || arr is string) return new Dictionary<string, object> { { "error", "规则格式不对" } };
@@ -267,15 +397,24 @@ namespace TiefseeFilterApp
                 }
                 if (list.Count > 100) return new Dictionary<string, object> { { "error", "规则太多（最多 100 条）" } };
                 _config.ph_rules = list;
+                _config.ph_rules_ver = PhDefaultsVer;
             }
             if (body.ContainsKey("filter_on")) _config.ph_filter = GetBodyBool(body, "filter_on", false);
             SaveConfig();
-            RebuildPhRules();
-#if MACOS
-            RefreshCurrentLibraryPhAndStatsMac();
-#endif
+            if (rulesChanged) RebuildPhRules();
+            else Interlocked.Increment(ref _phVer);
             LogInfo("过滤图：规则 " + CurrentPhRules().Count + " 条，总开关" + (_config.ph_filter ? "开" : "关"));
+#if MACOS
+            return HandleMacPhEditFast(rulesChanged);
+#else
             return GetPhRulesPayload();
+#endif
+        }
+
+        /// <summary>POST /api/ph_switch：仅开关过滤图总开关，不改规则，瞬间返回。</summary>
+        private static Dictionary<string, object> SwitchPhFilter(bool on)
+        {
+            return SavePhRules(new Dictionary<string, object> { { "filter_on", on } });
         }
 
         private static Dictionary<string, object> ResetPhRules()
@@ -284,9 +423,10 @@ namespace TiefseeFilterApp
             SaveConfig();
             RebuildPhRules();
 #if MACOS
-            RefreshCurrentLibraryPhAndStatsMac();
-#endif
+            return HandleMacPhEditFast(true);
+#else
             return GetPhRulesPayload();
+#endif
         }
 
         /// <summary>编辑规则时的实时预览：这条规则（不管开没开）在当前图库命中几张，附最新的 12 张。</summary>
@@ -305,7 +445,7 @@ namespace TiefseeFilterApp
             HashSet<string> exc; lock (_phLock) { exc = _phExceptions; }
             var hits = new List<ImageRecord>();
             foreach (var r in snap)
-                if (r.source != "none" && MatchPhRule(cr, PhInputOf(r)) && !exc.Contains(PhKey(r))) hits.Add(r);
+                if (r.source != "none" && MatchPhRule(cr, PhInputOf(r)) && !IsPhExceptionHit(exc, r)) hits.Add(r);
             var samples = new List<object>();
             var starSnap = GetStarKeysSnapshot();
             lock (_stateLock)
@@ -318,15 +458,17 @@ namespace TiefseeFilterApp
 #endif
         }
 
-        /// <summary>「这张不是占位图」/ 撤销（body：id, add）。</summary>
+        /// <summary>「这张不是占位图」/ 撤销（body：id, add）。按 MetaOf(rec) 的底层捐助者标识计算例外键，macOS 路径严格保留大小写。</summary>
         private static Dictionary<string, object> SetPhException(Dictionary<string, object> body)
         {
             var rec = GetRecordById(GetBodyInt(body, "id", -1));
             if (rec == null) return new Dictionary<string, object> { { "error", "找不到这张图" } };
             bool add = GetBodyBool(body, "add", true);
-            string key = PhKey(rec);
+            var donor = PhExceptionDonorOf(rec);
+            string key = PhKey(donor);
+            string altKey = string.IsNullOrEmpty(donor.md5) ? AlternatePathPhKey(donor.path) : "";
             var list = _config.ph_exceptions ?? new List<string>();
-            list.RemoveAll(x => x == key);
+            list.RemoveAll(x => string.Equals(x, key, StringComparison.Ordinal) || (altKey.Length > 0 && string.Equals(x, altKey, StringComparison.Ordinal)));
             if (add) list.Add(key);
             if (list.Count > 20000) list.RemoveRange(0, list.Count - 20000);
             _config.ph_exceptions = list;
@@ -334,11 +476,18 @@ namespace TiefseeFilterApp
             RebuildPhRules();
 #if MACOS
             RefreshCurrentLibraryPhAndStatsMac();
-            var updated = GetRecordById(rec.id) ?? rec;
-            return new Dictionary<string, object> { { "ok", true }, { "ph", updated.phRule ?? "" }, { "ph_exc", updated.phExcRule ?? "" } };
+            if (ReferenceEquals(donor, rec))
+            {
+                var updated = GetRecordById(rec.id) ?? rec;
+                return new Dictionary<string, object> { { "ok", true }, { "ph", updated.phRule ?? "" }, { "ph_exc", updated.phExcRule ?? "" } };
+            }
+            EnsureRecordPayloadLoadedMac(donor);
+            if (donor.prm == null) SqliteLoadPhParamsForRecordMac(donor, computeIfMissing: false);
+            PhRuleOf(donor);
+            return new Dictionary<string, object> { { "ok", true }, { "ph", donor.phRule ?? "" }, { "ph_exc", donor.phExcRule ?? "" } };
 #else
-            PhRuleOf(rec);
-            return new Dictionary<string, object> { { "ok", true }, { "ph", rec.phRule ?? "" }, { "ph_exc", rec.phExcRule ?? "" } };
+            PhRuleOf(donor);
+            return new Dictionary<string, object> { { "ok", true }, { "ph", donor.phRule ?? "" }, { "ph_exc", donor.phExcRule ?? "" } };
 #endif
         }
 

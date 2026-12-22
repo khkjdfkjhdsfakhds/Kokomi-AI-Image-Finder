@@ -531,6 +531,7 @@ internal static partial class Program
         IntPtr db, string libraryKey, IReadOnlyList<string> roots, IReadOnlyList<AccountDescriptor> accounts,
         bool recursive, bool dedupe, out int logicalCount, out int dedupedCount)
     {
+        Interlocked.Increment(ref _macFullReprojectCountTotal);
         var rows = QueryFilesForProjectionLocked(db, roots, accounts, recursive);
         var cmd5Updates = EnsureMissingContentMd5sForRows(rows);
         var items = BuildLogicalProjectionItems(db, rows, roots, dedupe, out dedupedCount, out bool externalReadFailed);
@@ -869,212 +870,7 @@ internal static partial class Program
     {
         return !string.IsNullOrEmpty(qqMediaKey)
             ? "m:" + qqMediaKey.ToLowerInvariant()
-            : "p:" + (repPath ?? "").ToLowerInvariant();
-    }
-
-    private static bool EnsureLibraryPhEvaluatedLocked(IntPtr db, string libraryKey, out int updatedCount)
-    {
-        updatedCount = 0;
-        if (string.IsNullOrEmpty(libraryKey)) return false;
-
-        EnsurePhRulesSnapshot(out var rules, out var exc, out int curVer, out string curSig);
-        string metaSig = GetMetaTextLocked(db, "ph_sig:" + libraryKey);
-        string metaVerRaw = GetMetaTextLocked(db, "ph_ver:" + libraryKey);
-        int.TryParse(metaVerRaw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int metaVer);
-        bool fullReeval = !string.Equals(metaSig, curSig, StringComparison.Ordinal) || metaVer <= 0;
-
-        if (!fullReeval && metaVer != curVer)
-        {
-            using var alignStmt = new SqliteStmtScope(db,
-                "UPDATE library_image SET ph_ver = ?2 WHERE library_key = ?1 AND source != 'none' AND ph_ver = ?3;");
-            SqliteNative.BindText(alignStmt.Stmt, 1, libraryKey);
-            SqliteNative.BindInt(alignStmt.Stmt, 2, curVer);
-            SqliteNative.BindInt(alignStmt.Stmt, 3, metaVer);
-            SqliteNative.StepDoneOrThrow(db, alignStmt.Stmt);
-            SetMetaTextLocked(db, "ph_ver:" + libraryKey, curVer.ToString(CultureInfo.InvariantCulture));
-        }
-
-        string whereSql = fullReeval
-            ? "li.library_key = ?1 AND li.source != 'none'"
-            : "li.library_key = ?1 AND li.source != 'none' AND li.ph_ver != ?2";
-
-        var updates = new List<(long Id, string PhRule, string PhExcRule)>();
-        bool anyRuleHitChanged = false;
-        using (var stmt = new SqliteStmtScope(db, $@"
-            SELECT li.id, li.rep_path, li.qq_media_key, li.source, li.model,
-                   CASE WHEN li.has_tomato_meta = 1 THEN COALESCE(fa.tomato_meta_prompt, '') ELSE COALESCE(fp.prompt, '') END,
-                   COALESCE(fa.prm_state, -1), fa.prm_w, fa.prm_h, fa.prm_aw, fa.prm_ah,
-                   fa.prm_steps, fa.prm_cfg, COALESCE(fa.prm_seed, ''), COALESCE(fa.prm_sampler, ''), COALESCE(fa.prm_software, ''),
-                   li.ph_rule, li.ph_exc_rule
-            FROM library_image li
-            LEFT JOIN file_payload fp ON fp.file_id = li.rep_file_id
-            LEFT JOIN file_analysis fa ON fa.file_id = li.rep_file_id AND fa.mtime = li.rep_mtime AND fa.size = li.rep_size
-            WHERE {whereSql};"))
-        {
-            SqliteNative.BindText(stmt.Stmt, 1, libraryKey);
-            if (!fullReeval) SqliteNative.BindInt(stmt.Stmt, 2, curVer);
-            while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
-            {
-                long id = SqliteNative.ColumnInt64(stmt.Stmt, 0);
-                string repPath = SqliteNative.ColText(stmt.Stmt, 1);
-                string qmk = SqliteNative.ColText(stmt.Stmt, 2);
-                string src = SqliteNative.ColText(stmt.Stmt, 3);
-                string mdl = SqliteNative.ColText(stmt.Stmt, 4);
-                string prompt = SqliteNative.ColText(stmt.Stmt, 5);
-                PhParams prm = ReadPhParamsFromStmt(stmt.Stmt, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-                string oldRule = SqliteNative.ColText(stmt.Stmt, 16);
-                string oldExc = SqliteNative.ColText(stmt.Stmt, 17);
-
-                string hit = rules.Count == 0 ? null : MatchPhRules(rules, BuildPhInput(src, mdl, prompt, prm));
-                bool isExc = hit != null && exc.Contains(PhKeyForParts(qmk, repPath));
-                string newRule = isExc ? "" : (hit ?? "");
-                string newExc = isExc ? hit : "";
-                if (!string.Equals(oldRule, newRule, StringComparison.Ordinal) ||
-                    !string.Equals(oldExc, newExc, StringComparison.Ordinal))
-                    anyRuleHitChanged = true;
-                updates.Add((id, newRule, newExc));
-            }
-        }
-
-        if (updates.Count > 0 || fullReeval)
-        {
-            bool isSavepoint = BeginSqliteTxOrSavepointLocked(db, "pheval", out string spName);
-            bool committed = false;
-            try
-            {
-                if (fullReeval)
-                {
-                    using var clrNone = new SqliteStmtScope(db,
-                        "UPDATE library_image SET ph_rule = '', ph_exc_rule = '', ph_ver = 0 WHERE library_key = ?1 AND source = 'none' AND (ph_rule != '' OR ph_exc_rule != '' OR ph_ver != 0);");
-                    SqliteNative.BindText(clrNone.Stmt, 1, libraryKey);
-                    SqliteNative.StepDoneOrThrow(db, clrNone.Stmt);
-                    if (SqliteNative.Changes(db) > 0) anyRuleHitChanged = true;
-                }
-                if (updates.Count > 0)
-                {
-                    using var updStmt = new SqliteStmtScope(db,
-                        "UPDATE library_image SET ph_rule = ?1, ph_exc_rule = ?2, ph_ver = ?3 WHERE id = ?4;");
-                    foreach (var u in updates)
-                    {
-                        SqliteNative.Reset(updStmt.Stmt);
-                        SqliteNative.ClearBindings(updStmt.Stmt);
-                        SqliteNative.BindText(updStmt.Stmt, 1, u.PhRule);
-                        SqliteNative.BindText(updStmt.Stmt, 2, u.PhExcRule);
-                        SqliteNative.BindInt(updStmt.Stmt, 3, curVer);
-                        SqliteNative.BindInt64(updStmt.Stmt, 4, u.Id);
-                        SqliteNative.StepDoneOrThrow(db, updStmt.Stmt);
-                    }
-                    updatedCount = updates.Count;
-                }
-                if (fullReeval || metaVer != curVer)
-                {
-                    SetMetaTextLocked(db, "ph_sig:" + libraryKey, curSig);
-                    SetMetaTextLocked(db, "ph_ver:" + libraryKey, curVer.ToString(CultureInfo.InvariantCulture));
-                }
-                CommitSqliteTxOrSavepointLocked(db, isSavepoint, spName);
-                committed = true;
-            }
-            finally
-            {
-                if (!committed) RollbackSqliteTxOrSavepointLocked(db, isSavepoint, spName);
-            }
-        }
-        return anyRuleHitChanged;
-    }
-
-    private static void EnsureLibraryPhEvaluatedLocked(IntPtr db, string libraryKey)
-    {
-        EnsureLibraryPhEvaluatedLocked(db, libraryKey, out _);
-    }
-
-    private static void RefreshCurrentLibraryPhAndStatsMac()
-    {
-        CaptureLibraryStateSnapshotMac(null, out string libKey, out _, out string curFolder, out string libKind, out var roots);
-        if (string.IsNullOrEmpty(libKey)) return;
-        lock (_cacheFileLock)
-        {
-            IntPtr db = EnsureCacheDbOpenedLocked();
-            EnsureLibraryPhEvaluatedLocked(db, libKey);
-            InvalidateMacRecordCache();
-            int.TryParse(GetMetaTextLocked(db, "proj_deduped:" + libKey), NumberStyles.Integer, CultureInfo.InvariantCulture, out int deduped);
-            RefreshLibraryStatsFromSqliteLocked(db, libKey, roots, deduped, curFolder, libKind);
-        }
-    }
-
-    private static Dictionary<string, object> GetPhRulesPayloadMac()
-    {
-        var rules = CurrentPhRules();
-        var compiled = rules.Select(r => CompilePhRule(r)).ToList();
-        var counts = new int[rules.Count];
-        int matched = 0;
-
-        EnsurePhRulesSnapshot(out _, out var exc, out _, out _);
-        string libKey = GetCurrentLibraryKeyMac();
-        if (!string.IsNullOrEmpty(libKey))
-        {
-            lock (_cacheFileLock)
-            {
-                IntPtr db = EnsureCacheDbOpenedLocked();
-                EnsureLibraryPhEvaluatedLocked(db, libKey);
-                using var stmt = new SqliteStmtScope(db, @"
-                    SELECT li.rep_path, li.qq_media_key, li.source, li.model,
-                           CASE WHEN li.has_tomato_meta = 1 THEN COALESCE(fa.tomato_meta_prompt, '') ELSE COALESCE(fp.prompt, '') END,
-                           COALESCE(fa.prm_state, -1), fa.prm_w, fa.prm_h, fa.prm_aw, fa.prm_ah,
-                           fa.prm_steps, fa.prm_cfg, COALESCE(fa.prm_seed, ''), COALESCE(fa.prm_sampler, ''), COALESCE(fa.prm_software, ''),
-                           li.ph_rule
-                    FROM library_image li
-                    LEFT JOIN file_payload fp ON fp.file_id = li.rep_file_id
-                    LEFT JOIN file_analysis fa ON fa.file_id = li.rep_file_id AND fa.mtime = li.rep_mtime AND fa.size = li.rep_size
-                    WHERE li.library_key = ?1 AND li.source != 'none';");
-                SqliteNative.BindText(stmt.Stmt, 1, libKey);
-                while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
-                {
-                    string repPath = SqliteNative.ColText(stmt.Stmt, 0);
-                    string qmk = SqliteNative.ColText(stmt.Stmt, 1);
-                    string src = SqliteNative.ColText(stmt.Stmt, 2);
-                    string mdl = SqliteNative.ColText(stmt.Stmt, 3);
-                    string prompt = SqliteNative.ColText(stmt.Stmt, 4);
-                    PhParams prm = ReadPhParamsFromStmt(stmt.Stmt, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14);
-                    string phRule = SqliteNative.ColText(stmt.Stmt, 15);
-                    if (phRule.Length > 0) matched++;
-                    string pk = PhKeyForParts(qmk, repPath);
-                    if (exc.Contains(pk)) continue;
-                    PhInput inp = null;
-                    for (int i = 0; i < compiled.Count; i++)
-                    {
-                        if (compiled[i] == null) continue;
-                        if (inp == null) inp = BuildPhInput(src, mdl, prompt, prm);
-                        if (MatchPhRule(compiled[i], inp)) counts[i]++;
-                    }
-                }
-            }
-        }
-
-        List<ImageRecord> transSnap;
-        lock (_stateLock) { transSnap = new List<ImageRecord>(_macTransientRecords); }
-        foreach (var r in transSnap)
-        {
-            if (r == null || r.source == "none") continue;
-            if (!exc.Contains(PhKey(r)))
-            {
-                PhInput inp = null;
-                for (int i = 0; i < compiled.Count; i++)
-                {
-                    if (compiled[i] == null) continue;
-                    if (inp == null) inp = PhInputOf(r);
-                    if (MatchPhRule(compiled[i], inp)) counts[i]++;
-                }
-            }
-            if (PhRuleOf(r) != null) matched++;
-        }
-
-        return new Dictionary<string, object>
-        {
-            { "ok", true }, { "filter_on", _config.ph_filter }, { "matched", matched }, { "exceptions", exc.Count },
-            { "using_defaults", _config.ph_rules == null },
-            { "rules", rules.Select((r, i) => (object)PhRuleJson(r, counts[i])).ToList() },
-            { "params", PhParamsStatus() }
-        };
+            : "p:" + PathKey(repPath);
     }
 
     private static Dictionary<string, object> PreviewPhRuleMac(PhRule rule, PhCompiledRule cr)
@@ -1113,7 +909,7 @@ internal static partial class Program
                         string mdl = SqliteNative.ColText(stmt.Stmt, 5);
                         string prompt = SqliteNative.ColText(stmt.Stmt, 6);
                         PhParams prm = ReadPhParamsFromStmt(stmt.Stmt, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
-                        if (!exc.Contains(PhKeyForParts(qmk, repPath)) && MatchPhRule(cr, BuildPhInput(src, mdl, prompt, prm)))
+                        if (!IsPhExceptionHit(exc, qmk, repPath) && MatchPhRule(cr, BuildPhInput(src, mdl, prompt, prm)))
                         {
                             totalHits++;
                             hitRows.Add((id, mtime));
@@ -1134,7 +930,7 @@ internal static partial class Program
         var transHits = new List<ImageRecord>();
         foreach (var r in transSnap)
         {
-            if (r != null && r.source != "none" && !exc.Contains(PhKey(r)) && MatchPhRule(cr, PhInputOf(r)))
+            if (r != null && r.source != "none" && !IsPhExceptionHit(exc, r) && MatchPhRule(cr, PhInputOf(r)))
             {
                 totalHits++;
                 transHits.Add(r);
@@ -1459,7 +1255,8 @@ internal static partial class Program
         var stats = NewEmptyStats();
         var qqCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var phBySrc = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        int phTotal = 0;
+        var phGenBySrc = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        int phTotal = 0, phAi = 0, phTom = 0, phAnim = 0;
         int ntqq = 0;
         int animCount = 0;
         int tomatoCount = 0;
@@ -1500,29 +1297,39 @@ internal static partial class Program
                     phTotal += cnt;
                     phBySrc.TryGetValue(src, out int pc);
                     phBySrc[src] = pc + cnt;
+                    if (src != "none" || isTom == 1 || isAnim == 1) phAi += cnt;
+                    if (isTom == 1) phTom += cnt;
+                    if (isAnim == 1) phAnim += cnt;
                 }
             }
         }
 
-        // NAI generation mode stats (nai_i / nai_e / nai_m / nai_r / nai_v / takoma)
+        // NAI generation mode stats (nai_i / nai_e / nai_m / nai_r / nai_v / takoma) — store total & ph-filtered split so ph_switch toggles in O(1)
         foreach (char gc in GenCodes) stats[GenSourceName(gc)] = 0;
         using (var stmt = new SqliteStmtScope(db, @"
-            SELECT prm_gen, COUNT(*)
+            SELECT CASE WHEN ph_rule != '' THEN 1 ELSE 0 END, prm_gen, COUNT(*)
             FROM library_image
             WHERE library_key = ?1 AND source = 'novelai' AND prm_gen IS NOT NULL AND prm_gen != ''
-              AND (?2 = 0 OR ph_rule = '')
-            GROUP BY prm_gen;"))
+            GROUP BY 1, 2;"))
         {
             SqliteNative.BindText(stmt.Stmt, 1, libraryKey);
-            SqliteNative.BindInt(stmt.Stmt, 2, _config.ph_filter ? 1 : 0);
             while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
             {
-                string g = SqliteNative.ColText(stmt.Stmt, 0);
-                int cnt = SqliteNative.ColumnInt(stmt.Stmt, 1);
+                bool isPh = SqliteNative.ColumnInt(stmt.Stmt, 0) != 0;
+                string g = SqliteNative.ColText(stmt.Stmt, 1);
+                int cnt = SqliteNative.ColumnInt(stmt.Stmt, 2);
                 if (string.IsNullOrEmpty(g) || cnt <= 0) continue;
                 foreach (char gc in GenCodes)
                     if (g.IndexOf(gc) >= 0)
-                        stats[GenSourceName(gc)] = stats[GenSourceName(gc)] + cnt;
+                    {
+                        string gn = GenSourceName(gc);
+                        stats[gn] = stats[gn] + cnt;
+                        if (isPh)
+                        {
+                            phGenBySrc.TryGetValue(gn, out int pgc);
+                            phGenBySrc[gn] = pgc + cnt;
+                        }
+                    }
             }
         }
 
@@ -1571,6 +1378,7 @@ internal static partial class Program
                 phTotal++;
                 phBySrc.TryGetValue(s, out int pc);
                 phBySrc[s] = pc + 1;
+                if (s != "none") phAi++;
             }
         }
 
@@ -1681,7 +1489,11 @@ internal static partial class Program
             _macStatsIsQqExplicit = isQqExplicit;
             _stats = stats;
             _macPhFilteredTotal = phTotal;
+            _macPhFilteredAi = phAi;
+            _macPhFilteredTomato = phTom;
+            _macPhFilteredAnim = phAnim;
             _macPhFilteredBySrc = phBySrc;
+            _macPhFilteredGenBySrc = phGenBySrc;
             _qqCounts = qqCounts;
             _unmatchedAiCount = unmatched;
             _isQqLibrary = isQqLib;
@@ -2110,10 +1922,7 @@ internal static partial class Program
         public long GroupFilter;
         public bool HasGroupFilter;
         public HashSet<string> GroupMd5s;
-        public List<string> Includes = new();
-        public List<string> Excludes = new();
-        public List<string> ExactInc = new();
-        public List<string> ExactExc = new();
+        public List<SearchTerm> Terms = new();
         public bool HasTextFilter;
         public string PromptScope = "pos";
         public bool ModelCounts = true;
@@ -2126,6 +1935,7 @@ internal static partial class Program
         public bool NeedPayloadJoin;
         public LibSameOverlayMac SameOv;
         public bool HasTwins => SameOv != null && SameOv.Twins.Count > 0;
+        public bool HasNonAsciiModelFilter => Model.Length > 0 && Model != UnknownModelKey && HasNonAscii(Model);
         public bool NeedSameCSharpVerify =>
             NormSrc == "twin" || NormSrc == "dup" || NormSrc == "sprompt"
             || (HasTwins && (
@@ -2135,7 +1945,7 @@ internal static partial class Program
         public bool NeedStarFilter => Stars != null;
         public bool NeedStarSort => Sort == "star_new" || Sort == "star_old";
         public bool NeedCSharpVerify => HasTextFilter || HasGroupFilter || NeedStarFilter || NeedStarSort
-            || NeedSameCSharpVerify
+            || NeedSameCSharpVerify || HasNonAsciiModelFilter
             || FamilyPrefix != null || Subdir == "." || (OnlyIds != null && OnlyIds.Count > 500)
             || FavOnly || QqTargets.Count > 0;
     }
@@ -2216,19 +2026,8 @@ internal static partial class Program
             }
         }
 
-        foreach (System.Text.RegularExpressions.Match tm in SearchTokenRe.Matches(spec.prompt ?? ""))
-        {
-            string tok = tm.Value.Trim();
-            bool neg = tok.Length > 1 && tok[0] == '-';
-            if (neg) tok = tok.Substring(1);
-            bool exact = tok.Length >= 2 && ((tok[0] == '"' && tok[tok.Length - 1] == '"') || (tok[0] == '“' && tok[tok.Length - 1] == '”'));
-            if (exact) tok = tok.Substring(1, tok.Length - 2).Trim();
-            tok = tok.ToLowerInvariant();
-            if (tok.Length == 0 || tok == "-") continue;
-            if (exact) (neg ? ctx.ExactExc : ctx.ExactInc).Add(tok);
-            else (neg ? ctx.Excludes : ctx.Includes).Add(tok);
-        }
-        ctx.HasTextFilter = ctx.Includes.Count + ctx.Excludes.Count + ctx.ExactInc.Count + ctx.ExactExc.Count > 0;
+        ctx.Terms = ParseSearchTerms(spec.prompt);
+        ctx.HasTextFilter = ctx.Terms.Count > 0;
         ctx.NeedPayloadJoin = ctx.HasTextFilter;
 
         ctx.FromTicks = LocalDateToUtcTicks(spec.date_from, false);
@@ -2363,8 +2162,8 @@ internal static partial class Program
             }
             else if (genCode != '\0')
             {
-                parms.Add(SqlBindParam.Str("%" + genCode + "%"));
-                string baseGen = $"li.source = 'novelai' AND li.prm_gen IS NOT NULL AND li.prm_gen LIKE ?{parms.Count}";
+                parms.Add(SqlBindParam.Str(genCode.ToString()));
+                string baseGen = $"li.source = 'novelai' AND li.prm_gen IS NOT NULL AND instr(li.prm_gen, ?{parms.Count}) > 0";
                 clauses.Add(twinOrClause != null ? $"(({baseGen}) OR {twinOrClause})" : baseGen);
             }
             else if (ctx.NormSrc == "meta")
@@ -2416,6 +2215,7 @@ internal static partial class Program
         {
             string mSql;
             if (ctx.Model == UnknownModelKey) mSql = "(li.source != 'none' AND li.model = '')";
+            else if (ctx.HasNonAsciiModelFilter) mSql = "li.model != ''"; // SQLite COLLATE NOCASE is ASCII-only; verify Unicode case in C#
             else { parms.Add(SqlBindParam.Str(ctx.Model)); mSql = $"li.model = ?{parms.Count} COLLATE NOCASE"; }
             clauses.Add(twinOrClause != null ? $"({mSql} OR {twinOrClause})" : mSql);
         }
@@ -2470,9 +2270,16 @@ internal static partial class Program
 
         if (ctx.HasTextFilter)
         {
-            // Sound SQLite superset pre-filter: include Layer 2 Tomato (`li.has_tomato_meta = 1`) and Layer 3 twin candidates
-            // so exact text matching in VerifyCandidateRow never drops borrowed/tomato metadata.
-            string extraOr = twinOrClause != null ? $" OR li.has_tomato_meta = 1 OR {twinOrClause}" : " OR li.has_tomato_meta = 1";
+            // Sound SQLite superset pre-filter:
+            // - Always union Layer 2 Tomato (`li.has_tomato_meta = 1`), Layer 3 twins (`twinOrClause`),
+            //   and unpopulated `fp.prompt_lower` fallback (`fp.prompt != '' AND fp.prompt_lower = ''`).
+            // - Use ONLY `t.Anchor` (zero loose chars: space, '_', ',', '，', apostrophe) for positive terms.
+            // - For `li.model` with non-ASCII anchors, widen to `li.model != ''` because SQLite `lower()` is ASCII-only.
+            // - Negative terms (`t.Not`) and empty-anchor terms add NO SQL restriction and are verified in VerifyCandidateRow.
+            string staleLowerOr = "(fp.prompt != '' AND fp.prompt_lower = '')";
+            string extraOr = twinOrClause != null
+                ? $" OR {staleLowerOr} OR li.has_tomato_meta = 1 OR {twinOrClause}"
+                : $" OR {staleLowerOr} OR li.has_tomato_meta = 1";
             if (ctx.PromptScope == "neg")
                 clauses.Add($"(fp.neg_start >= 0{extraOr})");
             else if (!ctx.ModelCounts)
@@ -2480,36 +2287,16 @@ internal static partial class Program
             else
                 clauses.Add($"(fp.prompt_lower != '' OR li.model != ''{extraOr})");
 
-            foreach (string inc in ctx.Includes)
+            foreach (var t in ctx.Terms)
             {
-                parms.Add(SqlBindParam.Str(inc)); int pi = parms.Count;
+                if (t.Not || string.IsNullOrEmpty(t.Anchor)) continue;
+                parms.Add(SqlBindParam.Str(t.Anchor)); int pi = parms.Count;
                 if (!ctx.ModelCounts)
                     clauses.Add($"(instr(fp.prompt_lower, ?{pi}) > 0{extraOr})");
-                else if (HasNonAscii(inc))
+                else if (HasNonAscii(t.Anchor))
                     clauses.Add($"(instr(fp.prompt_lower, ?{pi}) > 0 OR li.model != ''{extraOr})");
                 else
                     clauses.Add($"(instr(fp.prompt_lower, ?{pi}) > 0 OR instr(lower(li.model), ?{pi}) > 0{extraOr})");
-            }
-            foreach (string tag in ctx.ExactInc)
-            {
-                string tSpace = tag.IndexOf('_') >= 0 ? tag.Replace('_', ' ') : tag;
-                string tUnder = tag.IndexOf(' ') >= 0 ? tag.Replace(' ', '_') : tag;
-                var orParts = new List<string>();
-                parms.Add(SqlBindParam.Str(tSpace));
-                orParts.Add($"instr(fp.prompt_lower, ?{parms.Count}) > 0");
-                if (tUnder != tSpace)
-                {
-                    parms.Add(SqlBindParam.Str(tUnder));
-                    orParts.Add($"instr(fp.prompt_lower, ?{parms.Count}) > 0");
-                }
-                if (ctx.ModelCounts)
-                {
-                    parms.Add(SqlBindParam.Str(tag));
-                    orParts.Add(HasNonAscii(tag) ? "li.model != ''" : $"lower(li.model) = ?{parms.Count}");
-                }
-                orParts.Add("li.has_tomato_meta = 1");
-                if (twinOrClause != null) orParts.Add(twinOrClause);
-                clauses.Add("(" + string.Join(" OR ", orParts) + ")");
             }
         }
 
@@ -2539,7 +2326,7 @@ internal static partial class Program
 
     private static bool VerifyCandidateRow(
         PreparedQueryContext ctx, int id, string repPath, long repSize, string qqMediaKey, string contentMd5, string senderQq,
-        string liSource, string family, string modelRaw, string modelLower, string promptLower, int negStart)
+        string liSource, bool isTomato, bool isAnim, string family, string modelRaw, string modelLower, string promptLower, int negStart)
     {
         if (ctx.OnlyIds != null && !ctx.OnlyIds.Contains(id)) return false;
         if (ctx.SubRoot != null && ctx.Subdir == "." && !InSubdir(repPath, ctx.SubRoot, ".")) return false;
@@ -2565,7 +2352,7 @@ internal static partial class Program
             }
             else if (ctx.NormSrc == "ai")
             {
-                if (tw == null && liSource == "none") return false;
+                if (effSource == "none" && !isTomato && !isAnim) return false;
             }
             else if (ctx.GenCode != '\0')
             {
@@ -2615,9 +2402,12 @@ internal static partial class Program
                 }
             }
         }
-        else if (ctx.FamilyPrefix != null && !FamilyInGroup(effFamily, ctx.FamilyPrefix))
+        else
         {
-            return false;
+            if (ctx.HasNonAsciiModelFilter && !string.Equals(effModel, ctx.Model, StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (ctx.FamilyPrefix != null && !FamilyInGroup(effFamily, ctx.FamilyPrefix))
+                return false;
         }
 
         if (ctx.FavOnly || ctx.QqTargets.Count > 0)
@@ -2672,19 +2462,10 @@ internal static partial class Program
             bool hasText = PromptRange(r, ctx.PromptScope, out int from, out int to);
             bool hasModel = ctx.ModelCounts && !string.IsNullOrEmpty(effModelLower);
             if (!hasText && !hasModel) return false;
-            foreach (string tag in ctx.ExactInc) if (!MatchesExactTag(r, tag, hasText, from, to, hasModel)) return false;
-            foreach (string tag in ctx.ExactExc) if (MatchesExactTag(r, tag, hasText, from, to, hasModel)) return false;
-            foreach (string inc in ctx.Includes)
+            foreach (var t in ctx.Terms)
             {
-                bool inP = hasText && ContainsIn(r.prompt_lower, inc, from, to);
-                bool inM = hasModel && effModelLower.IndexOf(inc, StringComparison.Ordinal) >= 0;
-                if (!inP && !inM) return false;
-            }
-            foreach (string exc in ctx.Excludes)
-            {
-                bool inP = hasText && ContainsIn(r.prompt_lower, exc, from, to);
-                bool inM = hasModel && effModelLower.IndexOf(exc, StringComparison.Ordinal) >= 0;
-                if (inP || inM) return false;
+                bool hit = (hasText && TermInText(effPrLow, t, from, to)) || (hasModel && TermInModel(effModelLower, t));
+                if (hit == t.Not) return false;
             }
         }
         return true;
@@ -2773,6 +2554,8 @@ internal static partial class Program
             return QuerySimilarRecordsMac(spec, page, pageSize);
         if (spec.same_prompt_to > 0 || spec.same_image_to > 0)
             return QuerySpecialRecordsMac(spec, page, pageSize);
+        if (spec.ph_rule != null || spec.ph_rule_error != null)
+            return QueryPhRuleRecordsMac(spec, page, pageSize);
         if (string.Equals((spec.source ?? "").Trim(), "trash", StringComparison.OrdinalIgnoreCase))
             return QueryTrashRecordsMac(spec, page, pageSize);
         if (spec.starred_only && !IsCurrentStarScope(spec.star_scope))
@@ -2795,7 +2578,7 @@ internal static partial class Program
         string whereSql = BuildWhereClause(ctx, parms, out bool impossible);
         string orderSql = BuildOrderByClause(ctx.Sort);
 
-        bool wantStack = spec.stack && ctx.SameOv != null && ctx.SameOv.DupIds.Count > 0;
+        bool wantStack = spec.stack && ctx.SameOv != null && ctx.SameOv.GroupsById.Count > 1;
         int total = 0;
         int files = 0;
         int jumpedIndex = -1;
@@ -3110,7 +2893,11 @@ internal static partial class Program
             }
             var g = SameOf(r);
             var tw = TwinOf(r);
-            if (tw != null) EnsureRecordPayloadLoadedMac(tw);
+            if (tw != null)
+            {
+                EnsureRecordPayloadLoadedMac(tw);
+                if (tw.prm == null && tw._fileId > 0 && tw.source != "none") SqliteLoadPhParamsForRecordMac(tw, computeIfMissing: false);
+            }
             var mt = tw ?? r;
             int sp = SamePromptCount(r);
             string gen = mt.source == "novelai" ? NaiGenOf(mt) : null;
@@ -3199,8 +2986,14 @@ internal static partial class Program
         if (tr != null) d["trash"] = tr;
         bool isLocalSqlite = r._fileId > 0 && ForeignLibName(r.id) == null && r.origin_tag != "drop";
         string ph = isLocalSqlite ? (string.IsNullOrEmpty(r.phRule) ? null : r.phRule) : PhRuleOf(r);
+        string phExc = !string.IsNullOrEmpty(r.phExcRule) ? r.phExcRule : null;
+        if (ph == null && phExc == null && preSame.HasValue && preSame.Value.Twin != null)
+        {
+            PhRuleOf(preSame.Value.Twin);
+            if (!string.IsNullOrEmpty(preSame.Value.Twin.phExcRule)) phExc = preSame.Value.Twin.phExcRule;
+        }
         if (ph != null) d["ph"] = ph;
-        else if (!string.IsNullOrEmpty(r.phExcRule)) d["ph_exc"] = r.phExcRule;
+        else if (phExc != null) d["ph_exc"] = phExc;
         if (preSame.HasValue)
         {
             var g = preSame.Value.Group;
@@ -3277,9 +3070,14 @@ internal static partial class Program
             if (r._fileId > 0 && ForeignLibName(r.id) == null && r.origin_tag != "drop" && r.source != "none")
                 localPhIds.Add(r.id);
             EnsureRecordPayloadLoadedMac(r);
+            if (r.prm == null && r._fileId > 0 && r.source != "none") SqliteLoadPhParamsForRecordMac(r, computeIfMissing: false);
             var g = SameOf(r);
             var tw = TwinOf(r);
-            if (tw != null) EnsureRecordPayloadLoadedMac(tw);
+            if (tw != null)
+            {
+                EnsureRecordPayloadLoadedMac(tw);
+                if (tw.prm == null && tw._fileId > 0 && tw.source != "none") SqliteLoadPhParamsForRecordMac(tw, computeIfMissing: false);
+            }
             var mt = tw ?? r;
             int sp = SamePromptCount(r);
             string gen = mt.source == "novelai" ? NaiGenOf(mt) : null;
@@ -3366,8 +3164,8 @@ internal static partial class Program
             ? "LEFT JOIN file_payload fp ON fp.file_id = li.rep_file_id LEFT JOIN file_analysis fa ON fa.file_id = li.rep_file_id AND fa.mtime = li.rep_mtime AND fa.size = li.rep_size"
             : "";
         string selectCols = ctx.NeedCSharpVerify
-            ? "li.id, li.display_time, li.rep_size, li.rep_path, li.qq_media_key, li.content_md5, li.sender_qq, li.source, li.family, li.model"
-              + (ctx.NeedPayloadJoin ? ", COALESCE(fp.prompt_lower, ''), COALESCE(fp.neg_start, -1), li.has_tomato_meta, COALESCE(fa.tomato_meta_prompt, '')" : "")
+            ? "li.id, li.display_time, li.rep_size, li.rep_path, li.qq_media_key, li.content_md5, li.sender_qq, li.source, li.family, li.model, li.is_tomato, li.anim_kind"
+              + (ctx.NeedPayloadJoin ? ", COALESCE(fp.prompt_lower, ''), COALESCE(fp.neg_start, -1), li.has_tomato_meta, COALESCE(fa.tomato_meta_prompt, ''), COALESCE(fp.prompt, '')" : "")
             : "li.id, li.display_time, li.rep_size";
 
         bool needCandPrefetch = ctx.NeedCSharpVerify && (ctx.FavOnly || ctx.QqTargets.Count > 0) &&
@@ -3375,7 +3173,7 @@ internal static partial class Program
 
         if (needCandPrefetch)
         {
-            var cands = new List<(int Id, long Dt, long Sz, string Path, string Qmk, string Cmd5, string Sqq, string Src, string Fam, string MdlRaw, string MdlLow, string PrLow, int NegStart)>();
+            var cands = new List<(int Id, long Dt, long Sz, string Path, string Qmk, string Cmd5, string Sqq, string Src, bool IsTom, bool IsAnim, string Fam, string MdlRaw, string MdlLow, string PrLow, int NegStart)>();
             var candMd5s = new List<string>();
             using (var stmt = new SqliteStmtScope(db, $"SELECT {selectCols} FROM library_image li {joinSql} WHERE {whereSql} {orderSql};"))
             {
@@ -3392,24 +3190,32 @@ internal static partial class Program
                     string liSrc = SqliteNative.ColText(stmt.Stmt, 7);
                     string fam = SqliteNative.ColText(stmt.Stmt, 8);
                     string mdl = SqliteNative.ColText(stmt.Stmt, 9);
+                    bool isTom = SqliteNative.ColumnInt(stmt.Stmt, 10) != 0;
+                    string animK = SqliteNative.ColText(stmt.Stmt, 11);
+                    bool isAnim = animK == "g" || animK == "w";
                     string prLow = "";
                     int negStart = -1;
                     if (ctx.NeedPayloadJoin)
                     {
-                        if (SqliteNative.ColumnInt(stmt.Stmt, 12) != 0)
+                        if (SqliteNative.ColumnInt(stmt.Stmt, 14) != 0)
                         {
-                            string tmPr = SqliteNative.ColText(stmt.Stmt, 13);
+                            string tmPr = SqliteNative.ColText(stmt.Stmt, 15);
                             prLow = tmPr.Length > 0 ? BuildSearchLower(tmPr, out negStart) : "";
                         }
                         else
                         {
-                            prLow = SqliteNative.ColText(stmt.Stmt, 10);
-                            negStart = SqliteNative.ColumnInt(stmt.Stmt, 11);
+                            prLow = SqliteNative.ColText(stmt.Stmt, 12);
+                            negStart = SqliteNative.ColumnInt(stmt.Stmt, 13);
+                            if (prLow.Length == 0)
+                            {
+                                string rawPr = SqliteNative.ColText(stmt.Stmt, 16);
+                                if (rawPr.Length > 0) prLow = BuildSearchLower(rawPr, out negStart);
+                            }
                         }
                     }
                     if (qqmk.Length == 32) candMd5s.Add(qqmk);
                     else if (cmd5.Length == 32) candMd5s.Add(cmd5);
-                    cands.Add((id, dt, sz, rPath, qqmk, cmd5, sqq, liSrc, fam, mdl, LowerShared(mdl), prLow, negStart));
+                    cands.Add((id, dt, sz, rPath, qqmk, cmd5, sqq, liSrc, isTom, isAnim, fam, mdl, LowerShared(mdl), prLow, negStart));
                 }
             }
             if (candMd5s.Count > 0)
@@ -3419,7 +3225,7 @@ internal static partial class Program
             }
             foreach (var c in cands)
             {
-                if (!VerifyCandidateRow(ctx, c.Id, c.Path, c.Sz, c.Qmk, c.Cmd5, c.Sqq, c.Src, c.Fam, c.MdlRaw, c.MdlLow, c.PrLow, c.NegStart))
+                if (!VerifyCandidateRow(ctx, c.Id, c.Path, c.Sz, c.Qmk, c.Cmd5, c.Sqq, c.Src, c.IsTom, c.IsAnim, c.Fam, c.MdlRaw, c.MdlLow, c.PrLow, c.NegStart))
                     continue;
                 long stVal = long.MinValue;
                 if (starTimes != null && TryGetStarTimeMatch(starTimes, c.Qmk, c.Cmd5, c.Path, out long foundSt)) stVal = foundSt;
@@ -3445,22 +3251,30 @@ internal static partial class Program
                         string liSrc = SqliteNative.ColText(stmt.Stmt, 7);
                         string fam = SqliteNative.ColText(stmt.Stmt, 8);
                         string mdl = SqliteNative.ColText(stmt.Stmt, 9);
+                        bool isTom = SqliteNative.ColumnInt(stmt.Stmt, 10) != 0;
+                        string animK = SqliteNative.ColText(stmt.Stmt, 11);
+                        bool isAnim = animK == "g" || animK == "w";
                         string prLow = "";
                         int negStart = -1;
                         if (ctx.NeedPayloadJoin)
                         {
-                            if (SqliteNative.ColumnInt(stmt.Stmt, 12) != 0)
+                            if (SqliteNative.ColumnInt(stmt.Stmt, 14) != 0)
                             {
-                                string tmPr = SqliteNative.ColText(stmt.Stmt, 13);
+                                string tmPr = SqliteNative.ColText(stmt.Stmt, 15);
                                 prLow = tmPr.Length > 0 ? BuildSearchLower(tmPr, out negStart) : "";
                             }
                             else
                             {
-                                prLow = SqliteNative.ColText(stmt.Stmt, 10);
-                                negStart = SqliteNative.ColumnInt(stmt.Stmt, 11);
+                                prLow = SqliteNative.ColText(stmt.Stmt, 12);
+                                negStart = SqliteNative.ColumnInt(stmt.Stmt, 13);
+                                if (prLow.Length == 0)
+                                {
+                                    string rawPr = SqliteNative.ColText(stmt.Stmt, 16);
+                                    if (rawPr.Length > 0) prLow = BuildSearchLower(rawPr, out negStart);
+                                }
                             }
                         }
-                        if (!VerifyCandidateRow(ctx, id, rPath, sz, qqmk, cmd5, sqq, liSrc, fam, mdl, LowerShared(mdl), prLow, negStart))
+                        if (!VerifyCandidateRow(ctx, id, rPath, sz, qqmk, cmd5, sqq, liSrc, isTom, isAnim, fam, mdl, LowerShared(mdl), prLow, negStart))
                             continue;
                         long stVal = long.MinValue;
                         if (starTimes != null && TryGetStarTimeMatch(starTimes, qqmk, cmd5, rPath, out long foundSt)) stVal = foundSt;
@@ -3497,6 +3311,11 @@ internal static partial class Program
         if (spec.same_prompt_to > 0 || spec.same_image_to > 0)
         {
             var list = SpecialMatched(spec, out _);
+            return FilterSelectedTargetListMac(list, ids, spec.sort);
+        }
+        if (spec.ph_rule != null || spec.ph_rule_error != null)
+        {
+            var list = PhRuleRecordsMac(spec);
             return FilterSelectedTargetListMac(list, ids, spec.sort);
         }
         if (string.Equals((spec.source ?? "").Trim(), "trash", StringComparison.OrdinalIgnoreCase))
@@ -3633,7 +3452,8 @@ internal static partial class Program
     {
         string srcSel = (source ?? "").Trim().ToLowerInvariant();
         string libKey = GetCurrentLibraryKeyMac();
-        if (string.IsNullOrEmpty(libKey))
+        string srcNorm = srcSel.Length > 0 ? srcSel : "all";
+        if (string.IsNullOrEmpty(libKey) && srcSel != "trash")
             return new Dictionary<string, object>
             {
                 { "models", new List<object>() }, { "families", new List<object>() }, { "unknown_model", 0 },
@@ -3641,7 +3461,7 @@ internal static partial class Program
                 { "accounts", new Dictionary<string, object> { { "items", new List<object>() } } },
                 { "subdirs", null },
                 { "origins", new Dictionary<string, object> { { "ori", 0 }, { "thumb", 0 }, { "other", 0 } } },
-                { "source", srcSel }
+                { "source", srcNorm }
             };
 
         var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -3667,107 +3487,153 @@ internal static partial class Program
         }
         string wholeRootPrefix = wantSubdirs ? DirectoryPrefix(curFolder) : "";
 
-        bool filterBySource = srcSel.Length > 0 && srcSel != "all";
+        bool isTrashSource = srcSel == "trash";
+        bool filterBySource = srcSel.Length > 0 && srcSel != "all" && !isTrashSource;
         PreparedQueryContext srcCtx = filterBySource ? PrepareQueryContextMac(new FilterSpec { source = srcSel }) : null;
         HashSet<int> allowedIds = null;
         bool sourceImpossible = false;
         var srcParms = new List<SqlBindParam>();
         string srcWhere = filterBySource ? BuildWhereClause(srcCtx, srcParms, out sourceImpossible) : "";
 
-        lock (_cacheFileLock)
+        if (!string.IsNullOrEmpty(libKey))
         {
-            IntPtr db = EnsureCacheDbOpenedLocked();
-            EnsureLibraryPhEvaluatedLocked(db, libKey);
-            var ov = srcCtx?.SameOv ?? (_sameView != null && (_sameView.Groups > 0 || _sameView.Prompts.Count > 0) ? GetLibSameOverlayMac(db, libKey) : null);
-            bool phOn = _config.ph_filter;
-
-            if (filterBySource)
+            lock (_cacheFileLock)
             {
-                allowedIds = new HashSet<int>();
-                if (!sourceImpossible)
+                IntPtr db = EnsureCacheDbOpenedLocked();
+                EnsureLibraryPhEvaluatedLocked(db, libKey);
+                var ov = srcCtx?.SameOv ?? (_sameView != null && (_sameView.Groups > 0 || _sameView.Prompts.Count > 0) ? GetLibSameOverlayMac(db, libKey) : null);
+                bool phOn = _config.ph_filter;
+
+                if (filterBySource)
                 {
-                    foreach (var m in CollectVerifiedCandidatesLocked(db, srcCtx, srcWhere, "ORDER BY li.id DESC", srcParms, null))
-                        allowedIds.Add(m.Id);
+                    allowedIds = new HashSet<int>();
+                    if (!sourceImpossible)
+                    {
+                        foreach (var m in CollectVerifiedCandidatesLocked(db, srcCtx, srcWhere, "ORDER BY li.id DESC", srcParms, null))
+                            allowedIds.Add(m.Id);
+                    }
+                }
+
+                using (var stmt = new SqliteStmtScope(db,
+                    "SELECT id, origin_tag, source, model, family, qq_media_key, content_md5, rep_size, rep_path, ph_rule, accounts_csv FROM library_image WHERE library_key = ?1;"))
+                {
+                    SqliteNative.BindText(stmt.Stmt, 1, libKey);
+                    while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                    {
+                        int id = SqliteNative.ColumnInt(stmt.Stmt, 0);
+                        string ot = SqliteNative.ColText(stmt.Stmt, 1);
+                        string src = SqliteNative.ColText(stmt.Stmt, 2);
+                        string mdl = SqliteNative.ColText(stmt.Stmt, 3);
+                        string fam = SqliteNative.ColText(stmt.Stmt, 4);
+                        string m = SqliteNative.ColText(stmt.Stmt, 5);
+                        string cm = SqliteNative.ColText(stmt.Stmt, 6);
+                        long sz = SqliteNative.ColumnInt64(stmt.Stmt, 7);
+                        string p = SqliteNative.ColText(stmt.Stmt, 8);
+                        string phRule = SqliteNative.ColText(stmt.Stmt, 9);
+                        string acctsCsv = SqliteNative.ColText(stmt.Stmt, 10);
+
+                        // Unfiltered starred count & anySubdirInWhole across the whole library
+                        if (starSnap.Count > 0 && IsStarredKeyMatch(starSnap, m, cm, p)) starred++;
+                        if (wantSubdirs && !anySubdirInWhole && !string.IsNullOrEmpty(RelDirOf(p, wholeRootPrefix)))
+                            anySubdirInWhole = true;
+
+                        if (isTrashSource) continue;
+
+                        if (allowedIds != null)
+                        {
+                            if (!allowedIds.Contains(id)) continue;
+                        }
+                        else if (phOn && phRule.Length > 0)
+                        {
+                            continue;
+                        }
+
+                        if (ot == "ori") ori++;
+                        else if (ot == "thumb") thumb++;
+                        else other++;
+
+                        // Layer 3 twin borrowing for model / family facets
+                        string effSrc = src;
+                        string effMdl = mdl;
+                        string effFam = fam;
+                        if (effSrc == "none" && ov != null && ov.Twins.TryGetValue(id, out var twPair) && twPair.Twin != null)
+                        {
+                            effSrc = twPair.Twin.source;
+                            effMdl = twPair.Twin.model ?? "";
+                            effFam = ModelFamilyOf(twPair.Twin);
+                        }
+                        if (!string.IsNullOrEmpty(effSrc) && effSrc != "none")
+                        {
+                            if (effFam.Length == 0 && effMdl.Length > 0) effFam = ComputeFamilyMac(effSrc, effMdl);
+                            string famKey = effSrc + "\n" + (string.IsNullOrEmpty(effMdl) ? UnknownModelKey : effFam);
+                            famCounts.TryGetValue(famKey, out int fc);
+                            famCounts[famKey] = fc + 1;
+                            if (string.IsNullOrEmpty(effMdl)) unknown++;
+                            else
+                            {
+                                if (counts.TryGetValue(effMdl, out int c)) counts[effMdl] = c + 1;
+                                else { counts[effMdl] = 1; display[effMdl] = effMdl; srcCounts[effMdl] = new Dictionary<string, int>(); }
+                                srcCounts[effMdl].TryGetValue(effSrc, out int scCur);
+                                srcCounts[effMdl][effSrc] = scCur + 1;
+                            }
+                        }
+
+                        if (acctsCsv.Length > 0)
+                        {
+                            string[] parts = acctsCsv.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+                            for (int pi = 0; pi < parts.Length; pi++)
+                            {
+                                acctCounts.TryGetValue(parts[pi], out int cur);
+                                acctCounts[parts[pi]] = cur + 1;
+                            }
+                        }
+
+                        sourceCheckRows.Add((m, cm, sz, p));
+                        if (m.Length == 32) md5Keys.Add(m);
+                        else if (cm.Length == 32) md5Keys.Add(cm);
+                        if (wantSubdirs) repPaths.Add(p);
+                    }
                 }
             }
+        }
 
-            using (var stmt = new SqliteStmtScope(db,
-                "SELECT id, origin_tag, source, model, family, qq_media_key, content_md5, rep_size, rep_path, ph_rule, accounts_csv FROM library_image WHERE library_key = ?1;"))
+        if (isTrashSource)
+        {
+            var trashRecs = TrashRecordsMac();
+            foreach (var r in trashRecs)
             {
-                SqliteNative.BindText(stmt.Stmt, 1, libKey);
-                while (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                if (r == null) continue;
+                if (r.origin_tag == "ori") ori++;
+                else if (r.origin_tag == "thumb") thumb++;
+                else other++;
+
+                var mt = MetaOf(r);
+                string effSrc = mt != null && !string.IsNullOrEmpty(mt.source) ? mt.source : "none";
+                string effMdl = mt != null ? (mt.model ?? "") : "";
+                if (effSrc != "none")
                 {
-                    int id = SqliteNative.ColumnInt(stmt.Stmt, 0);
-                    string ot = SqliteNative.ColText(stmt.Stmt, 1);
-                    string src = SqliteNative.ColText(stmt.Stmt, 2);
-                    string mdl = SqliteNative.ColText(stmt.Stmt, 3);
-                    string fam = SqliteNative.ColText(stmt.Stmt, 4);
-                    string m = SqliteNative.ColText(stmt.Stmt, 5);
-                    string cm = SqliteNative.ColText(stmt.Stmt, 6);
-                    long sz = SqliteNative.ColumnInt64(stmt.Stmt, 7);
-                    string p = SqliteNative.ColText(stmt.Stmt, 8);
-                    string phRule = SqliteNative.ColText(stmt.Stmt, 9);
-                    string acctsCsv = SqliteNative.ColText(stmt.Stmt, 10);
-
-                    // Unfiltered starred count & anySubdirInWhole across the whole library
-                    if (starSnap.Count > 0 && IsStarredKeyMatch(starSnap, m, cm, p)) starred++;
-                    if (wantSubdirs && !anySubdirInWhole && !string.IsNullOrEmpty(RelDirOf(p, wholeRootPrefix)))
-                        anySubdirInWhole = true;
-
-                    if (allowedIds != null)
+                    string effFam = effMdl.Length > 0 ? ModelFamilyOf(mt) : UnknownModelKey;
+                    string famKey = effSrc + "\n" + (string.IsNullOrEmpty(effMdl) ? UnknownModelKey : effFam);
+                    famCounts.TryGetValue(famKey, out int fc);
+                    famCounts[famKey] = fc + 1;
+                    if (string.IsNullOrEmpty(effMdl)) unknown++;
+                    else
                     {
-                        if (!allowedIds.Contains(id)) continue;
+                        if (counts.TryGetValue(effMdl, out int c)) counts[effMdl] = c + 1;
+                        else { counts[effMdl] = 1; display[effMdl] = effMdl; srcCounts[effMdl] = new Dictionary<string, int>(); }
+                        srcCounts[effMdl].TryGetValue(effSrc, out int scCur);
+                        srcCounts[effMdl][effSrc] = scCur + 1;
                     }
-                    else if (phOn && phRule.Length > 0)
-                    {
-                        continue;
-                    }
-
-                    if (ot == "ori") ori++;
-                    else if (ot == "thumb") thumb++;
-                    else other++;
-
-                    // Layer 3 twin borrowing for model / family facets
-                    string effSrc = src;
-                    string effMdl = mdl;
-                    string effFam = fam;
-                    if (effSrc == "none" && ov != null && ov.Twins.TryGetValue(id, out var twPair) && twPair.Twin != null)
-                    {
-                        effSrc = twPair.Twin.source;
-                        effMdl = twPair.Twin.model ?? "";
-                        effFam = ModelFamilyOf(twPair.Twin);
-                    }
-                    if (!string.IsNullOrEmpty(effSrc) && effSrc != "none")
-                    {
-                        if (effFam.Length == 0 && effMdl.Length > 0) effFam = ComputeFamilyMac(effSrc, effMdl);
-                        string famKey = effSrc + "\n" + (string.IsNullOrEmpty(effMdl) ? UnknownModelKey : effFam);
-                        famCounts.TryGetValue(famKey, out int fc);
-                        famCounts[famKey] = fc + 1;
-                        if (string.IsNullOrEmpty(effMdl)) unknown++;
-                        else
-                        {
-                            if (counts.TryGetValue(effMdl, out int c)) counts[effMdl] = c + 1;
-                            else { counts[effMdl] = 1; display[effMdl] = effMdl; srcCounts[effMdl] = new Dictionary<string, int>(); }
-                            srcCounts[effMdl].TryGetValue(effSrc, out int scCur);
-                            srcCounts[effMdl][effSrc] = scCur + 1;
-                        }
-                    }
-
-                    if (acctsCsv.Length > 0)
-                    {
-                        string[] parts = acctsCsv.Split('\n', StringSplitOptions.RemoveEmptyEntries);
-                        for (int pi = 0; pi < parts.Length; pi++)
-                        {
-                            acctCounts.TryGetValue(parts[pi], out int cur);
-                            acctCounts[parts[pi]] = cur + 1;
-                        }
-                    }
-
-                    sourceCheckRows.Add((m, cm, sz, p));
-                    if (m.Length == 32) md5Keys.Add(m);
-                    else if (cm.Length == 32) md5Keys.Add(cm);
-                    if (wantSubdirs) repPaths.Add(p);
                 }
+                ForEachRecordAccount(r, aid =>
+                {
+                    acctCounts.TryGetValue(aid, out int cur);
+                    acctCounts[aid] = cur + 1;
+                });
+                sourceCheckRows.Add((r.md5 ?? "", r.content_md5 ?? "", r.size, r.path ?? ""));
+                if (!string.IsNullOrEmpty(r.md5) && r.md5.Length == 32) md5Keys.Add(r.md5);
+                else if (!string.IsNullOrEmpty(r.content_md5) && r.content_md5.Length == 32) md5Keys.Add(r.content_md5);
+                if (wantSubdirs && !string.IsNullOrEmpty(r.path)) repPaths.Add(r.path);
             }
         }
 
@@ -3892,7 +3758,7 @@ internal static partial class Program
             { "accounts", new Dictionary<string, object> { { "items", acctItems } } },
             { "subdirs", subdirsFacet },
             { "origins", new Dictionary<string, object> { { "ori", ori }, { "thumb", thumb }, { "other", other } } },
-            { "source", srcSel }
+            { "source", srcNorm }
         };
     }
 
@@ -4185,7 +4051,7 @@ internal static partial class Program
         if (affectedLogicalKeys == null || affectedLogicalKeys.Count > 500) return false;
 
         Dictionary<string, int> curStats, curQq, curPhBySrc;
-        int curNtqq, curTomatoTotal, curTomatoDone, curTomatoCount, curUnmatched, curPhTotal, curPrmTotal, curPrmDone;
+        int curNtqq, curTomatoTotal, curTomatoDone, curTomatoCount, curUnmatched, curPhTotal, curPhAi, curPhTom, curPhAnim, curPrmTotal, curPrmDone;
         bool curIsQqLib, curIsQqExplicit;
         lock (_stateLock)
         {
@@ -4196,6 +4062,9 @@ internal static partial class Program
             curStats = new Dictionary<string, int>(_stats, StringComparer.Ordinal);
             curQq = new Dictionary<string, int>(_qqCounts, StringComparer.OrdinalIgnoreCase);
             curPhTotal = _macPhFilteredTotal;
+            curPhAi = _macPhFilteredAi;
+            curPhTom = _macPhFilteredTomato;
+            curPhAnim = _macPhFilteredAnim;
             curPhBySrc = new Dictionary<string, int>(_macPhFilteredBySrc ?? new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase), StringComparer.OrdinalIgnoreCase);
             curNtqq = _macStatsNtqqCount;
             curIsQqLib = _isQqLibrary;
@@ -4225,17 +4094,19 @@ internal static partial class Program
                 curPrmTotal += sign;
                 if (row.FaPrmState == 1) curPrmDone += sign;
             }
+            bool isAnim = row.AnimKind == "g" || row.AnimKind == "w";
+            bool isTom = row.IsTomato != 0;
             if (!string.IsNullOrEmpty(row.PhRule))
             {
                 curPhTotal += sign;
+                if (src != "none" || isTom || isAnim) curPhAi += sign;
+                if (isTom) curPhTom += sign;
+                if (isAnim) curPhAnim += sign;
                 curPhBySrc.TryGetValue(src, out int ps);
                 int nps = ps + sign;
                 if (nps <= 0) curPhBySrc.Remove(src);
                 else curPhBySrc[src] = nps;
             }
-
-            bool isAnim = row.AnimKind == "g" || row.AnimKind == "w";
-            bool isTom = row.IsTomato != 0;
             if (src != "none" || isTom || isAnim)
             {
                 curStats.TryGetValue("ai", out int curAi);
@@ -4331,7 +4202,10 @@ internal static partial class Program
                 return false;
             _macStatsNtqqCount = curNtqq;
             _stats = curStats;
-            _macPhFilteredTotal = curPhTotal;
+            _macPhFilteredTotal = Math.Max(0, curPhTotal);
+            _macPhFilteredAi = Math.Max(0, curPhAi);
+            _macPhFilteredTomato = Math.Max(0, curPhTom);
+            _macPhFilteredAnim = Math.Max(0, curPhAnim);
             _macPhFilteredBySrc = curPhBySrc;
             _qqCounts = curQq;
             _unmatchedAiCount = curUnmatched;
@@ -5454,6 +5328,8 @@ internal static partial class Program
                             source = ?1, model = ?2, family = ?3,
                             has_tomato_meta = 0,
                             prompt_key = ?7,
+                            ph_rule = CASE WHEN ?1 = 'none' THEN '' ELSE ph_rule END,
+                            ph_exc_rule = CASE WHEN ?1 = 'none' THEN '' ELSE ph_exc_rule END,
                             ph_ver = CASE WHEN has_tomato_meta = 1 THEN 0 ELSE ph_ver END,
                             prm_gen = CASE WHEN has_tomato_meta = 1 THEN NULL ELSE prm_gen END,
                             prm_gen_ver = CASE WHEN has_tomato_meta = 1 THEN 0 ELSE prm_gen_ver END
