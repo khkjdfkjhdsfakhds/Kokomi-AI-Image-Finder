@@ -202,7 +202,7 @@ def test(binary):
                 names = scan(url, library)
                 assert names.keys() == {"Sample.PNG", "sample.png"}
                 assert request(url, "/api/star", {"ids": [names["Sample.PNG"]["id"]]})["ok"]
-                assert list(query(url, starred_only=True)) == ["Sample.PNG"]
+                assert list(query(url, starred_only=True, star_scope="current")) == ["Sample.PNG"]
                 (library / "Sample.PNG").unlink()
                 wait_for(lambda: set(query(url)) == {"sample.png"})
                 scan(url, b)

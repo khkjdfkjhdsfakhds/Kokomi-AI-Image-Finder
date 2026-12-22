@@ -28,18 +28,24 @@ namespace TiefseeFilterApp
                 sort = GetBodyStr(body, "sort", "new").Trim().ToLowerInvariant(),
                 fav_only = GetBodyBool(body, "fav_only", false),
                 starred_only = GetBodyBool(body, "starred_only", false),
+                star_scope = GetBodyStr(body, "star_scope", "all").Trim(),
+                stack = GetBodyBool(body, "stack", false),
+                open_stacks = GetBodyStrList(body, "open_stacks", 200),
                 date_from = GetBodyStr(body, "date_from", "").Trim(),
                 date_to = GetBodyStr(body, "date_to", "").Trim(),
                 group = GetBodyStr(body, "group", "").Trim(),
                 account = GetBodyStr(body, "account", "").Trim(),
                 subdir = GetBodyStr(body, "subdir", "").Trim().Trim(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
             };
+            if (spec.star_scope.Length == 0) spec.star_scope = "all";
             spec.similar_to = GetBodyInt(body, "similar_to", -1);
             spec.similar_level = GetBodyStr(body, "similar_level", "normal");
             spec.similar_scope = GetBodyStr(body, "similar_scope", "all").Trim().ToLowerInvariant() == "current" ? "current" : "all";
             spec.similar_threshold = Math.Max(50, Math.Min(100, GetBodyInt(body, "similar_threshold", 90)));
             spec.similar_rot = GetBodyBool(body, "similar_rot", true);
             spec.similar_flip = GetBodyBool(body, "similar_flip", true);
+            spec.same_prompt_to = GetBodyInt(body, "same_prompt_to", -1);
+            spec.same_image_to = GetBodyInt(body, "same_image_to", -1);
             return spec;
         }
 
@@ -307,25 +313,31 @@ namespace TiefseeFilterApp
                 snapshot = senderMatched;
             }
             var matched = new List<ImageRecord>();
-            bool phOn = _config.ph_filter;
+            bool phOn = _config.ph_filter && !spec.starred_only;
+            HashSet<SameGroup> dupGroups = normSrc == "dup" ? DupGroupsOf(snapshot) : null;
+            char genCode = GenCodeOf(normSrc);
             foreach (var r in snapshot)
             {
                 if (onlyIds != null && !onlyIds.Contains(r.id)) continue;
-                // 过滤图（占位元数据）：来源「过滤图」只看命中规则的；总开关打开时命中的图在其它来源里都不出现（回收站不受过滤图隐藏）
+                var m = MetaOf(r);
+                // 过滤图（占位元数据）：来源「过滤图」只看命中规则的；总开关打开时命中的图在其它来源里都不出现（回收站与星标不受过滤图隐藏）
                 if (normSrc == "filtered") { if (PhRuleOf(r) == null) continue; }
                 else if (phOn && normSrc != "trash" && PhRuleOf(r) != null) continue;
                 if (normSrc == "filtered" || normSrc == "trash") { }
                 else if (normSrc == "anim") { if (!IsAnimRecord(r)) continue; }       // 动图（GIF / WebP，按文件内容识别）
-                else if (normSrc == "ai") { if (r.source == "none" && !IsTomatoRecord(r) && !IsAnimRecord(r)) continue; }
                 else if (normSrc == "tomato") { if (!IsTomatoRecord(r)) continue; }
-                else if (normSrc == "meta") { if (r.source == "none") continue; }      // 有元数据 = 除「无数据」以外的全部（v2.1）
-                else if (GenCodeOf(normSrc) != '\0')
+                else if (normSrc == "twin") { if (ReferenceEquals(m, r)) continue; }
+                else if (normSrc == "dup") { var g = SameOf(r); if (g == null || !dupGroups.Contains(g)) continue; }
+                else if (normSrc == "sprompt") { if (SamePromptCount(r) == 0) continue; }
+                else if (normSrc == "ai") { if (m.source == "none" && !IsTomatoRecord(r) && !IsAnimRecord(r)) continue; }
+                else if (genCode != '\0')
                 {
-                    if (r.source != "novelai") continue;
-                    string gc = NaiGenOf(r);
-                    if (string.IsNullOrEmpty(gc) || gc.IndexOf(GenCodeOf(normSrc)) < 0) continue;
+                    if (m.source != "novelai") continue;
+                    string gc = NaiGenOf(m);
+                    if (string.IsNullOrEmpty(gc) || gc.IndexOf(genCode) < 0) continue;
                 }
-                else if (normSrc != "all" && r.source != normSrc) continue;
+                else if (normSrc == "meta") { if (m.source == "none") continue; }      // 有元数据 = 除「无数据」以外的全部（含同图参数借用）
+                else if (normSrc != "all" && r.source != normSrc && m.source != normSrc) continue;
                 if (origin == "ori" && r.origin_tag != "ori") continue;
                 if (origin == "thumb" && r.origin_tag != "thumb") continue;
                 if (origin == "other" && !string.IsNullOrEmpty(r.origin_tag)) continue;
@@ -333,14 +345,14 @@ namespace TiefseeFilterApp
                 if (subRoot != null && !InSubdir(r.path, subRoot, subdir)) continue;
                 if (model.Length > 0)
                 {
-                    if (model == UnknownModelKey) { if (r.source == "none" || !string.IsNullOrEmpty(r.model)) continue; }
-                    else if (!string.Equals(r.model, model, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (model == UnknownModelKey) { if (m.source == "none" || !string.IsNullOrEmpty(m.model)) continue; }
+                    else if (!string.Equals(m.model, model, StringComparison.OrdinalIgnoreCase)) continue;
                 }
                 if (family.Length > 0)
                 {
-                    if (family == UnknownModelKey) { if (r.source == "none" || !string.IsNullOrEmpty(r.model)) continue; }
-                    else if (familyPrefix != null) { if (!FamilyInGroup(ModelFamilyOf(r), familyPrefix)) continue; }
-                    else if (ModelFamilyOf(r) != family) continue;
+                    if (family == UnknownModelKey) { if (m.source == "none" || !string.IsNullOrEmpty(m.model)) continue; }
+                    else if (familyPrefix != null) { if (!FamilyInGroup(ModelFamilyOf(m), familyPrefix)) continue; }
+                    else if (ModelFamilyOf(m) != family) continue;
                 }
                 long displayTicks = DisplayTimeOf(r);
                 if (fromTicks >= 0 && displayTicks < fromTicks) continue;
@@ -348,26 +360,31 @@ namespace TiefseeFilterApp
                 if (stars != null && !IsRecordStarred(r, stars) && (keepIds == null || !keepIds.Contains(r.id))) continue;
                 if (hasTextFilter)
                 {
+#if MACOS
+                    EnsureRecordPayloadLoadedMac(m);
+#endif
+                    if (m.prompt_lower == null) { int ns; m.prompt_lower = BuildSearchLower(m.prompt ?? "", out ns); m.neg_start = ns; }
+                    if (m.model_lower == null) m.model_lower = LowerShared(m.model ?? "");
                     int from, to;
-                    bool hasText = PromptRange(r, scope, out from, out to);
-                    bool hasModel = modelCounts && !string.IsNullOrEmpty(r.model_lower);
+                    bool hasText = PromptRange(m, scope, out from, out to);
+                    bool hasModel = modelCounts && !string.IsNullOrEmpty(m.model_lower);
                     if (!hasText && !hasModel) continue; // 与以前一致：有搜索词时不显示没有提示词的图
                     bool ok = true;
-                    foreach (string tag in exactInc) if (!MatchesExactTag(r, tag, hasText, from, to, hasModel)) { ok = false; break; }
+                    foreach (string tag in exactInc) if (!MatchesExactTag(m, tag, hasText, from, to, hasModel)) { ok = false; break; }
                     if (!ok) continue;
-                    foreach (string tag in exactExc) if (MatchesExactTag(r, tag, hasText, from, to, hasModel)) { ok = false; break; }
+                    foreach (string tag in exactExc) if (MatchesExactTag(m, tag, hasText, from, to, hasModel)) { ok = false; break; }
                     if (!ok) continue;
                     foreach (string inc in includes)
                     {
-                        bool inP = hasText && ContainsIn(r.prompt_lower, inc, from, to);
-                        bool inM = hasModel && r.model_lower.IndexOf(inc, StringComparison.Ordinal) >= 0;
+                        bool inP = hasText && ContainsIn(m.prompt_lower, inc, from, to);
+                        bool inM = hasModel && m.model_lower.IndexOf(inc, StringComparison.Ordinal) >= 0;
                         if (!inP && !inM) { ok = false; break; }
                     }
                     if (!ok) continue;
                     foreach (string exc in excludes)
                     {
-                        bool inP = hasText && ContainsIn(r.prompt_lower, exc, from, to);
-                        bool inM = hasModel && r.model_lower.IndexOf(exc, StringComparison.Ordinal) >= 0;
+                        bool inP = hasText && ContainsIn(m.prompt_lower, exc, from, to);
+                        bool inM = hasModel && m.model_lower.IndexOf(exc, StringComparison.Ordinal) >= 0;
                         if (inP || inM) { ok = false; break; }
                     }
                     if (!ok) continue;
@@ -576,12 +593,56 @@ namespace TiefseeFilterApp
             var d = ItemJsonCoreLocked(r, starSnap, acctLabels);
             if (IsTomatoRecord(r)) d["tomato"] = true; // 小番茄混淆图（显示还原后的样子）
             if (IsAnimRecord(r)) d["anim"] = r.anim == 'w' ? "webp" : "gif"; // 动图：卡片上标「动图」
-            if (r.source == "novelai") { string gc = NaiGenOf(r); if (gc != null) d["gen"] = gc; }
+            var mt = MetaOf(r);
+            if (mt.source == "novelai") { string gc = NaiGenOf(mt); if (gc != null) d["gen"] = gc; }
             var tr = TrashInfoOf(r.id);
             if (tr != null) d["trash"] = tr;
             string ph = PhRuleOf(r);
             if (ph != null) d["ph"] = ph;                       // 命中的过滤规则（右栏提示「命中过滤规则」）
             else if (r.phExcRule != null) d["ph_exc"] = r.phExcRule; // 本来会命中，用户标了「不是占位图」
+            var g = SameOf(r);
+            if (g != null) { d["same_n"] = g.Members.Length; d["same_gid"] = g.Key; }
+            int sp = SamePromptCount(r);
+            if (sp > 0) d["same_prompt_n"] = sp;
+            var tw = TwinOf(r);
+            if (tw != null) d["twin"] = new Dictionary<string, object>
+            {
+                { "source", tw.source }, { "model", tw.model }, { "family", ModelFamilyOf(tw) },
+                { "name", tw.name }, { "path", tw.path }, { "size", tw.size },
+                { "lib", TwinLibOf(g, tw) }, { "prompt", PromptPreview(tw.prompt) }
+            };
+            return d;
+        }
+
+        /// <summary>种子 / 步数 / CFG / 尺寸（还没读到时为 null；macOS 优先读 SQLite file_analysis，未索引时按需解析）。</summary>
+        private static Dictionary<string, object> ParamsBrief(ImageRecord r)
+        {
+            var m = MetaOf(r);
+            if (m == null || m.source == "none") return null;
+#if MACOS
+            EnsureRecordPayloadLoadedMac(m);
+            PhParams p = m.prm ?? SqliteLoadPhParamsForRecordMac(m);
+            if (p == null)
+            {
+                int aw = 0, ah = 0;
+                if (!string.IsNullOrEmpty(m.path) && File.Exists(m.path)) TryReadImageDims(m.path, out aw, out ah);
+                p = PhParamsFromDet(BuildPromptDetail(m), aw, ah);
+                if (p != null) m.prm = p;
+            }
+#else
+            PhParams p = m.prm ?? PrmLookup(AnimKey(m));
+#endif
+            string seed = p != null ? p.Seed ?? "" : "";
+            if (seed.Length == 0) { var sm = SameSeedRe.Match(m.prompt ?? ""); if (sm.Success) seed = sm.Groups[1].Value; }
+            if (p == null && seed.Length == 0) return null;
+            var d = new Dictionary<string, object> { { "seed", seed } };
+            if (p != null)
+            {
+                if (!double.IsNaN(p.Steps)) d["steps"] = p.Steps;
+                if (!double.IsNaN(p.Cfg)) d["cfg"] = p.Cfg;
+                int w = p.W > 0 ? p.W : p.AW, h = p.H > 0 ? p.H : p.AH;
+                if (w > 0 && h > 0) d["size"] = w + "×" + h;
+            }
             return d;
         }
 
@@ -701,37 +762,38 @@ namespace TiefseeFilterApp
         }
 
         /// <summary>模型名按张数倒序统计 + Ori/Thumb/其他目录计数（供前端下拉框）。</summary>
-        private static Dictionary<string, object> GetFacets()
+        private static Dictionary<string, object> GetFacets(string source = null)
         {
 #if MACOS
-            return GetFacetsMac();
+            return GetFacetsMac(source);
 #else
             List<ImageRecord> snapshot;
             lock (_stateLock) { snapshot = new List<ImageRecord>(_records); }
-            if (_config.ph_filter) snapshot = snapshot.Where(r => PhRuleOf(r) == null).ToList(); // 过滤图总开关打开：命中规则的图不计入模型 / 群 / 文件夹 / 星标数
+            var starSnap = GetStarKeysSnapshot();
+            int starred = starSnap.Count > 0 ? snapshot.Count(r => IsRecordStarred(r, starSnap)) : 0;
+            string srcSel = (source ?? "").Trim().ToLowerInvariant();
+            if (srcSel.Length > 0 && srcSel != "all") snapshot = FilterMatchedRecords(new FilterSpec { source = srcSel });
+            else if (_config.ph_filter) snapshot = snapshot.Where(r => PhRuleOf(r) == null).ToList();
             var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var display = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var srcCounts = new Dictionary<string, Dictionary<string, int>>(StringComparer.OrdinalIgnoreCase);
-            int unknown = 0, ori = 0, thumb = 0, other = 0, starred = 0;
-            var starSnap = GetStarKeysSnapshot();
-            // 按 来源 + 模型系列 计数（模型下拉随来源联动；"__none__" = 该来源下未识别出模型名）
+            int unknown = 0, ori = 0, thumb = 0, other = 0;
             var famCounts = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (var r in snapshot)
             {
-                if (starSnap.Count > 0 && IsRecordStarred(r, starSnap)) starred++;
                 if (r.origin_tag == "ori") ori++; else if (r.origin_tag == "thumb") thumb++; else other++;
-                if (r.source == "none") continue;
-                string famKey = r.source + "\n" + (string.IsNullOrEmpty(r.model) ? UnknownModelKey : ModelFamilyOf(r));
+                var m = MetaOf(r);
+                if (m.source == "none") continue;
+                string famKey = m.source + "\n" + (string.IsNullOrEmpty(m.model) ? UnknownModelKey : ModelFamilyOf(m));
                 int fc;
                 famCounts.TryGetValue(famKey, out fc); famCounts[famKey] = fc + 1;
-                if (string.IsNullOrEmpty(r.model)) { unknown++; continue; }
+                if (string.IsNullOrEmpty(m.model)) { unknown++; continue; }
                 int c;
-                if (counts.TryGetValue(r.model, out c)) counts[r.model] = c + 1;
-                else { counts[r.model] = 1; display[r.model] = r.model; srcCounts[r.model] = new Dictionary<string, int>(); }
-                var sc = srcCounts[r.model];
-                sc.TryGetValue(r.source, out c); sc[r.source] = c + 1;
+                if (counts.TryGetValue(m.model, out c)) counts[m.model] = c + 1;
+                else { counts[m.model] = 1; display[m.model] = m.model; srcCounts[m.model] = new Dictionary<string, int>(); }
+                var sc = srcCounts[m.model];
+                sc.TryGetValue(m.source, out c); sc[m.source] = c + 1;
             }
-            // 同名模型可能同时出现在多个来源（如 ComfyUI 与 A1111），按多数来源归组
             var srcOf = srcCounts.ToDictionary(kv => kv.Key, kv => kv.Value.OrderByDescending(x => x.Value).First().Key, StringComparer.OrdinalIgnoreCase);
             var models = counts.OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
                 .Select(kv => (object)new Dictionary<string, object> { { "model", display[kv.Key] }, { "source", srcOf[kv.Key] }, { "count", kv.Value } })
@@ -752,7 +814,8 @@ namespace TiefseeFilterApp
                 { "groups", GetGroupFacets(snapshot) },
                 { "accounts", GetAccountFacets(snapshot) },
                 { "subdirs", GetSubdirFacets(snapshot) },
-                { "origins", new Dictionary<string, object> { { "ori", ori }, { "thumb", thumb }, { "other", other } } }
+                { "origins", new Dictionary<string, object> { { "ori", ori }, { "thumb", thumb }, { "other", other } } },
+                { "source", srcSel }
             };
 #endif
         }

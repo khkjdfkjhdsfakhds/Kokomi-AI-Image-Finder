@@ -109,11 +109,13 @@ namespace TiefseeFilterApp
         // QQ 转发后的图常丢了 PNG 文本块（参数只剩在隐写或 EXIF 里）。这里把识别到的原始参数重新写成 tEXt 块：
         // NovelAI 写回 Title/Description/Software/Source/Comment 等（拖进 NAI 官网可复用参数），ComfyUI 写回 prompt/workflow（拖进 ComfyUI 可加载），
         // A1111 写回 parameters。原图本身是 PNG 时像素数据逐字节保留（隐写也保留），JPEG 则无损转为 PNG。
-        private static byte[] BuildMetadataPng(ImageRecord rec, out string fileName, out string error)
+        private static byte[] BuildMetadataPng(ImageRecord rec, out string fileName, out string error, ImageRecord pixelRec = null)
         {
             fileName = null; error = null;
             if (rec == null || !File.Exists(rec.path)) { error = "未找到该图片文件"; return null; }
             if (rec.source == "none") { error = "该图片没有可写入的 AI 参数"; return null; }
+            ImageRecord pxRec = pixelRec ?? rec;
+            if (!File.Exists(pxRec.path)) pxRec = rec;
 
             var chunks = ReadRawMetadataChunks(rec);
             var text = new List<KeyValuePair<string, string>>();
@@ -129,7 +131,7 @@ namespace TiefseeFilterApp
                 text.Add(new KeyValuePair<string, string>("parameters", StripStealthPrefix(rec.prompt)));
             if (text.Count == 0) { error = "没能从该图片中读到可写回的原始参数"; return null; }
 
-            byte[] src = (IsTomatoRecord(rec) ? GetTomatoRestoredPng(rec) : null) ?? File.ReadAllBytes(rec.path); // 混淆图：导出还原后的图
+            byte[] src = (IsTomatoRecord(pxRec) ? GetTomatoRestoredPng(pxRec) : null) ?? File.ReadAllBytes(pxRec.path); // 混淆图：导出还原后的图
             byte[] basePng;
             if (src.Length > 8 && src[0] == 0x89 && src[1] == 0x50 && src[2] == 0x4E && src[3] == 0x47) basePng = src;
             else
@@ -149,7 +151,7 @@ namespace TiefseeFilterApp
             }
             byte[] result = RewritePngTextChunks(basePng, text);
             if (result == null) { error = "PNG 结构异常，导出失败"; return null; }
-            fileName = Path.GetFileNameWithoutExtension(rec.name) + "_with_meta.png";
+            fileName = Path.GetFileNameWithoutExtension(pxRec.name) + "_with_meta.png";
             return result;
         }
 

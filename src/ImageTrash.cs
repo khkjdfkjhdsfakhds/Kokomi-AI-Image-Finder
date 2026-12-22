@@ -295,7 +295,8 @@ namespace TiefseeFilterApp
                 SyncRecordsListLocked();
                 _dataVersion++; _watchVersion++;
             }
-            _simGlobalDirty = true;
+            _simGlobalDirty = _simGlobalMust = true;
+            ScheduleSameView(200);
             if (again.Count > 0) { try { FlushPendingImagesNow(); } catch (Exception ex) { LogError("放进回收站后更新列表", ex); } }
         }
 
@@ -361,7 +362,8 @@ namespace TiefseeFilterApp
                     if (known > 0 && it.rec != null) { _reuseIdByPath[it.path] = it.rec.id; if (it.group) _reuseIdByMd5[it.md5] = it.rec.id; }
                 }
             }
-            _simGlobalDirty = true;
+            _simGlobalDirty = _simGlobalMust = true;
+            ScheduleSameView(200);
             try { FlushPendingImagesNow(); } catch (Exception ex) { LogError("从回收站还原后更新列表", ex); }
         }
 

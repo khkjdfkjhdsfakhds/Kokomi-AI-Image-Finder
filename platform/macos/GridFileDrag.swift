@@ -169,7 +169,7 @@ final class GridFileDrag: NSObject, WKScriptMessageHandler, NSDraggingSource {
               let request = Self.parseDragRequest(message.body),
               let origin = transfers.origin else { return }
         adoptOrResetPageSession(request.pageSession)
-        var imgPath = "/api/img?id=\(request.id)&dl=1"
+        var imgPath = "/api/img?id=\(request.id)&dl=1&par=1"
         if let expectedMtime = request.expectedMtime {
             imgPath += "&expected_mtime=\(expectedMtime)"
         }

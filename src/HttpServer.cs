@@ -271,16 +271,20 @@ namespace TiefseeFilterApp
                 if (path == "/api/export_meta_png")
                 {
                     var rec = GetRecordById(ParseQueryInt(query, "id", -1));
+                    var metaRec = rec != null ? MetaOf(rec) : null;
+                    var pixelRec = rec != null ? ResolveOutputFileForExport(rec) : null;
 #if MACOS
-                    EnsureRecordPayloadLoadedMac(rec);
+                    EnsureRecordPayloadLoadedMac(metaRec);
+                    if (!ReferenceEquals(pixelRec, metaRec)) EnsureRecordPayloadLoadedMac(pixelRec);
 #endif
                     string fileName, error;
-                    byte[] png = BuildMetadataPng(rec, out fileName, out error);
+                    byte[] png = BuildMetadataPng(metaRec, out fileName, out error, pixelRec);
                     if (png == null) { SendStatus(ns, 404, error ?? "导出失败"); return; }
                     SendBytes(ns, 200, "image/png", png, "Cache-Control: no-store\r\nContent-Disposition: " + BuildAttachmentDisposition(fileName) + "\r\n");
                     return;
                 }
-                if (path == "/api/facets") { SendJson(ns, GetFacets()); return; }
+                if (path == "/api/facets") { SendJson(ns, GetFacets(ParseQueryStr(query, "source", ""))); return; }
+                if (path == "/api/star_scopes") { SendJson(ns, GetStarScopes()); return; }
                 if (path == "/api/thumb")
                 {
                     var rec = GetRecordById(ParseQueryInt(query, "id", -1));
@@ -300,20 +304,35 @@ namespace TiefseeFilterApp
                 {
                     var rec = GetRecordById(ParseQueryInt(query, "id", -1));
                     if (rec == null) { SendJson(ns, new Dictionary<string, object> { { "error", "记录不存在，请刷新后重试" } }); return; }
+                    var twin = TwinOf(rec);
+                    var src = twin ?? rec;
 #if MACOS
                     EnsureRecordPayloadLoadedMac(rec);
+                    if (twin != null) EnsureRecordPayloadLoadedMac(twin);
 #endif
-                    var detail = BuildPromptDetail(rec);
-                    detail["raw"] = rec.prompt ?? "";
-                    try { detail["tok"] = BuildTokenCounts(rec, detail); } catch (Exception ex) { LogWarn("计算提示词 token 数失败：" + ex.Message); } // 列表接口不再带完整提示词（审查 P6），复制全文 / 原始文本从这里取
+                    var detail = BuildPromptDetail(src);
+                    detail["id"] = rec.id;
+                    detail["raw"] = src.prompt ?? "";
+                    if (twin != null)
+                        detail["borrowed"] = new Dictionary<string, object> { { "name", twin.name }, { "path", twin.path }, { "size", twin.size }, { "lib", TwinLibOf(SameOf(rec), twin) } };
+                    if (rec.origin_tag != "drop")
+                    {
+                        try { detail["same_prompt"] = SamePromptEntries(rec).Count; }
+                        catch (Exception ex) { LogWarn("数同提示词的图失败：" + ex.Message); }
+                    }
+                    try { detail["tok"] = BuildTokenCounts(src, detail); } catch (Exception ex) { LogWarn("计算提示词 token 数失败：" + ex.Message); } // 列表接口不再带完整提示词（审查 P6），复制全文 / 原始文本从这里取
                     SendJson(ns, detail);
                     return;
                 }
                 if (path == "/api/comfy_workflow")
                 {
                     var rec = GetRecordById(ParseQueryInt(query, "id", -1));
+                    var src = rec != null ? MetaOf(rec) : null;
+#if MACOS
+                    EnsureRecordPayloadLoadedMac(src);
+#endif
                     string fileName = null;
-                    byte[] json = rec != null ? ExportComfyWorkflow(rec, out fileName) : null;
+                    byte[] json = src != null ? ExportComfyWorkflow(src, out fileName) : null;
                     if (json == null) { SendStatus(ns, 404, "该图片没有可导出的 ComfyUI 工作流"); return; }
                     SendBytes(ns, 200, "application/json; charset=utf-8", json, "Cache-Control: no-store\r\nContent-Disposition: " + BuildAttachmentDisposition(fileName) + "\r\n");
                     return;
@@ -359,6 +378,7 @@ namespace TiefseeFilterApp
 #endif
                             { "sim_done", _simDone }, { "sim_total", _simTotal }, { "sim_running", _simRunning }, { "sim_enabled", _config.sim_index },
                             { "sim_all_done", _simAllDone }, { "sim_all_total", _simAllTotal },
+                            { "same_version", _sameVersion }, { "same_running", _sameRunning }, { "same_done", _sameDone }, { "same_total", _sameTotal },
                             // 动图识别进度：来源下拉「动图」的张数；网页正在看动图时 anim_version 变了就刷新
                             { "anim_count", _animCount }, { "anim_done", _animDone }, { "anim_total", _animTotal }, { "anim_running", _animRunning }, { "anim_version", _animVersion },
                             // 后台重查「无数据」进度（MetaRecheck.cs）
@@ -370,6 +390,9 @@ namespace TiefseeFilterApp
                             { "run_id", RunId }, { "build", KokomiBuild.BuildInfo.BuiltAt }, { "app_version", AppVersionText }
                         };
                     }
+#if MACOS
+                    payload["stats"] = EnrichMacStatsWithSame(payload["stats"] as Dictionary<string, int>);
+#endif
                     payload["data_warnings"] = GetDataWarnings();
                     payload["fav_counts"] = GetFavCounts();
                     SendJson(ns, payload);
@@ -379,6 +402,7 @@ namespace TiefseeFilterApp
                 {
                     var rec = GetRecordById(ParseQueryInt(query, "id", -1));
                     if (rec == null || !File.Exists(rec.path)) { SendStatus(ns, 404, "Not Found"); return; }
+                    // Verify expected_mtime against the requested record BEFORE any twin swap via ResolveOutputFileForExport.
                     string expMtimeRaw = ParseQueryStr(query, "expected_mtime", "");
                     if (!string.IsNullOrEmpty(expMtimeRaw))
                     {
@@ -388,6 +412,11 @@ namespace TiefseeFilterApp
                             SendBytes(ns, 409, "application/json; charset=utf-8", Encoding.UTF8.GetBytes("{\"error\":\"图片已更新，请刷新后重试\",\"conflict\":true}"), "Cache-Control: no-store\r\n");
                             return;
                         }
+                    }
+                    if (ParseQueryInt(query, "par", 0) == 1)
+                    {
+                        rec = ResolveOutputFileForExport(rec);
+                        if (rec == null || !File.Exists(rec.path)) { SendStatus(ns, 404, "Not Found"); return; }
                     }
                     byte[] imgBytes = null; string imgMime = null, imgName = null;
                     if (ParseQueryInt(query, "raw", 0) != 1 && IsTomatoRecord(rec)) // 小番茄混淆图：预览 / 大图 / 拖出都给还原后的 PNG（raw=1 = 原文件）
@@ -402,7 +431,7 @@ namespace TiefseeFilterApp
                     return;
                 }
                 if (path == "/api/ph_rules" && method == "GET") { SendJson(ns, GetPhRulesPayload()); return; }   // 过滤图规则（PlaceholderFilter.cs）
-                if (path == "/api/drag_info") { SendJson(ns, GetDragInfo(GetRecordById(ParseQueryInt(query, "id", -1)))); return; }
+                if (path == "/api/drag_info") { SendJson(ns, GetDragInfo(ResolveOutputFileForExport(GetRecordById(ParseQueryInt(query, "id", -1))))); return; }
                 if (path == "/api/img_dims") { SendJson(ns, GetImageDims(GetRecordById(ParseQueryInt(query, "id", -1)))); return; }   // 分辨率（右栏 / 大图信息栏）
                 SendStatus(ns, 404, "Not Found");
                 return;
@@ -628,19 +657,22 @@ namespace TiefseeFilterApp
                 if (path == "/api/copy_image" || path == "/api/copy_tomato")
                 {
                     var crec = GetRecordById(GetBodyInt(body, "id", -1));
+                    if (path == "/api/copy_image")
+                    {
+                        SendJson(ns, CopyExportImageToClipboard(crec));
+                        return;
+                    }
                     if (crec != null && IsTomatoRecord(crec))
                     {
-                        // 本身就是混淆图：复制图片 = 复制还原后的图；复制混淆图 = 把还原后的图重新混淆成 PNG
-                        // （不再直接复制原文件：显示的这份可能被 QQ 缩小过，别人拿到也还原不了）
                         string rf = WriteTomatoRestoredFile(crec);
                         if (rf != null)
                         {
-                            var rrec = new ImageRecord { id = crec.id, path = rf, name = path == "/api/copy_tomato" ? crec.name : Path.GetFileName(rf) };
-                            SendJson(ns, path == "/api/copy_tomato" ? CopyTomatoToClipboard(rrec) : CopyImageToClipboard(rrec));
+                            var rrec = new ImageRecord { id = crec.id, path = rf, name = crec.name };
+                            SendJson(ns, CopyTomatoToClipboard(rrec));
                             return;
                         }
                     }
-                    SendJson(ns, path == "/api/copy_image" ? CopyImageToClipboard(crec) : CopyTomatoToClipboard(crec));
+                    SendJson(ns, CopyTomatoToClipboard(crec));
                     return;
                 }
                 if (path == "/api/tomato_flags") { SendJson(ns, GetTomatoFlags(GetBodyIntList(body, "ids"))); return; }
@@ -719,14 +751,27 @@ namespace TiefseeFilterApp
                 }
                 if (path == "/api/open_filtered_tiefsee")
                 {
-                    var targets = ResolveTargetRecords(ParseFilterSpec(body), GetBodyIntList(body, "ids"));
+                    var vspec = ParseFilterSpec(body);
+                    var vids = GetBodyIntList(body, "ids");
+                    var targets = ResolveTargetRecords(vspec, vids);
+                    if (vspec.stack && vids.Count == 0 && vspec.similar_to <= 0 && vspec.same_image_to <= 0
+                        && !string.Equals(vspec.source, "trash", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Dictionary<ImageRecord, StackInfo> vi;
+                        Dictionary<int, ImageRecord> vh;
+                        targets = StackRecords(targets, vspec.open_stacks, out vi, out vh);
+                    }
                     SendJson(ns, OpenFilteredInViewer(targets, GetBodyInt(body, "selected_id", -1), GetBodyStr(body, "selected_path", ""), GetBodyInt(body, "fallback_id", -1), GetBodyBool(body, "use_tiefsee", _config.use_tiefsee)));
                     return;
                 }
                 if (path == "/api/batch_export")
                 {
                     var ids = GetBodyIntList(body, "ids");
-                    SendJson(ns, BatchExportMatched(GetBodyStr(body, "mode", "copy"), ResolveTargetRecords(ParseFilterSpec(body), ids), ids.Count > 0, GetBodyStr(body, "target_dir", "").Trim(), GetBodyInt(body, "expected_count", -1)));
+                    string mode = GetBodyStr(body, "mode", "copy");
+                    var xl = ResolveTargetRecords(ParseFilterSpec(body), ids);
+                    if (GetBodyBool(body, "same_one", false) && !string.Equals(mode, "move", StringComparison.OrdinalIgnoreCase))
+                        xl = OnePerSame(xl);
+                    SendJson(ns, BatchExportMatched(mode, xl, ids.Count > 0, GetBodyStr(body, "target_dir", "").Trim(), GetBodyInt(body, "expected_count", -1)));
                     return;
                 }
                 // 批量复制 / 移动先选目标文件夹，前端再弹确认框（写清张数、条件、目标），确认后带着 target_dir 与 expected_count 执行
@@ -745,7 +790,8 @@ namespace TiefseeFilterApp
                 if (path == "/api/count")
                 {
                     var ids = GetBodyIntList(body, "ids");
-                    SendJson(ns, new Dictionary<string, object> { { "count", ResolveTargetRecords(ParseFilterSpec(body), ids).Count } });
+                    var cl = ResolveTargetRecords(ParseFilterSpec(body), ids);
+                    SendJson(ns, new Dictionary<string, object> { { "count", cl.Count }, { "count_one", OnePerSame(cl).Count } });
                     return;
                 }
 #if MACOS
@@ -779,7 +825,7 @@ namespace TiefseeFilterApp
             }
         }
         private static string GetBodyStr(Dictionary<string, object> d, string k, string def) { object v; return (d.TryGetValue(k, out v) && v != null) ? v.ToString() : def; }
-        private static List<string> GetBodyStrList(Dictionary<string, object> d, string k)
+        private static List<string> GetBodyStrList(Dictionary<string, object> d, string k, int max = 0)
         {
             var res = new List<string>();
             object v;
@@ -788,6 +834,7 @@ namespace TiefseeFilterApp
             if (arr != null)
                 foreach (object o in arr)
                 {
+                    if (max > 0 && res.Count >= max) break;
                     string raw = o != null ? o.ToString() : null;
                     string s = raw != null ? raw.Trim() : null;
                     if (!string.IsNullOrEmpty(s)) res.Add(s);

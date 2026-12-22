@@ -200,6 +200,8 @@ namespace TiefseeFilterApp
             foreach (var mv in moves) starMoves.Add(new KeyValuePair<string, string>(mv.Key.path, mv.Value));
             SqliteApplyMovedRecordsMac(moves);
             lock (_stateLock) { _dataVersion++; }
+            _simGlobalDirty = _simGlobalMust = true;
+            ScheduleSameView(200);
             MoveStarsForPaths(starMoves);
 #else
             var cacheAdds = new List<CacheEntry>();
@@ -235,6 +237,8 @@ namespace TiefseeFilterApp
                 _dataVersion++;
             }
             AppendCacheEntries(cacheAdds);
+            _simGlobalDirty = _simGlobalMust = true;
+            ScheduleSameView(200);
             MoveStarsForPaths(starMoves);
 #endif
         }

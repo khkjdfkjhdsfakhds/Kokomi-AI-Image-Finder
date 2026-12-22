@@ -112,6 +112,7 @@ namespace TiefseeFilterApp
         public string sort = "new";   // new / old / size_desc / size_asc / star_new / star_old（按加星标时间，v2.7）
         public bool fav_only = false; // 仅看已收藏 QQ
         public bool starred_only = false; // 仅看星标图片
+        public string star_scope = "all"; // 只看星标的范围：all = 全部图库（默认）/ current = 当前图库 / 某图库 library_id 或路径（StarScope.cs）
         public string date_from = ""; // 本地日期 yyyy-MM-dd（含当天），空 = 不限
         public string date_to = "";   // 本地日期 yyyy-MM-dd（含当天），空 = 不限
         public string group = "";     // 群号：图片在该群出现过；"unknown" = 来源档案里没有记录；空 = 不限
@@ -123,6 +124,10 @@ namespace TiefseeFilterApp
         public int similar_threshold = 90;      // 相似度下限（百分比，50~100）
         public bool similar_rot = true;         // 也找旋转过 90° / 180° / 270° 的
         public bool similar_flip = true;        // 也找左右 / 上下翻转过的
+        public bool stack = false;              // 相同的图叠成一张，最新的在最上面（SameImage.cs）
+        public List<string> open_stacks = new List<string>(); // 已点开展开的叠图组键
+        public int same_prompt_to = -1;         // 同提示词的图：目标图 id（忽略其它筛选条件，全部图库）
+        public int same_image_to = -1;          // 相同的图：目标图 id（忽略其它筛选条件，全部图库）
     }
 
     public class ImageRecord
@@ -157,14 +162,22 @@ namespace TiefseeFilterApp
         internal char anim;
 #if MACOS
         internal long _fileId;
+        internal long _stDev;
+        internal long _stIno;
         internal bool _payloadLoaded;
         internal bool _isTomato;
         internal string _tomatoSrcPath = "";
         internal int _tomatoDir;
         internal string _prmGen;
         internal int _prmGenVer;
+        internal ulong _promptKey;
 #endif
         internal bool tomatoMeta;        // 参数是从还原后的小番茄混淆图里读出来的（TomatoLibrary.cs）
+        // 同一张图（SameImage.cs）：sameVer != SameView.Ver 时按需查一次；promptKey = 正向提示词指纹
+        internal int sameVer;
+        internal object same;
+        internal ulong promptKey;
+        internal string promptKeyFor;
         // 过滤图（不进缓存）：phRule = 命中的规则名；phExcRule = 本来会命中、但用户标了例外；phVer = 按哪一版规则判断的；prm = 从元数据读出的参数（image_params.tsv）
         internal int phVer;
         internal string phRule, phExcRule;
@@ -186,6 +199,8 @@ namespace TiefseeFilterApp
         internal string lowerFor;     // 算 lower 时用的 pr（同一个字符串对象才算命中）
         internal string lower;
         internal int negStart;
+        internal ulong promptKey;
+        internal string promptKeyFor;
         internal bool tomato = false; // 是小番茄混淆图还原后读出来的参数替身（TomatoLibrary.cs）
 #if MACOS
         internal long stDev;

@@ -18,10 +18,18 @@ namespace TiefseeFilterApp
             public string Key, Path, HashPath;
 #if MACOS
             public long FileId, HashFileId;
+            public long StDev, StIno;
             public long Mtime, Size, HashMtime;
-            public bool HasMeta;
+            public string Source = "none", Model = "", Family = "";
+            public string QqMediaKey = "", ContentMd5 = "";
+            public bool HasMeta, HasPrompt, HasTomatoMeta, IsTomato;
+            public int TomatoDir;
+            public string TomatoSrcPath = "";
+            public ulong PromptKey;
+            public bool SameChecked;
 #else
             public CacheEntry Ce;
+            public bool SameChecked;
 #endif
             public long HashSize;
             public ulong P, D; public bool Has, Failed, Removed; public int Lib;
@@ -32,6 +40,7 @@ namespace TiefseeFilterApp
         private static List<string> _simGlobalLibNames = new List<string>();
         private static string _simGlobalRootsSig = "";
         private static volatile bool _simGlobalDirty = true;
+        private static volatile bool _simGlobalMust; // 删图 / 还原 / 移动 / 重查 / 混淆图参数变了：看星标 / 同图也必须等新的列表
         private static int _simAllDone, _simAllTotal;
 
         private static readonly object _foreignLock = new object();
@@ -43,6 +52,32 @@ namespace TiefseeFilterApp
         private static ImageRecord GetForeignRecord(int id) { lock (_foreignLock) { ImageRecord r; return _foreignRecords.TryGetValue(id, out r) ? r : null; } }
         private static string ForeignLibName(int id) { lock (_foreignLock) { string n; return _foreignLib.TryGetValue(id, out n) ? n : null; } }
 
+        /// <summary>在不原地修改 SimEntry.Path 的前提下解析当前仍存在的磁盘路径。</summary>
+        private static string ResolveSimEntryPath(SimEntry e)
+        {
+            if (e == null) return null;
+            if (!string.IsNullOrEmpty(e.Path) && File.Exists(e.Path)) return e.Path;
+            if (!string.IsNullOrEmpty(e.HashPath) && !string.Equals(e.HashPath, e.Path, PathComparison) && File.Exists(e.HashPath))
+                return e.HashPath;
+            return null;
+        }
+
+        private static List<SimEntry> SimGlobalForStars()
+        {
+            var g = _simGlobal;
+            if (g != null && !_simGlobalMust)
+            {
+                var roots = new List<string>();
+                foreach (var f in FolderFavsSnapshot())
+                {
+                    if (f == null) continue;
+                    foreach (string r in FolderFavRoots(f)) roots.Add(DirectoryPrefix(r));
+                }
+                if (PathKey(string.Join("|", roots.ToArray())) == _simGlobalRootsSig) return g;
+            }
+            return GetSimGlobal(false);
+        }
+
         /// <summary>全部图库的候选列表（同一张图一份）。需要时重建：第一次用、图库列表变了、扫描 / 收录新图之后。</summary>
         private static List<SimEntry> GetSimGlobal(bool force)
         {
@@ -50,45 +85,97 @@ namespace TiefseeFilterApp
             {
                 var favs = FolderFavsSnapshot();
                 var roots = new List<string>(); var names = new List<string>();
+                var isVirtual = new List<bool>();
+                var seenRootKeys = new HashSet<string>(PathComparer);
                 foreach (var f in favs)
                 {
                     if (f == null) continue;
                     string fName = string.IsNullOrEmpty(f.name) ? f.path : f.name;
+                    bool virt = IsMultiRootFav(f);
                     foreach (string r in FolderFavRoots(f))
                     {
-                        roots.Add(DirectoryPrefix(r));
+                        string pref = DirectoryPrefix(r);
+                        roots.Add(pref);
                         names.Add(fName);
+                        isVirtual.Add(virt);
+                        seenRootKeys.Add(pref);
                     }
                 }
+#if MACOS
+                // 确保当前已打开的图库即使不在收藏里也纳入全局候选
+                List<string> curFallbackRoots = null;
+                string curFallbackName = "";
+                lock (_stateLock)
+                {
+                    if (_currentRoots.Count > 0) curFallbackRoots = new List<string>(_currentRoots);
+                    else if (!string.IsNullOrEmpty(_currentFolder) && Path.IsPathRooted(_currentFolder)) curFallbackRoots = new List<string> { _currentFolder };
+                    curFallbackName = !string.IsNullOrEmpty(_currentFolder) ? (Path.GetFileName(TrimDirectoryEnd(_currentFolder)) ?? _currentFolder) : "";
+                }
+                if (curFallbackRoots != null)
+                {
+                    foreach (string cr in NormalizeDistinctRoots(curFallbackRoots))
+                    {
+                        string pref = DirectoryPrefix(cr);
+                        if (seenRootKeys.Add(pref))
+                        {
+                            roots.Add(pref);
+                            names.Add(string.IsNullOrEmpty(curFallbackName) ? cr : curFallbackName);
+                            isVirtual.Add(false);
+                        }
+                    }
+                }
+#endif
                 string sig = PathKey(string.Join("|", roots.ToArray()));
-                if (_simGlobal != null && !force && !_simGlobalDirty && sig == _simGlobalRootsSig) return _simGlobal;
+                if (_simGlobal != null && !force && !_simGlobalDirty && !_simGlobalMust && sig == _simGlobalRootsSig) return _simGlobal;
 
                 var byKey = new Dictionary<string, SimEntry>(StringComparer.Ordinal);
 #if MACOS
-                SqliteForEachGlobalCandidate((fid, p, t, s, src, md5, simSt, simP, simD) =>
+                SqliteForEachGlobalCandidate(cand =>
                 {
+                    // 优先绑定非虚拟图库作为展示标签（仅用于回退标签，重叠图库成员关系始终由 FolderFavRoots 独立判定）
                     int li = -1;
-                    for (int i = 0; i < roots.Count; i++) if (p.StartsWith(roots[i], PathComparison)) { li = i; break; }
+                    for (int i = 0; i < roots.Count; i++)
+                    {
+                        if (!cand.Path.StartsWith(roots[i], PathComparison)) continue;
+                        if (li < 0 || (isVirtual[li] && !isVirtual[i])) li = i;
+                        if (!isVirtual[li]) break;
+                    }
                     if (li < 0) return;
-                    string key = !string.IsNullOrEmpty(md5) ? "m:" + md5.ToLowerInvariant() : "p:" + PathKey(p) + "|" + t + "|" + s;
-                    bool newMeta = !string.IsNullOrEmpty(src) && src != "none";
+                    string key = !string.IsNullOrEmpty(cand.QqMediaKey)
+                        ? "m:" + cand.QqMediaKey.ToLowerInvariant()
+                        : "p:" + PathKey(cand.Path) + "|" + cand.Mtime + "|" + cand.Size;
+                    bool newMeta = !string.IsNullOrEmpty(cand.Source) && cand.Source != "none";
                     SimEntry e;
                     if (!byKey.TryGetValue(key, out e))
                     {
                         byKey[key] = new SimEntry
                         {
-                            Key = key, FileId = fid, HashFileId = fid, Path = p, Mtime = t, Size = s,
-                            HasMeta = newMeta, HashPath = p, HashMtime = t, HashSize = s, Lib = li,
-                            Has = simSt == 1, Failed = simSt == 0, P = simP, D = simD
+                            Key = key, FileId = cand.FileId, HashFileId = cand.FileId,
+                            StDev = cand.StDev, StIno = cand.StIno,
+                            Path = cand.Path, Mtime = cand.Mtime, Size = cand.Size,
+                            Source = cand.Source, Model = cand.Model, Family = cand.Family,
+                            QqMediaKey = cand.QqMediaKey, ContentMd5 = cand.ContentMd5,
+                            HasMeta = newMeta, HasPrompt = cand.HasPrompt, PromptKey = cand.PromptKey,
+                            HasTomatoMeta = cand.HasTomatoMeta, IsTomato = cand.IsTomato,
+                            TomatoDir = cand.TomatoDir, TomatoSrcPath = cand.TomatoSrcPath,
+                            HashPath = cand.Path, HashMtime = cand.Mtime, HashSize = cand.Size, Lib = li,
+                            Has = cand.SimState == 1, Failed = cand.SimState == 0, P = cand.SimP, D = cand.SimD
                         };
                         return;
                     }
-                    if (s < e.HashSize) { e.HashPath = p; e.HashMtime = t; e.HashSize = s; e.HashFileId = fid; }
-                    if (simSt == 1 && !e.Has) { e.Has = true; e.Failed = false; e.P = simP; e.D = simD; }
-                    else if (simSt == 0 && !e.Has) { e.Failed = true; }
-                    if ((newMeta && !e.HasMeta) || (newMeta == e.HasMeta && s > e.Size))
+                    if (cand.Size < e.HashSize) { e.HashPath = cand.Path; e.HashMtime = cand.Mtime; e.HashSize = cand.Size; e.HashFileId = cand.FileId; }
+                    if (cand.SimState == 1 && !e.Has) { e.Has = true; e.Failed = false; e.P = cand.SimP; e.D = cand.SimD; }
+                    else if (cand.SimState == 0 && !e.Has) { e.Failed = true; }
+                    if ((newMeta && !e.HasMeta) || (newMeta == e.HasMeta && (cand.HasPrompt != e.HasPrompt ? cand.HasPrompt : cand.Size > e.Size)))
                     {
-                        e.FileId = fid; e.Path = p; e.Mtime = t; e.Size = s; e.HasMeta = newMeta; e.Lib = li;
+                        e.FileId = cand.FileId; e.StDev = cand.StDev; e.StIno = cand.StIno;
+                        e.Path = cand.Path; e.Mtime = cand.Mtime; e.Size = cand.Size;
+                        e.Source = cand.Source; e.Model = cand.Model; e.Family = cand.Family;
+                        e.QqMediaKey = cand.QqMediaKey; e.ContentMd5 = cand.ContentMd5;
+                        e.HasMeta = newMeta; e.HasPrompt = cand.HasPrompt; e.PromptKey = cand.PromptKey;
+                        e.HasTomatoMeta = cand.HasTomatoMeta; e.IsTomato = cand.IsTomato;
+                        e.TomatoDir = cand.TomatoDir; e.TomatoSrcPath = cand.TomatoSrcPath;
+                        e.Lib = li;
                     }
                 });
 #else
@@ -134,7 +221,7 @@ namespace TiefseeFilterApp
                     _simGlobal = new List<SimEntry>(byKey.Values);
                     _simGlobalByKey = byKey;
                 }
-                _simGlobalLibNames = names; _simGlobalRootsSig = sig; _simGlobalDirty = false;
+                _simGlobalLibNames = names; _simGlobalRootsSig = sig; _simGlobalDirty = false; _simGlobalMust = false;
                 _simAllTotal = _simGlobal.Count; _simAllDone = done;
                 return _simGlobal;
             }
@@ -151,28 +238,57 @@ namespace TiefseeFilterApp
             if (!was) Interlocked.Increment(ref _simAllDone);
         }
 
-        private static ImageRecord GetOrCreateForeignRecord(SimEntry e)
+        private static ImageRecord GetOrCreateForeignRecord(SimEntry e, string explicitLibName = null)
         {
+            string resolvedPath = ResolveSimEntryPath(e);
+            if (string.IsNullOrEmpty(resolvedPath)) return null;
+            string lib = explicitLibName;
+            if (lib == null)
+            {
+#if MACOS
+                lib = ResolveForeignLibraryLabelMac(resolvedPath);
+#else
+                lib = e.Lib >= 0 && e.Lib < _simGlobalLibNames.Count ? _simGlobalLibNames[e.Lib] : "";
+#endif
+            }
             lock (_foreignLock)
             {
                 int id; ImageRecord r;
-                if (_foreignByPath.TryGetValue(e.Path, out id) && _foreignRecords.TryGetValue(id, out r)) return r;
+                if (_foreignByPath.TryGetValue(resolvedPath, out id) && _foreignRecords.TryGetValue(id, out r))
+                {
+#if MACOS
+                    bool fresh = r.mtime == e.Mtime && r.size == e.Size
+                        && string.Equals(r.source, e.Source, StringComparison.Ordinal)
+                        && r.tomatoMeta == e.HasTomatoMeta
+                        && r._isTomato == e.IsTomato;
+#else
+                    bool fresh = e.Ce == null || (r.mtime == e.Ce.t && r.size == e.Ce.s && string.Equals(r.source, e.Ce.src, StringComparison.Ordinal));
+#endif
+                    if (fresh)
+                    {
+                        if (!string.IsNullOrEmpty(lib)) _foreignLib[id] = lib;
+                        return r;
+                    }
+                }
             }
-            var fi = new FileInfo(e.Path);
+            var fi = new FileInfo(resolvedPath);
             if (!fi.Exists) return null;
 #if MACOS
-            CacheEntry ce;
-            if (!SqliteTryGetEntry(e.Path, out ce)) ce = new CacheEntry { p = e.Path, t = e.Mtime, s = e.Size };
-            var rec = NewRecordFromCache(fi, ce, ce.qq ?? "");
+            var rec = SqliteLoadRecordByPathOrFileIdMac(e.FileId, resolvedPath);
+            if (rec == null)
+            {
+                CacheEntry ce;
+                if (!SqliteTryGetEntry(resolvedPath, out ce)) ce = new CacheEntry { p = resolvedPath, t = e.Mtime, s = e.Size };
+                rec = NewRecordFromCache(fi, ce, ce.qq ?? "");
+            }
 #else
             var rec = NewRecordFromCache(fi, e.Ce, e.Ce.qq ?? "");
 #endif
             rec.id = Interlocked.Increment(ref _nextRecordId);
             rec.simP = e.P; rec.simD = e.D; rec.simHashed = e.Has;
-            string lib = e.Lib >= 0 && e.Lib < _simGlobalLibNames.Count ? _simGlobalLibNames[e.Lib] : "";
             lock (_foreignLock)
             {
-                _foreignRecords[rec.id] = rec; _foreignByPath[e.Path] = rec.id; _foreignLib[rec.id] = lib; _foreignOrder.Add(rec.id);
+                _foreignRecords[rec.id] = rec; _foreignByPath[resolvedPath] = rec.id; _foreignLib[rec.id] = lib ?? ""; _foreignOrder.Add(rec.id);
                 while (_foreignOrder.Count > 3000)
                 {
                     int old = _foreignOrder[0]; _foreignOrder.RemoveAt(0);
@@ -182,6 +298,49 @@ namespace TiefseeFilterApp
             }
             return rec;
         }
+
+#if MACOS
+        private static ImageRecord GetOrCreateForeignRecordForPathMac(long fileId, string path, string explicitLibName)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+            string lib = explicitLibName ?? ResolveForeignLibraryLabelMac(path);
+            var rec = SqliteLoadRecordByPathOrFileIdMac(fileId, path);
+            if (rec == null) return null;
+            lock (_foreignLock)
+            {
+                if (_foreignByPath.TryGetValue(path, out int existingId) && _foreignRecords.TryGetValue(existingId, out var existing))
+                {
+                    if (existing.mtime == rec.mtime && existing.size == rec.size
+                        && string.Equals(existing.source, rec.source, StringComparison.Ordinal)
+                        && existing.tomatoMeta == rec.tomatoMeta
+                        && existing._isTomato == rec._isTomato)
+                    {
+                        if (!string.IsNullOrEmpty(lib)) _foreignLib[existingId] = lib;
+                        return existing;
+                    }
+                }
+            }
+            rec.id = Interlocked.Increment(ref _nextRecordId);
+            lock (_foreignLock)
+            {
+                _foreignRecords[rec.id] = rec;
+                _foreignByPath[path] = rec.id;
+                _foreignLib[rec.id] = lib ?? "";
+                _foreignOrder.Add(rec.id);
+                while (_foreignOrder.Count > 3000)
+                {
+                    int old = _foreignOrder[0]; _foreignOrder.RemoveAt(0);
+                    if (_foreignRecords.TryGetValue(old, out var or))
+                    {
+                        _foreignRecords.Remove(old);
+                        _foreignLib.Remove(old);
+                        if (_foreignByPath.TryGetValue(or.path, out int cur) && cur == old) _foreignByPath.Remove(or.path);
+                    }
+                }
+            }
+            return rec;
+        }
+#endif
 
         private sealed class SimHit { public ImageRecord Rec; public int Dp, Dd; public bool IsTarget; }
 
@@ -249,10 +408,9 @@ namespace TiefseeFilterApp
                     var kv = raw[ri];
                     var e = kv.Key;
                     bool isT = targetKey != null && e.Key == targetKey;
-                    if (!isT && !File.Exists(e.Path))
+                    if (!isT && ResolveSimEntryPath(e) == null)
                     {
-                        if (e.HashPath != e.Path && File.Exists(e.HashPath)) e.Path = e.HashPath;
-                        else { SimRemoveInvalid(e.Key); removed++; continue; }
+                        SimRemoveInvalid(e.Key); removed++; continue;
                     }
                     ImageRecord rec = null;
                     if (curLibMap.TryGetValue(ri - batchStart, out int curLibId) && curLibId > 0)
@@ -276,10 +434,9 @@ namespace TiefseeFilterApp
                 if (hits.Count >= 2000) break;
                 var e = kv.Key;
                 bool isT = targetKey != null && e.Key == targetKey;
-                if (!isT && !File.Exists(e.Path))
+                if (!isT && ResolveSimEntryPath(e) == null)
                 {
-                    if (e.HashPath != e.Path && File.Exists(e.HashPath)) e.Path = e.HashPath;
-                    else { SimRemoveInvalid(e.Key); removed++; continue; }
+                    SimRemoveInvalid(e.Key); removed++; continue;
                 }
                 ImageRecord rec = null;
                 lock (_stateLock)
@@ -324,14 +481,6 @@ namespace TiefseeFilterApp
                 RunHashWorkers(my, todo.Count, i => todo[i].HashPath, i => todo[i].Key, null);
 #endif
             }
-#if MACOS
-            lock (_simGlobalLock)
-            {
-                lock (_simLock) { _simGlobalByKey = null; }
-                _simGlobal = null;
-                _simGlobalDirty = true;
-            }
-#endif
         }
     }
 }

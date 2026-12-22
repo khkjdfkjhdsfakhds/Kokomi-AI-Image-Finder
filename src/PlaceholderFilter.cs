@@ -70,6 +70,7 @@ namespace TiefseeFilterApp
                 _phRuleSig = ComputePhRuleSig(cur, _phExceptions);
                 Interlocked.Increment(ref _phVer);
             }
+            if (_sameView != null) ScheduleSameView(200);
         }
 
         private static void EnsurePhRulesSnapshot(out List<PhCompiledRule> rules, out HashSet<string> exc, out int ver, out string sig)

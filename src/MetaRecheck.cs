@@ -264,7 +264,8 @@ namespace TiefseeFilterApp
                             if (foundCommitted > 0)
                             {
                                 Interlocked.Add(ref _rcFound, foundCommitted);
-                                _simGlobalDirty = true;
+                                _simGlobalDirty = _simGlobalMust = true;
+                                ScheduleSameView(200);
                                 SchedulePrmIndex(2000);
                             }
                         }

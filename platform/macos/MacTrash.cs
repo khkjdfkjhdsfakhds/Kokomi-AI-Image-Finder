@@ -1306,7 +1306,8 @@ internal static partial class Program
         tf.IsOffline = false;
         tf.LastError = "";
         lock (_stateLock) { _dataVersion++; }
-        _simGlobalDirty = true;
+        _simGlobalDirty = _simGlobalMust = true;
+        ScheduleSameView(100);
     }
 
     private static void RecomputeTrashItemStatusLocked(IntPtr db, long trashId, bool removeIfAllPurged)
@@ -1929,7 +1930,33 @@ internal static partial class Program
                 foreach (var f in it.Files)
                 {
                     if (f.State != "active" && f.State != "purging" && f.State != "staged") continue;
-                    if (r._fileId > 0 && f.FileId > 0 && f.FileId == r._fileId && f.Mtime == r.mtime && f.Size == r.size)
+                    bool idMatch = (r._fileId > 0 && f.FileId > 0 && f.FileId == r._fileId)
+                        || (!string.IsNullOrEmpty(r.path) && string.Equals(f.Path, r.path, PathComparison));
+                    if (!idMatch) continue;
+                    if (f.Mtime == r.mtime && f.Size == r.size
+                        && (r._stIno == 0 || f.StIno == 0 || (f.StDev == r._stDev && f.StIno == r._stIno)))
+                        return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool IsEntryTrashedMac(SimEntry e)
+    {
+        if (e == null || _trashBlocked || _trashCount == 0) return false;
+        lock (_macTrashLock)
+        {
+            foreach (var it in _macTrashItems)
+            {
+                foreach (var f in it.Files)
+                {
+                    if (f.State != "active" && f.State != "purging" && f.State != "staged") continue;
+                    bool idMatch = (e.FileId > 0 && f.FileId > 0 && f.FileId == e.FileId)
+                        || (!string.IsNullOrEmpty(e.Path) && string.Equals(f.Path, e.Path, PathComparison));
+                    if (!idMatch) continue;
+                    if (f.Mtime == e.Mtime && f.Size == e.Size
+                        && (e.StIno == 0 || f.StIno == 0 || (f.StDev == e.StDev && f.StIno == e.StIno)))
                         return true;
                 }
             }
@@ -2394,7 +2421,8 @@ internal static partial class Program
                 return TrashError("选中的图片已经在回收站里了。");
 
             lock (_stateLock) { _dataVersion++; _watchVersion++; }
-            _simGlobalDirty = true;
+            _simGlobalDirty = _simGlobalMust = true;
+            ScheduleSameView(100);
             LogInfo($"放进回收站 {deletedIds.Count} 张（{totalFiles} 个文件），{(TrashKeepMs >= 3600000 ? (TrashKeepMs / 3600000) + " 小时" : (TrashKeepMs / 1000) + " 秒")}后彻底删除");
             return new Dictionary<string, object>
             {
@@ -2789,7 +2817,8 @@ internal static partial class Program
             }
 
             lock (_stateLock) { _dataVersion++; _watchVersion++; }
-            _simGlobalDirty = true;
+            _simGlobalDirty = _simGlobalMust = true;
+            ScheduleSameView(100);
             LogInfo($"从回收站还原 {restoredItemCount} 张（{restoredFilesTotal} 个文件）" + (goneItemCount > 0 ? $"，另有 {goneItemCount} 张文件已不在" : ""));
             return new Dictionary<string, object>
             {

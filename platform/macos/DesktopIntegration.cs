@@ -111,13 +111,76 @@ internal static partial class Program
     private static string[] PickQqExportFilesOnUiThread()
         => PickMacPaths("exports", "", "选择 QQ 聊天记录导出文件（可多选）");
 
+    private static byte[] PrepareClipboardPngBytes(byte[] raw)
+    {
+        if (raw == null || raw.Length == 0) return ConvertImageToPng(raw);
+        if (raw.Length > 8 && raw[0] == 0x89 && raw[1] == 0x50 && raw[2] == 0x4E && raw[3] == 0x47)
+        {
+            using var codec = TryOpenImage(raw);
+            if (codec != null && codec.EncodedOrigin == SkiaSharp.SKEncodedOrigin.TopLeft)
+                return raw; // Preserve exact PNG text chunks AND Stealth PNG alpha LSBs
+            byte[] oriented = ConvertImageToPng(raw);
+            return PreservePngRawTextChunks(raw, oriented);
+        }
+        return ConvertImageToPng(raw);
+    }
+
+    private static byte[] PreservePngRawTextChunks(byte[] srcPng, byte[] dstPng)
+    {
+        if (srcPng == null || dstPng == null || dstPng.Length <= 8) return dstPng;
+        try
+        {
+            var rawChunks = new List<(string Type, byte[] Data)>();
+            int pos = 8;
+            while (pos + 12 <= srcPng.Length)
+            {
+                long len = ((long)srcPng[pos] << 24) | ((long)srcPng[pos + 1] << 16) | ((long)srcPng[pos + 2] << 8) | srcPng[pos + 3];
+                if (len < 0 || len > int.MaxValue - 12 || pos + 12L + len > srcPng.Length) break;
+                int ilen = (int)len;
+                string type = System.Text.Encoding.ASCII.GetString(srcPng, pos + 4, 4);
+                if (type == "tEXt" || type == "zTXt" || type == "iTXt")
+                {
+                    var data = new byte[ilen];
+                    Buffer.BlockCopy(srcPng, pos + 8, data, 0, ilen);
+                    rawChunks.Add((type, data));
+                }
+                pos += 12 + ilen;
+                if (type == "IEND") break;
+            }
+            if (rawChunks.Count == 0) return dstPng;
+
+            using var outMs = new MemoryStream(dstPng.Length + 4096);
+            outMs.Write(dstPng, 0, 8);
+            int dpos = 8;
+            bool inserted = false;
+            while (dpos + 12 <= dstPng.Length)
+            {
+                long len = ((long)dstPng[dpos] << 24) | ((long)dstPng[dpos + 1] << 16) | ((long)dstPng[dpos + 2] << 8) | dstPng[dpos + 3];
+                if (len < 0 || len > int.MaxValue - 12 || dpos + 12L + len > dstPng.Length) return dstPng;
+                int ilen = (int)len;
+                string type = System.Text.Encoding.ASCII.GetString(dstPng, dpos + 4, 4);
+                if (type != "tEXt" && type != "zTXt" && type != "iTXt")
+                    outMs.Write(dstPng, dpos, 12 + ilen);
+                if (type == "IHDR" && !inserted)
+                {
+                    foreach (var c in rawChunks) WritePngChunk(outMs, c.Type, c.Data);
+                    inserted = true;
+                }
+                dpos += 12 + ilen;
+                if (type == "IEND") break;
+            }
+            return inserted ? outMs.ToArray() : dstPng;
+        }
+        catch { return dstPng; }
+    }
+
     private static Dictionary<string, object> CopyImageToClipboard(ImageRecord record)
     {
         if (record == null || !File.Exists(record.path))
             return new() { { "error", "未找到该图片文件，请刷新后重试" } };
         try
         {
-            byte[] png = ConvertImageToPng(ReadAllBytesShared(record.path));
+            byte[] png = PrepareClipboardPngBytes(ReadAllBytesShared(record.path));
             return CopyPngToClipboard(ClipboardFileFor(record), png);
         }
         catch (Exception ex) { return ClipboardError(ex); }

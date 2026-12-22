@@ -1539,12 +1539,14 @@ internal static partial class Program
     private static IntPtr PrepareUpsertFilePayloadLocked(IntPtr db)
     {
         return SqliteNative.PrepareOrThrow(db, @"
-            INSERT INTO file_payload(file_id, prompt, prompt_lower, neg_start)
-            VALUES (?1, ?2, ?3, ?4)
+            INSERT INTO file_payload(file_id, prompt, prompt_lower, neg_start, prompt_key, prompt_key_ver)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
             ON CONFLICT(file_id) DO UPDATE SET
                 prompt = excluded.prompt,
                 prompt_lower = excluded.prompt_lower,
-                neg_start = excluded.neg_start;
+                neg_start = excluded.neg_start,
+                prompt_key = excluded.prompt_key,
+                prompt_key_ver = excluded.prompt_key_ver;
         ");
     }
 
@@ -1614,12 +1616,15 @@ internal static partial class Program
 
         string pr = prompt ?? "";
         string prLow = BuildSearchLower(pr, out int negStart);
+        ulong pkey = src == "none" ? 1UL : PromptKeyOf(prLow, negStart);
         SqliteNative.Reset(payloadStmt);
         SqliteNative.ClearBindings(payloadStmt);
         SqliteNative.BindInt64(payloadStmt, 1, fileId);
         SqliteNative.BindText(payloadStmt, 2, pr);
         SqliteNative.BindText(payloadStmt, 3, prLow);
         SqliteNative.BindInt(payloadStmt, 4, negStart);
+        SqliteNative.BindInt64(payloadStmt, 5, unchecked((long)pkey));
+        SqliteNative.BindInt(payloadStmt, 6, PromptKeyVer);
         SqliteNative.StepDoneOrThrow(db, payloadStmt);
 
         if (identityChanged)
@@ -2707,37 +2712,6 @@ internal static partial class Program
             finally { SqliteNative.Finalize(stmt); }
         }
         return smallest;
-    }
-
-    private static void SqliteForEachGlobalCandidate(Action<long, string, long, long, string, string, int, ulong, ulong> visitor)
-    {
-        lock (_cacheFileLock)
-        {
-            IntPtr db = EnsureCacheDbOpenedLocked();
-            IntPtr stmt = SqliteNative.PrepareOrThrow(db, $@"
-                SELECT f.file_id, f.path, f.mtime, f.size, f.source, f.qq_media_key,
-                       COALESCE(fa.sim_state, -1), COALESCE(fa.sim_p, 0), COALESCE(fa.sim_d, 0)
-                FROM file f
-                LEFT JOIN file_analysis fa ON fa.file_id = f.file_id AND fa.mtime = f.mtime AND fa.size = f.size
-                WHERE {ActiveTrashExcludeFileSql("f")};");
-            try
-            {
-                while (SqliteNative.Step(stmt) == SqliteNative.Row)
-                {
-                    visitor(
-                        SqliteNative.ColumnInt64(stmt, 0),
-                        SqliteNative.ColText(stmt, 1),
-                        SqliteNative.ColumnInt64(stmt, 2),
-                        SqliteNative.ColumnInt64(stmt, 3),
-                        SqliteNative.ColText(stmt, 4),
-                        SqliteNative.ColText(stmt, 5),
-                        SqliteNative.ColumnInt(stmt, 6),
-                        unchecked((ulong)SqliteNative.ColumnInt64(stmt, 7)),
-                        unchecked((ulong)SqliteNative.ColumnInt64(stmt, 8)));
-                }
-            }
-            finally { SqliteNative.Finalize(stmt); }
-        }
     }
 
     private static void SqlitePlanPurge(

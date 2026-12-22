@@ -192,6 +192,7 @@ namespace TiefseeFilterApp
             {
                 LogInfo("切回 10 分钟内看过的图库，直接显示 " + restore.Records.Count + " 张，后台核对文件夹：" + folder);
                 ScheduleSimIndex(15000);
+                ScheduleSameView(0);
                 ScheduleAnimIndex(3000); ScheduleMetaRecheck(8000);
                 SchedulePrmIndex(6000);
 #if MACOS
@@ -1208,6 +1209,7 @@ namespace TiefseeFilterApp
                 UpdateImageWatchers(roots, recursive, _config.auto_watch_images);
                 ScheduleAnimIndex(500);
                 ScheduleTomatoScan(1000);
+                ScheduleSameView(0);
                 ReconcileRootsMac(scanSnap, folder, roots, accounts, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly, false, firstQueryableMs, snapshotReprojected ? 1 : 0);
             }
             catch (Exception ex)
@@ -1808,6 +1810,8 @@ namespace TiefseeFilterApp
                 ScheduleTomatoScan(isInitialScan ? 1000 : 500);
                 ScheduleMetaRecheck(8000);
                 SchedulePrmIndex(isInitialScan ? 8000 : 3000);
+                if (toParseCount > 0 || deletedCount > 0) _simGlobalDirty = _simGlobalMust = true;
+                ScheduleSameView(0);
                 ScheduleSimIndex(15000);
             }
             catch (Exception ex)
@@ -2002,6 +2006,7 @@ namespace TiefseeFilterApp
                     folder, totalFiles, totalFiles - toParse.Count, toParse.Count, deduped, finalList.Count, secs, enumMs, liveMb, lap.ToString().Trim()));
                 ScheduleAnimIndex(5000);  // 动图识别只读文件头，5 秒后就开始
                 SchedulePrmIndex(8000);   // 过滤图要用的参数（尺寸 / 步数 / 种子 / 软件……）
+                ScheduleSameView(0);
                 ScheduleSimIndex(15000); // 普通索引建好了：15 秒后再在后台静默算相似图指纹，不跟刚打开的页面抢资源
             }
             catch (Exception ex)
