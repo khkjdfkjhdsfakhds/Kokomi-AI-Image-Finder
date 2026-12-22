@@ -29,22 +29,24 @@ namespace TiefseeFilterApp
                 {
                     var c = _listener.AcceptTcpClientAsync(_shutdownCts.Token).GetAwaiter().GetResult();
                     NativeMethods.DisableHandleInheritance(c.Client);
-                    ThreadPool.QueueUserWorkItem(delegate { HandleClient(c); });
+                    ThreadPool.QueueUserWorkItem(delegate { HandleClient(c, false); });
                 }
                 catch { if (!_running) break; }
             }
 #else
-            while (_running) { try { var c = _listener.AcceptTcpClient(); NativeMethods.DisableHandleInheritance(c.Client); ThreadPool.QueueUserWorkItem(delegate { HandleClient(c); }); } catch { if (!_running) break; } }
+            while (_running) { try { var c = _listener.AcceptTcpClient(); NativeMethods.DisableHandleInheritance(c.Client); ThreadPool.QueueUserWorkItem(delegate { HandleClient(c, false); }); } catch { if (!_running) break; } }
 #endif
         }
 
-        private static void HandleClient(TcpClient client)
+        private static void HandleClient(TcpClient client, bool lan)
         {
             using (client)
             {
                 try
                 {
                     client.ReceiveTimeout = 10000; client.SendTimeout = 60000;
+                    string remoteIp = "";
+                    try { var rep = client.Client.RemoteEndPoint as IPEndPoint; if (rep != null && rep.Address != null) remoteIp = rep.Address.ToString(); } catch { }
                     using (var ns = client.GetStream())
                     {
                         byte[] buf = new byte[8192];
@@ -71,6 +73,8 @@ namespace TiefseeFilterApp
                             int colon = lines[i].IndexOf(':');
                             if (colon > 0) headers[lines[i].Substring(0, colon).Trim()] = lines[i].Substring(colon + 1).Trim();
                         }
+                        // 由服务端套接字真实对端地址覆盖，绝不信任客户端伪造头
+                        headers["X-Kokomi-Remote-Ip"] = remoteIp;
                         int contentLength = 0;
                         string contentLenHeader = GetHeader(headers, "Content-Length");
 
@@ -79,11 +83,20 @@ namespace TiefseeFilterApp
                         if (qIdx >= 0) { path = rawUrl.Substring(0, qIdx); query = rawUrl.Substring(qIdx + 1); }
                         _activeHttpMethod = method;
                         _activeHttpPath = path;
+                        _activeRequestIsLan = lan;
+                        _activeLanCookie = lan ? GetHeader(headers, "Cookie") : null;
+                        _activeLanDeviceId = null;
+                        _activeHttpStatusOverride = 0;
                         try
                         {
                             // 先做安全检查再读请求体（审查 H4）
-                            string reject = CheckRequestAllowed(method, path, headers);
+                            bool lanAuthed = false;
+                            string lanDevId = "";
+                            string reject = lan
+                                ? CheckLanRequest(method, path, headers, out lanAuthed, out lanDevId)
+                                : CheckRequestAllowed(method, path, headers);
                             if (reject != null) { SendStatus(ns, 403, reject); return; }
+                            if (lan) _activeLanDeviceId = lanDevId;
 
                             if (contentLenHeader.Length > 0 && (!int.TryParse(contentLenHeader, out contentLength) || contentLength < 0))
                             {
@@ -92,8 +105,9 @@ namespace TiefseeFilterApp
                             }
 
                             string bodyStr = "";
-                            bool isDropUpload = method == "POST" && path == "/api/inspect_drop"; // 拖进网页的图片：请求体是图片本身（DropInspect.cs）
-                            if (contentLength >= (isDropUpload ? MaxDropBytes : 10 * 1024 * 1024)) { SendStatus(ns, 413, isDropUpload ? "图片太大（最大 200MB）" : "请求体过大"); return; }
+                            bool isDropUpload = !lan && method == "POST" && path == "/api/inspect_drop"; // 拖进网页的图片：请求体是图片本身（DropInspect.cs）
+                            int maxBodyBytes = lan ? (1024 * 1024) : (isDropUpload ? MaxDropBytes : 10 * 1024 * 1024);
+                            if (contentLength >= maxBodyBytes) { SendStatus(ns, 413, isDropUpload ? "图片太大（最大 200MB）" : "请求体过大"); return; }
                             if (contentLength > 0)
                             {
                                 byte[] bodyBytes = new byte[contentLength];
@@ -118,19 +132,27 @@ namespace TiefseeFilterApp
                             }
                             if (isDropUpload) { _activeHttpPath = null; SendJson(ns, new Dictionary<string, object> { { "error", "没有收到图片内容" } }); return; }
 
-                            try { RouteRequest(ns, method, path, query, bodyStr); }
+                            try
+                            {
+                                if (lan) RouteLanRequest(ns, method, path, query, bodyStr, headers, lanAuthed);
+                                else RouteRequest(ns, method, path, query, bodyStr);
+                            }
                             catch (Exception ex)
                             {
                                 if (IsClientDisconnect(ex)) throw;
                                 // 业务代码出错：记日志并回一个错误，而不是让浏览器一直等（审查 H1）
                                 LogError("处理请求出错 " + method + " " + path, ex);
-                                try { SendBytes(ns, 500, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(NewJson().Serialize(new Dictionary<string, object> { { "error", "程序内部出错：" + ex.Message } })), "Cache-Control: no-store\r\n"); } catch { }
+                                try { SendBytes(ns, 500, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(NewJson().Serialize(new Dictionary<string, object> { { "error", "程序内部出错：" + ex.Message } })), lan ? LanSecurityHeaders : "Cache-Control: no-store\r\n", false); } catch { }
                             }
                         }
                         finally
                         {
                             _activeHttpMethod = null;
                             _activeHttpPath = null;
+                            _activeRequestIsLan = false;
+                            _activeLanCookie = null;
+                            _activeLanDeviceId = null;
+                            _activeHttpStatusOverride = 0;
                         }
                     }
                 }
@@ -146,6 +168,14 @@ namespace TiefseeFilterApp
         private static string _activeHttpMethod;
         [ThreadStatic]
         private static string _activeHttpPath;
+        [ThreadStatic]
+        private static bool _activeRequestIsLan;
+        [ThreadStatic]
+        private static string _activeLanCookie;
+        [ThreadStatic]
+        private static string _activeLanDeviceId;
+        [ThreadStatic]
+        private static int _activeHttpStatusOverride;
 
         private static void RecordVerificationRoute(string method, string path, int statusCode)
         {
@@ -214,6 +244,10 @@ namespace TiefseeFilterApp
             {
                 // 禁止被其它网页嵌入（点击劫持，审查 H4）
                 if (path == "/") { SendBytes(ns, 200, "text/html; charset=utf-8", GetIndexHtmlBytes(), "Cache-Control: no-store, no-cache\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\n"); return; }
+                if (path == "/m") { SendBytes(ns, 200, "text/html; charset=utf-8", GetMobileHtmlBytes(), "Cache-Control: no-store, no-cache\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\n"); return; }
+                if (path == "/api/m/info") { SendJson(ns, GetMobileInfo()); return; }
+                if (path == "/api/lan/status") { SendJson(ns, GetLanStatus()); return; }
+                if (path == "/api/lan/ask_wait") { SendJson(ns, LanAskWait(ParseQueryInt(query, "seq", -1))); return; }
                 if (path == "/api/move_undo_info") { SendJson(ns, GetMoveUndoInfo()); return; }
                 if (path == "/api/autostart") { SendJson(ns, AutoStartStatus(null)); return; }
                 if (path == "/api/sync_health") { SendJson(ns, GetSyncHealth()); return; }
@@ -326,6 +360,9 @@ namespace TiefseeFilterApp
                         catch (Exception ex) { LogWarn("数同提示词的图失败：" + ex.Message); }
                     }
                     try { detail["tok"] = BuildTokenCounts(src, detail); } catch (Exception ex) { LogWarn("计算提示词 token 数失败：" + ex.Message); } // 列表接口不再带完整提示词（审查 P6），复制全文 / 原始文本从这里取
+#if MACOS
+                    if (_activeRequestIsLan) BindLanPromptDetailSnapshotMac(rec);
+#endif
                     SendJson(ns, detail);
                     return;
                 }
@@ -460,6 +497,10 @@ namespace TiefseeFilterApp
                     return;
                 }
                 if (path == "/api/autostart") { SendJson(ns, SetAutoStartAndStatus(GetBodyBool(body, "enabled", false))); return; }
+                if (path == "/api/m/switch") { SendJson(ns, SwitchLibraryFromMobile(body)); return; }
+                if (path == "/api/lan/config") { SendJson(ns, SetLanEnabled(GetBodyBool(body, "enabled", false))); return; }
+                if (path == "/api/lan/pairing") { SendJson(ns, NewLanPairing()); return; }
+                if (path == "/api/lan/remove") { SendJson(ns, RemoveLanDevice(GetBodyStr(body, "id", ""), GetBodyBool(body, "all", false))); return; }
                 if (path == "/api/update_check") { CheckUpdateNow(); SendJson(ns, GetUpdateStatus()); return; }
                 if (path == "/api/update_install") { SendJson(ns, StartUpdateInstall()); return; }
                 if (path == "/api/update_settings") { SendJson(ns, SaveUpdateSettings(body)); return; }
@@ -749,7 +790,15 @@ namespace TiefseeFilterApp
                     });
                     return;
                 }
-                if (path == "/api/query") { SendJson(ns, QueryRecords(ParseFilterSpec(body), GetBodyInt(body, "page", 1), GetBodyInt(body, "page_size", _config.page_size), GetBodyStr(body, "jump_date", "").Trim(), GetBodyInt(body, "jump_id", -1))); return; }
+                if (path == "/api/query")
+                {
+                    var qres = QueryRecords(ParseFilterSpec(body), GetBodyInt(body, "page", 1), GetBodyInt(body, "page_size", _config.page_size), GetBodyStr(body, "jump_date", "").Trim(), GetBodyInt(body, "jump_id", -1));
+#if MACOS
+                    if (_activeRequestIsLan) BindLanQueryResponseSnapshotsMac(qres);
+#endif
+                    SendJson(ns, qres);
+                    return;
+                }
                 if (path == "/api/open_tiefsee")
                 {
                     var rec = GetRecordById(GetBodyInt(body, "id", -1));
@@ -886,11 +935,17 @@ namespace TiefseeFilterApp
             if (dict.Contains("ok") && dict["ok"] is bool && !(bool)dict["ok"]) return true;
             return false;
         }
-        private static void SendJson(NetworkStream ns, object obj) { SendBytes(ns, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(NewJson().Serialize(obj)), "Cache-Control: no-store\r\n", !IsErrorJsonPayload(obj)); }
-        private static void SendStatus(NetworkStream ns, int code, string msg) { SendBytes(ns, code, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes(msg), null, false); }
+        private static void SendJson(NetworkStream ns, object obj)
+        {
+            int status = _activeHttpStatusOverride != 0 ? _activeHttpStatusOverride : 200;
+            _activeHttpStatusOverride = 0;
+            string extra = _activeRequestIsLan ? LanSecurityHeaders : "Cache-Control: no-store\r\n";
+            SendBytes(ns, status, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(NewJson().Serialize(obj)), extra, status >= 200 && status < 400 && !IsErrorJsonPayload(obj));
+        }
+        private static void SendStatus(NetworkStream ns, int code, string msg) { SendBytes(ns, code, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes(msg), _activeRequestIsLan ? LanSecurityHeaders : null, false); }
         private static void SendBytes(NetworkStream ns, int code, string contentType, byte[] data, string extraHeaders, bool recordVerification = true)
         {
-            string reason = code == 200 ? "OK" : (code == 400 ? "Bad Request" : (code == 403 ? "Forbidden" : (code == 404 ? "Not Found" : (code == 409 ? "Conflict" : "Error"))));
+            string reason = code == 200 ? "OK" : (code == 302 ? "Found" : (code == 400 ? "Bad Request" : (code == 401 ? "Unauthorized" : (code == 403 ? "Forbidden" : (code == 404 ? "Not Found" : (code == 409 ? "Conflict" : (code == 413 ? "Payload Too Large" : (code == 500 ? "Internal Server Error" : "Error"))))))));
             string header = "HTTP/1.1 " + code + " " + reason + "\r\n" + "Content-Type: " + contentType + "\r\nContent-Length: " + data.Length + "\r\nConnection: close\r\n" + (extraHeaders ?? "") + "\r\n";
             byte[] hBytes = Encoding.ASCII.GetBytes(header);
             ns.Write(hBytes, 0, hBytes.Length);

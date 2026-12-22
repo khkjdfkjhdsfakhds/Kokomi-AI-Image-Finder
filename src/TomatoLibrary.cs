@@ -609,6 +609,8 @@ namespace TiefseeFilterApp
                 if (ratio < bratio - 0.02) { best = outPx; bw = w; bh = h; bdir = dir; balpha = alpha; bratio = ratio; bdetail = detail; bc = c; }
             }
             if (best == null) return new Dictionary<string, object> { { "error", "读不出这张图的像素" } };
+            string revErr;
+            if (!CheckLanMutationAuthorizedBeforeCommit(out revErr)) return LanRevokedError(revErr);
             string key = TomatoKey(r);
             FinishTomato(r, key, best, bw, bh, balpha, new TomatoSrc { Dir = bdir, File = bc.Own ? "" : bc.File });
             LogInfo("手动解混淆：" + r.name + "（" + bdetail + (bc.Own ? "" : "；用另一份「" + Path.GetFileName(bc.File) + "」") + "，平滑度 " + bratio.ToString("0.00") + "）");
@@ -716,6 +718,8 @@ namespace TiefseeFilterApp
         {
             if (r == null || r.origin_tag == "drop") return new Dictionary<string, object> { { "error", "记录不存在，请刷新后重试" } };
             if (isTomato) return ForceLibraryTomato(r);
+            string revErr;
+            if (!CheckLanMutationAuthorizedBeforeCommit(out revErr)) return LanRevokedError(revErr);
             ForgetTomatoPng(TomatoKey(r));
 #if MACOS
             RecordTomatoResultMac(r, false, null);

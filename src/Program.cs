@@ -62,7 +62,18 @@ namespace TiefseeFilterApp
         private const int CheckpointInterval = 500;
         private const string ViewDirName = ".tiefsee_filter_view";
 
-        private static readonly string RunId = Guid.NewGuid().ToString("N").Substring(0, 8);
+        private static readonly string InstanceRunId = Guid.NewGuid().ToString("N").Substring(0, 8);
+        private static volatile string _activeRunId = InstanceRunId;
+        private static string RunId { get { return _activeRunId; } }
+
+        private static string RotateRunId()
+        {
+            string next;
+            do { next = Guid.NewGuid().ToString("N").Substring(0, 8); }
+            while (string.Equals(next, _activeRunId, StringComparison.Ordinal));
+            _activeRunId = next;
+            return next;
+        }
         private static readonly string AppDir = Path.GetDirectoryName(Process.GetCurrentProcess().MainModule.FileName);
 #if !MACOS
         private static string DataDir { get { return AppDir; } }
@@ -188,6 +199,7 @@ namespace TiefseeFilterApp
                 _uiForm.Hide();
                 InitTray(url);
                 ThreadPool.QueueUserWorkItem(delegate { AcceptLoop(); });
+                StartLanAccessIfEnabled(); // 手机访问（LanAccess.cs，默认关）
                 _bgTimer = new System.Threading.Timer(BackgroundTick, null, 3000, 4000);
                 StartThumbCacheStatsScan();
                 if (_openBrowserOnStart) OpenBrowser(url);
@@ -282,6 +294,8 @@ namespace TiefseeFilterApp
                 else if (a.Equals("--autostart", StringComparison.OrdinalIgnoreCase)) { _startedByAutoStart = true; _openBrowserOnStart = false; }
                 else if (a.Equals("--dev", StringComparison.OrdinalIgnoreCase)) _devMode = true;
                 else if (a.Equals("--update-no-github", StringComparison.OrdinalIgnoreCase)) _updNoGithubForTest = true;   // 测试检查更新的 Gitee 备用
+                else if (a.Equals("--lan-loopback", StringComparison.OrdinalIgnoreCase)) _lanLoopbackForTest = true;        // 测试手机访问：只监听 127.0.0.1
+                else if (a.StartsWith("--lan-port=", StringComparison.OrdinalIgnoreCase) && int.TryParse(a.Substring(11), out p) && (p == 0 || (p >= 1024 && p <= 65535))) _lanPortOverride = p;
                 else if (a.StartsWith("--trash-seconds=", StringComparison.OrdinalIgnoreCase) && int.TryParse(a.Substring(16), out p) && p > 0) _trashSecondsOverride = p;
                 else if (a.StartsWith("--warm-seconds=", StringComparison.OrdinalIgnoreCase) && int.TryParse(a.Substring(15), out p) && p > 0) _warmKeepSecondsOverride = p;
             }
@@ -483,6 +497,7 @@ namespace TiefseeFilterApp
             try { _shutdownCts.Cancel(); } catch { }
 #endif
             try { if (_listener != null) _listener.Stop(); } catch { }
+            StopLanListener();
             // 等正在写数据文件的线程写完再退出（审查 D2）；写入本身已是原子替换，这里只是尽量不在写到一半时退出。
             // 每把锁最多等 2 秒（部署脚本 / 安装包会在 6~8 秒后强制结束）。QCE 同步锁可能被长时间解析占用，不等它。
             WaitForLock(_cacheFileLock, 2500, "缓存");
@@ -558,6 +573,7 @@ namespace TiefseeFilterApp
 
             if (_config.fav_qqs == null) _config.fav_qqs = new List<QqFavorite>();
             if (_config.ph_exceptions == null) _config.ph_exceptions = new List<string>();
+            if (_config.lan_devices == null) _config.lan_devices = new List<LanDevice>();
             AddNewDefaultPhRules(); // 自己改过过滤规则的人：补上新版本增加的默认规则（只补一次）
             if (_config.last_roots == null) _config.last_roots = new List<string>();
             if (_config.last_account_ids == null) _config.last_account_ids = new List<string>();

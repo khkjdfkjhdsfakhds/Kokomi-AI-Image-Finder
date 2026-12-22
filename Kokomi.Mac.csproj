@@ -21,6 +21,7 @@
     <Compile Include="src/*.cs" Exclude="src/NativeMethods.cs;src/PortGuard.cs;src/FolderPicker.cs;src/Dialogs.cs;src/ThumbWic.cs;src/ToolFinder.cs" />
     <Compile Include="platform/macos/*.cs" />
     <EmbeddedResource Include="web/index.html" LogicalName="TiefseeFilterApp.web.index.html" />
+    <EmbeddedResource Include="web/mobile.html" LogicalName="TiefseeFilterApp.web.mobile.html" />
     <EmbeddedResource Include="assets/app.ico" LogicalName="TiefseeFilterApp.app.ico" />
     <EmbeddedResource Include="assets/tokenizer/clip_merges.txt.gz" LogicalName="TiefseeFilterApp.tok.clip_merges.gz" />
     <EmbeddedResource Include="assets/tokenizer/t5_vocab.txt.gz" LogicalName="TiefseeFilterApp.tok.t5_vocab.gz" />

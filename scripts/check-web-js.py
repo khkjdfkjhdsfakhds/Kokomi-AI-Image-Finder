@@ -29,14 +29,18 @@ class InlineScripts(HTMLParser):
             self.active = False
 
 
-page = Path(__file__).resolve().parents[1] / "web/index.html"
-parser = InlineScripts()
-parser.feed(page.read_text(encoding="utf-8-sig"))
-if not parser.blocks:
-    raise SystemExit("No inline JavaScript found in web/index.html")
+root = Path(__file__).resolve().parents[1]
+pages = [root / "web/index.html", root / "web/mobile.html"]
+total_blocks = 0
 with tempfile.TemporaryDirectory(prefix="kokomi-js-") as temp:
-    for index, (extension, lines) in enumerate(parser.blocks, start=1):
-        script = Path(temp, str(index) + extension)
-        script.write_text("".join(lines), encoding="utf-8")
-        subprocess.run(["node", "--check", str(script)], check=True, timeout=15)
-print(f"PASS node --check ({len(parser.blocks)} inline JavaScript block(s))")
+    for page in pages:
+        parser = InlineScripts()
+        parser.feed(page.read_text(encoding="utf-8-sig"))
+        if not parser.blocks:
+            raise SystemExit(f"No inline JavaScript found in {page.relative_to(root)}")
+        for index, (extension, lines) in enumerate(parser.blocks, start=1):
+            script = Path(temp, f"{page.stem}_{index}{extension}")
+            script.write_text("".join(lines), encoding="utf-8")
+            subprocess.run(["node", "--check", str(script)], check=True, timeout=15)
+        total_blocks += len(parser.blocks)
+print(f"PASS node --check ({total_blocks} inline JavaScript block(s) across {len(pages)} page(s))")

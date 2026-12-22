@@ -99,6 +99,22 @@ namespace TiefseeFilterApp
         // 提示词中文翻译（2026-12-02，审查功能建议 15）：「英文标签 → 中文」词典文件的位置；运行时读取，不复制进程序目录
         // 图库收藏（v2.1）：QQ 号 / 图片文件夹，方便切换；首次打开的引导只在 last_folder 和收藏都为空时出现
         public List<FolderFav> folder_favs = new List<FolderFav>();
+        // 手机访问（LanAccess.cs）：lan_devices 只存配对凭据的 SHA-256，不存凭据本身。默认关。
+        public bool lan_enabled = false;
+        public int lan_port = 18800;
+        public List<LanDevice> lan_devices = new List<LanDevice>();
+        // 这台电脑的固定编号（第一次用手机访问时生成）：电脑换了 IP 地址时，App 靠它在局域网里认出同一台电脑、自动连上新地址
+        public string lan_pc_id = "";
+    }
+
+    /// <summary>配对过的手机（LanAccess.cs）。hash = 手机浏览器里保存的凭据的 SHA-256（十六进制小写）。</summary>
+    public class LanDevice
+    {
+        public string id = "";
+        public string hash = "";
+        public string name = "";
+        public long created;   // Unix 毫秒
+        public long last;      // 上次用的时间（Unix 毫秒，最多 10 分钟记一次）
     }
 
     /// <summary>前端筛选条件（/api/query、连续翻页、批量导出共用）。</summary>

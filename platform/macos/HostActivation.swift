@@ -6,18 +6,23 @@ import Foundation
 /// The disk identity keeps symlink and case aliases in the same instance.
 @MainActor
 final class HostActivation {
-    private let reopen: () -> Void
+    enum Action {
+        case reopen
+        case pairAsk
+    }
+
+    private let onAction: (Action) -> Void
     private var port: CFMessagePort?
 
-    private init(reopen: @escaping () -> Void) {
-        self.reopen = reopen
+    private init(onAction: @escaping (Action) -> Void) {
+        self.onAction = onAction
     }
 
     deinit {
         if let port { CFMessagePortInvalidate(port) }
     }
 
-    static func claim(directory: URL, reopen: @escaping () -> Void) throws -> HostActivation? {
+    static func claim(directory: URL, onAction: @escaping (Action) -> Void) throws -> HostActivation? {
         let attributes = try FileManager.default.attributesOfItem(atPath: directory.path)
         guard attributes[.type] as? FileAttributeType == .typeDirectory,
               let device = attributes[.systemNumber] as? NSNumber,
@@ -25,13 +30,19 @@ final class HostActivation {
             throw CocoaError(.fileReadUnknown)
         }
         let name = "io.kokomi.host.\(getuid()).\(device).\(inode)" as CFString
-        let instance = HostActivation(reopen: reopen)
+        let instance = HostActivation(onAction: onAction)
         var context = CFMessagePortContext(version: 0, info: Unmanaged.passUnretained(instance).toOpaque(),
                                            retain: nil, release: nil, copyDescription: nil)
         if let local = CFMessagePortCreateLocal(nil, name, { _, message, _, info in
-            if message == 1, let info {
-                MainActor.assumeIsolated {
-                    Unmanaged<HostActivation>.fromOpaque(info).takeUnretainedValue().reopen()
+            if let info {
+                if message == 1 {
+                    MainActor.assumeIsolated {
+                        Unmanaged<HostActivation>.fromOpaque(info).takeUnretainedValue().onAction(.reopen)
+                    }
+                } else if message == 2 {
+                    MainActor.assumeIsolated {
+                        Unmanaged<HostActivation>.fromOpaque(info).takeUnretainedValue().onAction(.pairAsk)
+                    }
                 }
             }
             return nil

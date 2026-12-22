@@ -60,6 +60,7 @@ internal static partial class Program
                 string url = "http://127.0.0.1:" + Port;
                 LogInfo($"启动 {AppVersionText} 进程={Environment.ProcessId} 端口={Port} 数据目录={DataDir}");
                 ThreadPool.QueueUserWorkItem(_ => AcceptLoop());
+                StartLanAccessIfEnabled();
                 _bgTimer = new Timer(BackgroundTick, null, 3000, 4000);
                 StartThumbCacheStatsScan();
                 StartUpdateChecker();
@@ -72,6 +73,7 @@ internal static partial class Program
             }
             finally
             {
+                StopLanListener();
                 _listener?.Stop();
                 File.Delete(InstancePath);
             }
@@ -107,7 +109,7 @@ internal static partial class Program
 
     private static Dictionary<string, object> MacHealth() => new()
     {
-        { "app", "Kokomi-AI-Image-Finder" }, { "run_id", RunId },
+        { "app", "Kokomi-AI-Image-Finder" }, { "run_id", InstanceRunId },
         { "pid", Environment.ProcessId }, { "port", Port }
     };
 

@@ -28,6 +28,7 @@ final class MenuBarHost: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var transfers: WebTransfers?
     private weak var gridDrag: GridFileDrag?
     private var openOnReady = true
+    private var pendingPairAsk = false
     private var terminationPending = false
     private let background = ProcessInfo.processInfo.environment["KOKOMI_DESKTOP_BACKGROUND"] == "1"
 #if KOKOMI_HOST_TESTING
@@ -49,7 +50,12 @@ final class MenuBarHost: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let folder: URL
         do {
             folder = try prepareDataFolder(requestedFolder)
-            activation = try HostActivation.claim(directory: folder) { [weak self] in self?.showWindow() }
+            activation = try HostActivation.claim(directory: folder) { [weak self] action in
+                switch action {
+                case .reopen: self?.showWindow()
+                case .pairAsk: self?.showPairAskWindow()
+                }
+            }
             guard activation != nil else { NSApp.terminate(nil); return }
         } catch {
             stopWithAlert("无法打开数据目录", detail: "请检查目录和权限，或等待现有的检索器退出后重试。")
@@ -232,7 +238,11 @@ final class MenuBarHost: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 window.setFrame(window.constrainFrameRect(frame, to: screen), display: false)
             }
         }
-        if let webURL { page.load(URLRequest(url: webURL)) }
+        if let webURL {
+            let initialURL = pendingPairAsk ? pairAskURL(from: webURL) : webURL
+            pendingPairAsk = false
+            page.load(URLRequest(url: initialURL))
+        }
         webView = page
 #if KOKOMI_HOST_TESTING
         testDriver?.window = window
@@ -244,6 +254,40 @@ final class MenuBarHost: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func saveWindowFrame() {
         guard let window, let frameFile, !window.styleMask.contains(.fullScreen) else { return }
         try? NSStringFromRect(window.frame).write(to: frameFile, atomically: true, encoding: .utf8)
+    }
+
+    private func pairAskURL(from base: URL) -> URL {
+        var comps = URLComponents(url: base, resolvingAgainstBaseURL: false)
+        comps?.path = "/"
+        comps?.queryItems = [URLQueryItem(name: "lan", value: "ask")]
+        return comps?.url ?? base
+    }
+
+    @objc private func showPairAskWindow() {
+        guard !terminationPending else { return }
+#if KOKOMI_HOST_TESTING
+        testDriver?.recordPairAskActivation()
+#endif
+        let wasCold = (window == nil)
+        if wasCold {
+            pendingPairAsk = true
+        }
+        showWindow()
+        guard !wasCold else { return }
+        if let webView {
+            if let base = webURL {
+                let curPath = webView.url?.path ?? ""
+                if webView.url == nil || (curPath != "/" && !curPath.isEmpty) {
+                    webView.load(URLRequest(url: pairAskURL(from: base)))
+                } else {
+                    webView.evaluateJavaScript(
+                        "if (typeof window.openPairAskIfRecent === 'function') { window.openPairAskIfRecent(); } else { window.dispatchEvent(new CustomEvent('kokomi:pair-ask')); }",
+                        completionHandler: nil)
+                }
+            } else {
+                pendingPairAsk = true
+            }
+        }
     }
 
     @objc private func showWindow() {
@@ -280,7 +324,11 @@ final class MenuBarHost: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             autoStartItem?.isEnabled = true
             refreshAutoStartState()
             statusItem?.button?.toolTip = "扣扣米原图检索器 · 运行中"
-            webView?.load(URLRequest(url: url))
+            if let webView {
+                let targetURL = pendingPairAsk ? pairAskURL(from: url) : url
+                pendingPairAsk = false
+                webView.load(URLRequest(url: targetURL))
+            }
             return
         }
     }

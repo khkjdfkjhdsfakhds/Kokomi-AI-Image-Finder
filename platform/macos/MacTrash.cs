@@ -2223,11 +2223,21 @@ internal static partial class Program
 
     private static Dictionary<string, object> MoveToTrashMac(Dictionary<string, object> body)
     {
+        string reqRunId = GetBodyStr(body, "run_id", "");
+        if (_activeRequestIsLan && !string.Equals(reqRunId, RunId, StringComparison.Ordinal))
+            return LanDeleteConflictError("图片列表会话（run_id）已过期或文件已变化，请刷新列表后重新确认删除。");
         string err = TrashPrecheckMac(body, out bool blocked);
         if (err != null) return blocked ? TrashBlockedError() : TrashError(err);
 
         var rawIds = GetBodyIntList(body, "ids").Distinct().ToList();
         if (rawIds.Count == 0) return TrashError("请先选择要删除的图片。");
+
+        Dictionary<int, List<LanDeleteMemberSnap>> lanExpectedSnapshots = null;
+        if (_activeRequestIsLan)
+        {
+            if (!TryValidateLanDeleteBindingsMac(reqRunId, rawIds, out lanExpectedSnapshots, out string snapErr))
+                return LanDeleteConflictError(snapErr);
+        }
 
         lock (_moveLock)
         {
@@ -2245,7 +2255,14 @@ internal static partial class Program
                 {
                     var rec = GetRecordById(id);
                     if (rec == null || rec.origin_tag == "drop" || string.IsNullOrEmpty(rec.path) || IsRecordTrashedMac(rec))
+                    {
+                        if (_activeRequestIsLan)
+                        {
+                            MarkLanDeleteConflictAndRotateMac(id);
+                            return LanDeleteConflictError("选中的图片状态已变化或不在当前列表，请刷新后重新确认删除。");
+                        }
                         continue;
+                    }
                     EnsureRecordPayloadLoadedMac(rec);
                     List<(long FileId, string Path)> rawMembers;
                     bool isGroup;
@@ -2254,7 +2271,15 @@ internal static partial class Program
                         IntPtr db = EnsureCacheDbOpenedLocked();
                         rawMembers = CollectLogicalMembersForRecordLocked(db, rec, curLibKey, curRoots, dedupe, out isGroup);
                     }
-                    if (rawMembers.Count == 0) continue;
+                    if (rawMembers.Count == 0)
+                    {
+                        if (_activeRequestIsLan)
+                        {
+                            MarkLanDeleteConflictAndRotateMac(id);
+                            return LanDeleteConflictError("选中的图片成员已变化，请刷新后重新确认删除。");
+                        }
+                        continue;
+                    }
                     plans.Add((rec, isGroup, isGroup ? rec.md5 : "", rec.account ?? "", rawMembers));
                 }
             }
@@ -2265,7 +2290,9 @@ internal static partial class Program
             }
 
             if (plans.Count == 0)
-                return TrashError("选中的图片已经不在了，请重新选择。");
+                return _activeRequestIsLan
+                    ? LanDeleteConflictError("选中的图片已经不在了或已变化，请刷新后重新选择。")
+                    : TrashError("选中的图片已经不在了，请重新选择。");
 
             // Phase 2: Outside _cacheFileLock, open parent dirfd + fstatfs + openat(O_NOFOLLOW) + fstat for each member
             var candidates = new List<SoftDeleteCandidate>(plans.Count);
@@ -2280,9 +2307,11 @@ internal static partial class Program
                     QqMediaKey = plan.Md5 ?? "",
                     AccountId = plan.AccountId ?? ""
                 };
+                var perRecLive = _activeRequestIsLan
+                    ? new List<(long FileId, string Path, PosixVolumeIdentity Vol, PosixFileIdentity Id)>(plan.RawMembers.Count)
+                    : null;
                 foreach (var (fid, p) in plan.RawMembers)
                 {
-                    if (!seenGlobalMembers.Add(p)) continue;
                     if (!TryCapturePhysicalMember(p, out var vol, out var idInfo))
                     {
                         if (PosixFs.TryLStat(p, out var lst, out _) && lst.IsSymlink)
@@ -2290,9 +2319,26 @@ internal static partial class Program
                             sawRejectedSymlink = true;
                             LogWarn("拒绝将符号链接加入临时回收站自动清理：" + p);
                         }
+                        if (_activeRequestIsLan)
+                        {
+                            MarkLanDeleteConflictAndRotateMac(plan.Rec.id);
+                            return LanDeleteConflictError("磁盘上的图片已被替换、删除或改为符号链接，已中止删除，请刷新列表。");
+                        }
                         continue;
                     }
-                    cand.Members.Add((fid, p, vol, idInfo));
+                    perRecLive?.Add((fid, p, vol, idInfo));
+                    if (seenGlobalMembers.Add(p))
+                        cand.Members.Add((fid, p, vol, idInfo));
+                }
+                if (_activeRequestIsLan)
+                {
+                    if (lanExpectedSnapshots == null
+                        || !lanExpectedSnapshots.TryGetValue(plan.Rec.id, out var expectedSnaps)
+                        || !VerifyLanDeleteCandidateMatchesSnapshotMac(plan.Rec.id, perRecLive, expectedSnaps))
+                    {
+                        MarkLanDeleteConflictAndRotateMac(plan.Rec.id);
+                        return LanDeleteConflictError("磁盘上的图片物理身份（inode/mtime/size）与确认前不一致，已中止删除，请刷新列表。");
+                    }
                 }
                 if (cand.Members.Count > 0)
                     candidates.Add(cand);
@@ -2304,6 +2350,10 @@ internal static partial class Program
                     return TrashError("符号链接不允许加入临时回收站自动删除。");
                 return TrashError("选中的图片已经不在了，请重新选择。");
             }
+
+            // Pre-commit revocation check (with deterministic test hook when configured) before touching SQLite
+            if (!CheckLanMutationAuthorizedBeforeCommit(out string revErrBeforeTx))
+                return LanRevokedError(revErrBeforeTx);
 
             // Phase 3: Single atomic SQLite transaction committing trash_item + trash_file + cross-library hiding/re-election
             long now = NowUnixMs();
@@ -2321,6 +2371,8 @@ internal static partial class Program
                     bool committed = false;
                     try
                     {
+                        if (!CheckLanMutationAuthorizedBeforeCommit(out string revErrInTx, runTestHook: false))
+                            return LanRevokedError(revErrInTx);
                         var affectedFileIds = new HashSet<long>();
                         var affectedMd5s = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                         var dirtyDirs = new HashSet<string>(PathComparer);
@@ -2516,6 +2568,8 @@ internal static partial class Program
     // ---------- Restore: POST /api/trash/restore ----------
     private static Dictionary<string, object> RestoreTrashMac(Dictionary<string, object> body)
     {
+        if (_activeRequestIsLan && !string.Equals(GetBodyStr(body, "run_id", ""), RunId, StringComparison.Ordinal))
+            return LanDeleteConflictError("图片列表会话（run_id）已过期，请刷新后重试还原。");
         string err = TrashPrecheckMac(body, out bool blocked);
         if (err != null) return blocked ? TrashBlockedError() : TrashError(err);
 
@@ -2680,6 +2734,9 @@ internal static partial class Program
                 });
             }
 
+            if (!CheckLanMutationAuthorizedBeforeCommit(out string revErrBeforeRestore))
+                return LanRevokedError(revErrBeforeRestore);
+
             // Commit restore atomically in SQLite and reproject ALL affected Libraries
             try
             {
@@ -2690,6 +2747,8 @@ internal static partial class Program
                     bool committed = false;
                     try
                     {
+                        if (!CheckLanMutationAuthorizedBeforeCommit(out string revErrInRestore, runTestHook: false))
+                            return LanRevokedError(revErrInRestore);
                         using (var delTf = new SqliteStmtScope(db, "DELETE FROM trash_file WHERE trash_file_id = ?1;"))
                         {
                             foreach (long tfid in trashFileIdsToDelete)
@@ -2839,6 +2898,8 @@ internal static partial class Program
     // ---------- Manual Purge & Dismiss Mismatch: POST /api/trash/purge ----------
     private static Dictionary<string, object> PurgeTrashNowMac(Dictionary<string, object> body)
     {
+        if (_activeRequestIsLan && !string.Equals(GetBodyStr(body, "run_id", ""), RunId, StringComparison.Ordinal))
+            return LanDeleteConflictError("图片列表会话（run_id）已过期，请刷新后重试彻底删除。");
         string err = TrashPrecheckMac(body, out bool blocked);
         if (err != null) return blocked ? TrashBlockedError() : TrashError(err);
 
@@ -2852,10 +2913,15 @@ internal static partial class Program
             catch (Exception ex) { BlockTrashMac("读取待彻底删除记录失败：" + ex.Message); return TrashBlockedError(); }
             if (items.Count == 0) return TrashError("这些图已经不在回收站里了。");
 
+            if (!CheckLanMutationAuthorizedBeforeCommit(out string revErrPurge))
+                return LanRevokedError(revErrPurge);
+
             try
             {
                 PurgeItemsMac(items, dismissMismatch, "手动彻底删除",
-                    out int ok, out int kept, out int changed, out int files, out int offline, out int dismissed);
+                    out int ok, out int kept, out int changed, out int files, out int offline, out int dismissed, out string midRevErr);
+                if (!string.IsNullOrEmpty(midRevErr))
+                    return LanRevokedError(midRevErr);
                 return new Dictionary<string, object>
                 {
                     { "ok", true },
@@ -2879,13 +2945,21 @@ internal static partial class Program
     private static void PurgeItemsMac(
         List<MacTrashItemRow> items, bool dismissMismatch, string why,
         out int ok, out int kept, out int changed, out int files, out int offline, out int dismissed)
+        => PurgeItemsMac(items, dismissMismatch, why, out ok, out kept, out changed, out files, out offline, out dismissed, out _);
+
+    private static void PurgeItemsMac(
+        List<MacTrashItemRow> items, bool dismissMismatch, string why,
+        out int ok, out int kept, out int changed, out int files, out int offline, out int dismissed, out string revokedError)
     {
         ok = 0; kept = 0; changed = 0; files = 0; offline = 0; dismissed = 0;
+        revokedError = null;
         var names = new List<string>();
 
         foreach (var it in items)
         {
             if (_trashBlocked) break;
+            if (_activeRequestIsLan && !CheckLanMutationAuthorizedBeforeCommit(out revokedError, runTestHook: false))
+                break;
 
             // Optional user-initiated dismiss of terminal mismatch records (NEVER touches disk!)
             if (dismissMismatch && it.Files.All(f => f.State == "mismatch" || f.State == "purged"))

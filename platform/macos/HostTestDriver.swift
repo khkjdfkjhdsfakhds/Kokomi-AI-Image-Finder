@@ -59,6 +59,11 @@ final class HostTestDriver {
     weak var gridDrag: GridFileDrag?
     private var draggedFiles: [String] = []
     private var activeDrop: FixtureFileDrop?
+    private var pairAskCount = 0
+
+    func recordPairAskActivation() {
+        pairAskCount += 1
+    }
 
     func recordDrag(_ pasteboard: NSPasteboard) {
         let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
@@ -84,6 +89,9 @@ final class HostTestDriver {
                 "regular": NSApp.activationPolicy() == .regular,
                 "active": NSApp.isActive,
                 "visible": window?.isVisible ?? false,
+                "hasWindow": window != nil,
+                "hasWebView": webView != nil,
+                "pairAskCount": pairAskCount,
                 "resizable": window?.styleMask.contains(.resizable) ?? false,
                 "frame": [frame.origin.x, frame.origin.y, frame.width, frame.height],
                 "url": webView?.url?.absoluteString ?? "",

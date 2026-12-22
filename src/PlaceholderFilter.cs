@@ -396,10 +396,20 @@ namespace TiefseeFilterApp
                     list.Add(r);
                 }
                 if (list.Count > 100) return new Dictionary<string, object> { { "error", "规则太多（最多 100 条）" } };
+                string revErrRules;
+                if (!CheckLanMutationAuthorizedBeforeCommit(out revErrRules)) return LanRevokedError(revErrRules);
                 _config.ph_rules = list;
                 _config.ph_rules_ver = PhDefaultsVer;
             }
-            if (body.ContainsKey("filter_on")) _config.ph_filter = GetBodyBool(body, "filter_on", false);
+            if (body.ContainsKey("filter_on"))
+            {
+                if (!rulesChanged)
+                {
+                    string revErrSw;
+                    if (!CheckLanMutationAuthorizedBeforeCommit(out revErrSw)) return LanRevokedError(revErrSw);
+                }
+                _config.ph_filter = GetBodyBool(body, "filter_on", false);
+            }
             SaveConfig();
             if (rulesChanged) RebuildPhRules();
             else Interlocked.Increment(ref _phVer);
@@ -467,6 +477,8 @@ namespace TiefseeFilterApp
             var donor = PhExceptionDonorOf(rec);
             string key = PhKey(donor);
             string altKey = string.IsNullOrEmpty(donor.md5) ? AlternatePathPhKey(donor.path) : "";
+            string revErr;
+            if (!CheckLanMutationAuthorizedBeforeCommit(out revErr)) return LanRevokedError(revErr);
             var list = _config.ph_exceptions ?? new List<string>();
             list.RemoveAll(x => string.Equals(x, key, StringComparison.Ordinal) || (altKey.Length > 0 && string.Equals(x, altKey, StringComparison.Ordinal)));
             if (add) list.Add(key);

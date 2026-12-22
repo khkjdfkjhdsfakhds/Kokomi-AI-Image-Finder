@@ -173,7 +173,7 @@ def test(binary):
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=15,
                 )
             )
-            _, url, runtime = stack.enter_context(backend(binary, home, home / "state", env=env))
+            _, url, runtime = stack.enter_context(backend(binary, home, home / "state", env=env, args=("--lan-loopback", "--lan-port=0")))
             record = scan(url, a)["fixture.png"]
             item_id = record["id"]
             assert request(url, "/api/count", {"ids": [item_id]})["count"] == 1
@@ -239,6 +239,27 @@ def test(binary):
             ti = request(url, "/api/takoma_import", {"id": item_id})
             assert ti.get("ok") is True and ti.get("copied") is True and ti.get("focused") is True and ti.get("clipboard_intact") is True and "⌘V" in ti.get("hint", ""), ti
             print("PASS LaunchAgent autostart, Takoma focus/import, and macOS viewer env/store contracts")
+
+            # Exercise loopback LAN & mobile info/switch management contracts (with --lan-loopback --lan-port=0)
+            m_info = request(url, "/api/m/info")
+            assert m_info.get("app") == "pc" and isinstance(m_info.get("libraries"), list), m_info
+            m_sw = request(url, "/api/m/switch", {"path": str(b)})
+            assert m_sw.get("ok") is True, m_sw
+            m_sw_back = request(url, "/api/m/switch", {"path": str(a)})
+            assert m_sw_back.get("ok") is True, m_sw_back
+            lan_st = request(url, "/api/lan/status")
+            assert lan_st.get("enabled") is False and lan_st.get("listening") is False, lan_st
+            lan_wait = request(url, "/api/lan/ask_wait?seq=-1")
+            assert lan_wait.get("ask_seq") == 0, lan_wait
+            lan_on = request(url, "/api/lan/config", {"enabled": True})
+            assert lan_on.get("enabled") is True and lan_on.get("listening") is True and len(lan_on.get("code", "")) == 6, lan_on
+            lan_pair = request(url, "/api/lan/pairing", {})
+            assert len(lan_pair.get("code", "")) == 6, lan_pair
+            lan_rem = request(url, "/api/lan/remove", {"all": True})
+            assert lan_rem.get("devices") == [], lan_rem
+            lan_off = request(url, "/api/lan/config", {"enabled": False})
+            assert lan_off.get("enabled") is False and lan_off.get("listening") is False, lan_off
+            print("PASS loopback LAN management and mobile info/switch contracts")
 
             exports = home / "exports"
             exports.mkdir()

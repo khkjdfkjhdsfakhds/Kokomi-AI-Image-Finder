@@ -181,6 +181,8 @@ namespace TiefseeFilterApp
             {
                 var dict = EnsureStarsLoadedLocked();
                 if (dict == null) return new Dictionary<string, object> { { "error", "星标文件暂时读不了（可能被其它程序占用），这次没有保存，请稍后再试。" } };
+                string revErr;
+                if (!CheckLanMutationAuthorizedBeforeCommit(out revErr)) return LanRevokedError(revErr);
                 long now = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
                 var undo = new Dictionary<string, long>();
                 var added = new List<string>();
