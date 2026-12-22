@@ -534,7 +534,14 @@ internal static partial class Program
         ScanStartSnapshot snap,
         out int resultCount, out int totalFiles, out int dedupedCount)
     {
-        resultCount = 0; totalFiles = 0; dedupedCount = 0;
+        return SqliteTryLoadLibrarySnapshotMac(snap, out resultCount, out totalFiles, out dedupedCount, out _);
+    }
+
+    private static bool SqliteTryLoadLibrarySnapshotMac(
+        ScanStartSnapshot snap,
+        out int resultCount, out int totalFiles, out int dedupedCount, out bool rebuiltProjection)
+    {
+        resultCount = 0; totalFiles = 0; dedupedCount = 0; rebuiltProjection = false;
         if (snap == null) return false;
         lock (_stateLock)
         {
@@ -576,6 +583,7 @@ internal static partial class Program
             if (!hasProj || curFileVer != projFileVer || curSrcSig != projSrcSig || curRootsSig != projRootsSig)
             {
                 totalFiles = RebuildLibraryProjectionLocked(db, libKey, normRoots, accounts, recursive, dedupe, out resultCount, out dedupedCount);
+                rebuiltProjection = true;
             }
             else
             {
@@ -624,6 +632,130 @@ internal static partial class Program
                 if (!MatchesActiveScanSnapshotLocked(snap)) return false;
             }
             RebuildLibraryProjectionLocked(db, libKey, normRoots, accounts, recursive, dedupe, out resultCount, out dedupedCount);
+            lock (_stateLock)
+            {
+                if (!MatchesActiveScanSnapshotLocked(snap)) return false;
+                _currentLibraryKey = libKey;
+            }
+            RefreshLibraryStatsFromSqliteLocked(db, libKey, normRoots, dedupedCount, curFolder, libKind, snap);
+            return true;
+        }
+    }
+
+    private static bool SqliteReprojectDeltaMac(
+        ScanStartSnapshot snap,
+        IReadOnlyCollection<string> changedPaths,
+        out int resultCount, out int dedupedCount, out bool usedFullRebuild)
+    {
+        resultCount = 0; dedupedCount = 0; usedFullRebuild = false;
+        if (snap == null) return false;
+        lock (_stateLock)
+        {
+            if (!MatchesActiveScanSnapshotLocked(snap)) return false;
+        }
+        var normRoots = NormalizeDistinctRoots(snap.Roots);
+        string libId = snap.LibId ?? "";
+        string curFolder = snap.Folder ?? "";
+        string libKind = snap.LibKind ?? "";
+        var accounts = snap.Accounts ?? new List<AccountDescriptor>();
+        bool recursive = snap.Recursive;
+        bool dedupe = snap.Dedupe;
+        string libKey = ComputeLibraryKeyMac(libId, normRoots, recursive, dedupe);
+
+        lock (_cacheFileLock)
+        {
+            IntPtr db = EnsureCacheDbOpenedLocked();
+            lock (_stateLock)
+            {
+                if (!MatchesActiveScanSnapshotLocked(snap)) return false;
+            }
+            if (!HasLibraryProjectionLocked(db, libKey))
+            {
+                RebuildLibraryProjectionLocked(db, libKey, normRoots, accounts, recursive, dedupe, out resultCount, out dedupedCount);
+                usedFullRebuild = true;
+                lock (_stateLock)
+                {
+                    if (!MatchesActiveScanSnapshotLocked(snap)) return false;
+                    _currentLibraryKey = libKey;
+                }
+                RefreshLibraryStatsFromSqliteLocked(db, libKey, normRoots, dedupedCount, curFolder, libKind, snap);
+                return true;
+            }
+
+            SqliteEnsureSourcesSyncedLocked(db, out _);
+            SqliteEnsureQqMapSyncedLocked(db, CollectQqMapCandidates(normRoots), out _, out _);
+
+            SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+            bool committed = false;
+            try
+            {
+                var affectedKeys = new HashSet<string>(StringComparer.Ordinal);
+                if (changedPaths != null && changedPaths.Count > 0)
+                {
+                    using var fStmt = new SqliteStmtScope(db, "SELECT file_id, qq_media_key FROM file WHERE path = ?1 LIMIT 1;");
+                    using var lStmt = new SqliteStmtScope(db, "SELECT logical_key FROM library_image WHERE library_key = ?1 AND rep_path = ?2;");
+                    foreach (string p in changedPaths)
+                    {
+                        if (string.IsNullOrEmpty(p)) continue;
+                        if (dedupe)
+                        {
+                            string m = ExtractNtqqMd5Key(p);
+                            if (!string.IsNullOrEmpty(m)) affectedKeys.Add("m:" + m.ToLowerInvariant());
+                        }
+                        SqliteNative.Reset(fStmt.Stmt);
+                        SqliteNative.ClearBindings(fStmt.Stmt);
+                        SqliteNative.BindText(fStmt.Stmt, 1, p);
+                        if (SqliteNative.Step(fStmt.Stmt) == SqliteNative.Row)
+                        {
+                            long fid = SqliteNative.ColumnInt64(fStmt.Stmt, 0);
+                            string qmk = SqliteNative.ColText(fStmt.Stmt, 1);
+                            string lk = (dedupe && !string.IsNullOrEmpty(qmk))
+                                ? ("m:" + qmk.ToLowerInvariant())
+                                : ("f:" + fid.ToString(CultureInfo.InvariantCulture));
+                            affectedKeys.Add(lk);
+                        }
+                        SqliteNative.Reset(lStmt.Stmt);
+                        SqliteNative.ClearBindings(lStmt.Stmt);
+                        SqliteNative.BindText(lStmt.Stmt, 1, libKey);
+                        SqliteNative.BindText(lStmt.Stmt, 2, p);
+                        while (SqliteNative.Step(lStmt.Stmt) == SqliteNative.Row)
+                        {
+                            string lk = SqliteNative.ColText(lStmt.Stmt, 0);
+                            if (!string.IsNullOrEmpty(lk)) affectedKeys.Add(lk);
+                        }
+                    }
+                }
+
+                if (affectedKeys.Count > 0)
+                    ReprojectLogicalKeysLocked(db, libKey, normRoots, accounts, recursive, dedupe, affectedKeys);
+                EnsureLibraryPhEvaluatedLocked(db, libKey);
+
+                int totalLogical = 0, totalMembers = 0;
+                using (var c1 = new SqliteStmtScope(db, "SELECT COUNT(*) FROM library_image WHERE library_key = ?1;"))
+                {
+                    SqliteNative.BindText(c1.Stmt, 1, libKey);
+                    if (SqliteNative.Step(c1.Stmt) == SqliteNative.Row) totalLogical = SqliteNative.ColumnInt(c1.Stmt, 0);
+                }
+                if (dedupe)
+                {
+                    using var c2 = new SqliteStmtScope(db, "SELECT COUNT(*) FROM library_image_member m JOIN library_image li ON li.id = m.library_image_id WHERE li.library_key = ?1;");
+                    SqliteNative.BindText(c2.Stmt, 1, libKey);
+                    if (SqliteNative.Step(c2.Stmt) == SqliteNative.Row) totalMembers = SqliteNative.ColumnInt(c2.Stmt, 0);
+                }
+                resultCount = totalLogical;
+                dedupedCount = dedupe ? Math.Max(0, totalMembers - totalLogical) : 0;
+                SetMetaTextLocked(db, "proj_deduped:" + libKey, dedupedCount.ToString(CultureInfo.InvariantCulture));
+                SetMetaTextLocked(db, "proj_file_ver:" + libKey, GetMetaTextLocked(db, "proj_file_ver"));
+
+                SqliteNative.ExecOrThrow(db, "COMMIT;");
+                committed = true;
+                InvalidateMacRecordCache();
+            }
+            finally
+            {
+                if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
+            }
+
             lock (_stateLock)
             {
                 if (!MatchesActiveScanSnapshotLocked(snap)) return false;
@@ -3624,7 +3756,8 @@ internal static partial class Program
                         foreach (var ce in toUpsert)
                         {
                             long fid = UpsertFileAndPayloadLocked(db, fileStmt, payloadStmt, staleStmt,
-                                ce.p, ce.t, ce.s, ce.v, ce.mv, ce.src, ce.mdl, ce.pr, ce.qq, null, accounts);
+                                ce.p, ce.t, ce.s, ce.v, ce.mv, ce.src, ce.mdl, ce.pr, ce.qq, null, accounts,
+                                ce.stDev, ce.stIno, resolveIdentityFromDisk: true);
                             upsertedFileIds.Add(fid);
                             string m = ExtractNtqqMd5Key(ce.p);
                             string lk = (dedupe && !string.IsNullOrEmpty(m)) ? ("m:" + m.ToLowerInvariant()) : ("f:" + fid.ToString(CultureInfo.InvariantCulture));
@@ -3746,8 +3879,11 @@ internal static partial class Program
                 using var findStmt = new SqliteStmtScope(db, "SELECT file_id, qq_media_key FROM file WHERE path = ?1 LIMIT 1;");
                 using var delConfStmt = new SqliteStmtScope(db, "DELETE FROM file WHERE path = ?1 AND file_id != ?2;");
                 using var updStmt = new SqliteStmtScope(db, @"
-                    UPDATE file SET path = ?1, dir_path = ?2, root_kind = ?3, account_id = ?4, display_hint = ?5, origin_tag = ?6
-                    WHERE file_id = ?7;");
+                    UPDATE file SET path = ?1, dir_path = ?2, root_kind = ?3, account_id = ?4, display_hint = ?5, origin_tag = ?6,
+                        st_dev = CASE WHEN ?7 != 0 THEN ?7 ELSE st_dev END,
+                        st_ino = CASE WHEN ?8 != 0 THEN ?8 ELSE st_ino END,
+                        row_rev = row_rev + 1
+                    WHERE file_id = ?9;");
                 using var delOutStmt = new SqliteStmtScope(db, "DELETE FROM file WHERE file_id = ?1;");
 
                 var dirtySnapshotDirs = new HashSet<string>(PathComparer);
@@ -3776,6 +3912,12 @@ internal static partial class Program
                     SqliteNative.BindInt64(delConfStmt.Stmt, 2, fid);
                     SqliteNative.StepDoneOrThrow(db, delConfStmt.Stmt);
 
+                    long dstDev = 0, dstIno = 0;
+                    if (PosixFs.TryLStat(dst, out var dstStat, out _) && dstStat.IsRegularFile)
+                    {
+                        dstDev = dstStat.Dev;
+                        dstIno = dstStat.Ino;
+                    }
                     SqliteNative.Reset(updStmt.Stmt);
                     SqliteNative.ClearBindings(updStmt.Stmt);
                     SqliteNative.BindText(updStmt.Stmt, 1, dst);
@@ -3784,7 +3926,9 @@ internal static partial class Program
                     SqliteNative.BindText(updStmt.Stmt, 4, ResolveAccountIdForPath(dst, accounts));
                     SqliteNative.BindInt64(updStmt.Stmt, 5, ComputeDisplayHintMac(dst, mv.Key.mtime));
                     SqliteNative.BindText(updStmt.Stmt, 6, GetOriginTag(dst));
-                    SqliteNative.BindInt64(updStmt.Stmt, 7, fid);
+                    SqliteNative.BindInt64(updStmt.Stmt, 7, dstDev);
+                    SqliteNative.BindInt64(updStmt.Stmt, 8, dstIno);
+                    SqliteNative.BindInt64(updStmt.Stmt, 9, fid);
                     SqliteNative.StepDoneOrThrow(db, updStmt.Stmt);
 
                     if (inFolder)
@@ -3930,7 +4074,7 @@ internal static partial class Program
                         using var updStmt = new SqliteStmtScope(db,
                             "UPDATE library_image SET sender_qq = ?1, display_time = ?2, rep_chat_time = ?3, content_md5 = ?4 WHERE id = ?5;");
                         using var fileStmt = new SqliteStmtScope(db,
-                            "UPDATE file SET sender_qq = ?1, chat_time = ?2 WHERE file_id = ?3;");
+                            "UPDATE file SET sender_qq = ?1, chat_time = ?2, row_rev = row_rev + 1 WHERE file_id = ?3;");
                         foreach (var u in updates)
                         {
                             SqliteNative.Reset(updStmt.Stmt);
@@ -4056,7 +4200,7 @@ internal static partial class Program
             bool committed = false;
             try
             {
-                using var fStmt = new SqliteStmtScope(db, "UPDATE file SET sender_qq = ?1 WHERE file_id = ?2;");
+                using var fStmt = new SqliteStmtScope(db, "UPDATE file SET sender_qq = ?1, row_rev = row_rev + 1 WHERE file_id = ?2;");
                 using var lStmt = new SqliteStmtScope(db, "UPDATE library_image SET sender_qq = ?1 WHERE id = ?2;");
                 foreach (var u in updates)
                 {

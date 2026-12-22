@@ -20,6 +20,7 @@ internal static partial class Program
     private static string InstancePath => Path.Combine(DataDir, "instance.json");
     private static readonly ManualResetEventSlim ShutdownFinished = new();
     private static readonly ManualResetEventSlim StartupScanInitiated = new();
+    private static readonly CancellationTokenSource _shutdownCts = new();
     private static bool _listenerNoInherit;
 
     private static int Main(string[] args)
@@ -42,6 +43,7 @@ internal static partial class Program
             try
             {
                 LoadConfig();
+                InitializeCacheDbOnStartupMac();
                 CleanupDropDir();
                 CleanupLeftoverViewDirsOnStartup();
                 new Thread(StartupBackgroundWork) { IsBackground = true, Name = "Startup" }.Start();
@@ -68,6 +70,7 @@ internal static partial class Program
         }
         catch (Exception ex)
         {
+            LogError("启动失败", ex);
             Console.Error.WriteLine(RedactLog(ex.Message));
             return 1;
         }

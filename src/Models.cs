@@ -182,6 +182,10 @@ namespace TiefseeFilterApp
         internal string lowerFor;     // 算 lower 时用的 pr（同一个字符串对象才算命中）
         internal string lower;
         internal int negStart;
+#if MACOS
+        internal long stDev;
+        internal long stIno;
+#endif
     }
 
     public class MetaResult

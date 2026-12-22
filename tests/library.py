@@ -2352,7 +2352,7 @@ def test_qq_dir_snapshot_fastpath_and_invalidation(binary):
             th_snaps = conn.execute("SELECT COUNT(*) FROM dir_snapshot WHERE dir_path = ?;", (str(hist_thumb),)).fetchone()[0]
         assert th_files == 0 and th_snaps == 0, (th_files, th_snaps)
 
-        # Case 4: Warm restart hits skippedDirs=1 (hist_ori); then toggling fast_alpha_only=False invalidates via target_cache_ver
+        # Case 4: Warm restart hits skippedDirs=1 (hist_ori); toggling fast_alpha_only=False keeps decoupled dir_snapshot (skippedDirs=1) and targets only the 1 stale PNG via SQLite
         log_off = len(log_path.read_text(encoding="utf-8-sig"))
         with backend(binary, home, data) as (_, url, _):
             wait_idle(url)
@@ -2367,7 +2367,7 @@ def test_qq_dir_snapshot_fastpath_and_invalidation(binary):
             q4 = query(url, source="all")
             assert q4[p_rgb_stealth.name]["source"] == "novelai", q4[p_rgb_stealth.name]
         c4_miss_line = last_scan_or_reconcile_line(log_off, "后台对账完成 ")
-        assert "skippedDirs=0" in c4_miss_line and "新解析 1" in c4_miss_line, c4_miss_line
+        assert "skippedDirs=1" in c4_miss_line and "新解析 1" in c4_miss_line, c4_miss_line
 
         # Case 5: Warm restart confirms skippedDirs=1 at cache_ver=12; manual /api/scan rescan (isInitialScan=True) bypasses -> skippedDirs=0
         log_off = len(log_path.read_text(encoding="utf-8-sig"))

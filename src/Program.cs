@@ -35,10 +35,28 @@ namespace TiefseeFilterApp
         private const int CacheVerNoStealth = 10;
         private const int CacheVerAlpha = 11;
         private const int CacheVerFull = 12;
+        private const int MetaAlgoStep = 10;
+        private const int MetaRecheckVer = 1;
+        private const int ModelVerComfyUi = 3;
+        private const int ModelVerNovelAi = 5;
         // 模型/提示词解析版本。2 = NAI 角色提示词写入缓存文本 + 模型名去 .gguf；
         // 3 = ComfyUI 主模型沿主采样器回溯 + API 生图记为「API: xxx」+ ComfyUI 提示词改为「正向 / [UC] 负向」格式 + JPEG/WebP 按 EXIF 字段解析（审查 S1~S4、S7）；
         // 升版后已缓存的 AI 图会重新解析一次（字段格式不变，旧版 exe 仍可读取：命中条件是 mv >= 它自己的版本；src = none 的记录不受影响）
         private const int CurrentModelVer = 3;
+
+        private static int NoneMode(int cacheVer)
+        {
+            return cacheVer >= 20 ? cacheVer - MetaAlgoStep : cacheVer;
+        }
+
+        private static int RequiredModelVerForSource(string source)
+        {
+            if (string.Equals(source, "comfyui", StringComparison.Ordinal))
+                return ModelVerComfyUi < CurrentModelVer ? ModelVerComfyUi : CurrentModelVer;
+            if (string.Equals(source, "novelai", StringComparison.Ordinal))
+                return ModelVerNovelAi < CurrentModelVer ? ModelVerNovelAi : CurrentModelVer;
+            return CurrentModelVer;
+        }
         private const int CheckpointInterval = 500;
         private const string ViewDirName = ".tiefsee_filter_view";
 
@@ -453,6 +471,9 @@ namespace TiefseeFilterApp
 #endif
             try { if (_bgTimer != null) _bgTimer.Dispose(); } catch { }
             StopImageWatcher();
+#if MACOS
+            try { _shutdownCts.Cancel(); } catch { }
+#endif
             try { if (_listener != null) _listener.Stop(); } catch { }
             // 等正在写数据文件的线程写完再退出（审查 D2）；写入本身已是原子替换，这里只是尽量不在写到一半时退出。
             // 每把锁最多等 2 秒（部署脚本 / 安装包会在 6~8 秒后强制结束）。QCE 同步锁可能被长时间解析占用，不等它。

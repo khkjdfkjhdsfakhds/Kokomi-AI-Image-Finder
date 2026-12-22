@@ -468,15 +468,55 @@ namespace TiefseeFilterApp
         }
 
 #if MACOS
+        private sealed class ReconcileTelemetrySnapshotMac
+        {
+            public long FirstQueryableMs;
+            public long StatCount;
+            public int FilesOpened;
+            public int NoneFilesOpened;
+            public int FullReprojectCount;
+            public long ReconcileMs;
+            public int SkippedDirs;
+            public int ReconcileSeq;
+        }
+
+        private static ReconcileTelemetrySnapshotMac _macReconcileTelemetry = new ReconcileTelemetrySnapshotMac();
+        private static int _macReconcileSeq = 0;
+
+        private static Dictionary<string, object> BuildReconcileTelemetryPayloadLocked()
+        {
+            var t = _macReconcileTelemetry ?? new ReconcileTelemetrySnapshotMac();
+            return new Dictionary<string, object>
+            {
+                { "first_queryable_ms", t.FirstQueryableMs },
+                { "stat_count", t.StatCount },
+                { "files_opened", t.FilesOpened },
+                { "none_files_opened", t.NoneFilesOpened },
+                { "full_reproject_count", t.FullReprojectCount },
+                { "reconcile_ms", t.ReconcileMs },
+                { "skipped_dirs", t.SkippedDirs },
+                { "reconcile_seq", t.ReconcileSeq }
+            };
+        }
+
         private readonly struct DiskFileEntry
         {
             public readonly string FullPath;
             public readonly long Ticks;
             public readonly long Size;
-            public DiskFileEntry(string fullPath, long ticks, long size)
+            public readonly long StDev;
+            public readonly long StIno;
+            public DiskFileEntry(string fullPath, long ticks, long size, long stDev = 0, long stIno = 0)
             {
-                FullPath = fullPath; Ticks = ticks; Size = size;
+                FullPath = fullPath; Ticks = ticks; Size = size; StDev = stDev; StIno = stIno;
             }
+        }
+
+        private static DiskFileEntry MakeDiskFileEntryMac(string fullPath, long fallbackTicks, long fallbackSize)
+        {
+            if (PosixFs.TryLStat(fullPath, out var st, out _) && st.IsRegularFile)
+                return new DiskFileEntry(fullPath, st.MtimeTicks, st.Size, st.Dev, st.Ino);
+            return new DiskFileEntry(fullPath, fallbackTicks, fallbackSize, 0, 0);
         }
 
         private static bool IsAppleDoubleSpan(ReadOnlySpan<char> name)
@@ -546,7 +586,8 @@ namespace TiefseeFilterApp
             out bool enumPermissionDenied,
             out bool enumHadErrors,
             out int fileDenied,
-            out int fileIncomplete)
+            out int fileIncomplete,
+            out long statCount)
         {
             totalFiles = 0;
             skippedDirs = 0;
@@ -554,6 +595,8 @@ namespace TiefseeFilterApp
             enumHadErrors = false;
             fileDenied = 0;
             fileIncomplete = 0;
+            statCount = 0;
+            long localStatCount = 0;
             var results = new List<DirEnumResultMac>();
             if (string.IsNullOrEmpty(rootFolder)) return results;
 
@@ -581,14 +624,13 @@ namespace TiefseeFilterApp
                         return;
                     }
 
+                    Interlocked.Increment(ref localStatCount);
                     long dirMtimeTicks = SafeGetDirMtimeUtcTicksMac(dirFull);
                     if (allowDirSnapshotSkip
                         && IsEligibleImmutableQqPicLeafDirMac(dirFull, dirMtimeTicks, nowUtcTicks, currentYearMonth)
                         && dirSnapshots != null && dirSnapshots.TryGetValue(normDir, out var snap)
                         && !snap.HasSubdirs
                         && snap.DirMtime == dirMtimeTicks
-                        && snap.TargetCacheVer == targetCacheVer
-                        && snap.ModelVer == CurrentModelVer
                         && dbCountsByDir != null
                         && (dbCountsByDir.TryGetValue(normDir, out int dbCnt) ? dbCnt : 0) == snap.FileCount)
                     {
@@ -603,6 +645,8 @@ namespace TiefseeFilterApp
                                 SkippedFileCount = snap.FileCount,
                                 DirMtime = dirMtimeTicks,
                                 HasSubdirs = false,
+                                SnapTargetCacheVer = snap.TargetCacheVer,
+                                SnapModelVer = snap.ModelVer,
                                 Files = new List<DiskFileEntry>(0)
                             },
                             null, false, false, null);
@@ -621,7 +665,7 @@ namespace TiefseeFilterApp
                             dirFull,
                             (ref FileSystemEntry entry) => entry.IsDirectory
                                 ? (true, entry.ToFullPath(), default(DiskFileEntry))
-                                : (false, null, new DiskFileEntry(entry.ToFullPath(), entry.LastWriteTimeUtc.Ticks, entry.Length)),
+                                : (false, null, MakeDiskFileEntryMac(entry.ToFullPath(), entry.LastWriteTimeUtc.Ticks, entry.Length)),
                             opts)
                         {
                             ShouldIncludePredicate = (ref FileSystemEntry entry) =>
@@ -643,6 +687,7 @@ namespace TiefseeFilterApp
                             }
                             else
                             {
+                                Interlocked.Increment(ref localStatCount);
                                 localFiles.Add(item.File);
                             }
                         }
@@ -723,6 +768,7 @@ namespace TiefseeFilterApp
                 }
                 currentLevel = nextLevel;
             }
+            statCount = localStatCount;
             return results;
         }
 
@@ -801,7 +847,7 @@ namespace TiefseeFilterApp
             {
                 var enumerable = new FileSystemEnumerable<DiskFileEntry>(
                     dirFull,
-                    (ref FileSystemEntry entry) => new DiskFileEntry(entry.ToFullPath(), entry.LastWriteTimeUtc.Ticks, entry.Length),
+                    (ref FileSystemEntry entry) => MakeDiskFileEntryMac(entry.ToFullPath(), entry.LastWriteTimeUtc.Ticks, entry.Length),
                     opts)
                 {
                     ShouldIncludePredicate = (ref FileSystemEntry entry) =>
@@ -1094,9 +1140,9 @@ namespace TiefseeFilterApp
         private static bool IsCacheHitValues(string path, long cachedTicks, long cachedSize, int cachedVer, int cachedModelVer, string cachedSrc, long ticks, long size, int targetCacheVer)
         {
             if (cachedTicks != ticks || cachedSize != size) return false;
-            if (!string.Equals(cachedSrc, "none", StringComparison.Ordinal)) return cachedModelVer >= CurrentModelVer;
+            if (!string.Equals(cachedSrc, "none", StringComparison.Ordinal)) return cachedModelVer >= RequiredModelVerForSource(cachedSrc);
             int effectiveTarget = IsPngExtension(path) ? targetCacheVer : CacheVerNoStealth;
-            return cachedVer >= effectiveTarget;
+            return NoneMode(cachedVer) >= effectiveTarget;
         }
 
         /// <summary>缓存是否可直接使用（文件未变且解析版本够新）。</summary>
@@ -1130,12 +1176,13 @@ namespace TiefseeFilterApp
             try
             {
                 var sw = Stopwatch.StartNew();
-                if (!SqliteTryLoadLibrarySnapshotMac(scanSnap, out int resultCount, out int totalFiles, out int deduped))
+                if (!SqliteTryLoadLibrarySnapshotMac(scanSnap, out int resultCount, out int totalFiles, out int deduped, out bool snapshotReprojected))
                 {
                     lock (_stateLock) { if (!MatchesActiveScanSnapshotLocked(scanSnap)) return; }
                     RunScanMac(scanSnap, folder, roots, accounts, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly);
                     return;
                 }
+                long firstQueryableMs = sw.ElapsedMilliseconds;
                 lock (_stateLock)
                 {
                     if (!MatchesActiveScanSnapshotLocked(scanSnap)) return;
@@ -1145,12 +1192,12 @@ namespace TiefseeFilterApp
                     _total = _done = totalFiles > 0 ? totalFiles : resultCount;
                     _scanning = false; _reconciling = true; _dataVersion++;
                 }
-                LogInfo(string.Format("快速载入缓存快照 {0}：结果 {1} 张，耗时 {2} ms，开始后台对账",
-                    folder, resultCount, sw.ElapsedMilliseconds));
+                LogInfo(string.Format("快速载入缓存快照 {0}：结果 {1} 张，耗时 {2} ms（first_queryable_ms={2}），开始后台对账",
+                    folder, resultCount, firstQueryableMs));
                 UpdateImageWatchers(roots, recursive, _config.auto_watch_images);
                 ScheduleAnimIndex(500);
                 ScheduleTomatoScan(1000);
-                ReconcileRootsMac(scanSnap, folder, roots, accounts, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly, false);
+                ReconcileRootsMac(scanSnap, folder, roots, accounts, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly, false, firstQueryableMs, snapshotReprojected ? 1 : 0);
             }
             catch (Exception ex)
             {
@@ -1165,10 +1212,10 @@ namespace TiefseeFilterApp
             int token = scanSnap.Token;
             if (token == _scanToken && _running)
                 UpdateImageWatchers(roots, recursive, _config.auto_watch_images);
-            ReconcileRootsMac(scanSnap, folder, roots, accounts, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly, true);
+            ReconcileRootsMac(scanSnap, folder, roots, accounts, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly, true, -1, 0);
         }
 
-        private static void ReconcileRootsMac(ScanStartSnapshot scanSnap, string folder, List<string> roots, List<AccountDescriptor> accounts, bool recursive, bool enableStealth, bool fastAlphaOnly, bool dedupeOriThumb, bool aiOnly, bool isInitialScan)
+        private static void ReconcileRootsMac(ScanStartSnapshot scanSnap, string folder, List<string> roots, List<AccountDescriptor> accounts, bool recursive, bool enableStealth, bool fastAlphaOnly, bool dedupeOriThumb, bool aiOnly, bool isInitialScan, long initialFirstQueryableMs = -1, int initialFullReprojectCount = 0)
         {
             int token = scanSnap.Token;
             var scanWatch = Stopwatch.StartNew();
@@ -1199,12 +1246,18 @@ namespace TiefseeFilterApp
                 int targetCacheVer = GetTargetCacheVer(enableStealth, fastAlphaOnly);
                 var toParse = new List<DiskFileEntry>();
                 var oldAiHits = new Dictionary<int, CacheEntry>();
+                var cachedNoneIndices = new HashSet<int>();
                 var deletedPaths = new List<string>();
+                var affectedPathsForReproject = new HashSet<string>(PathComparer);
                 var scannedRoots = new List<string>();
                 bool anyVisibleDelta = false;
                 int cacheHits = 0;
                 int totalFiles = 0;
                 int deniedRoots = 0;
+                long statCount = 0;
+                int filesOpened = 0;
+                int noneFilesOpened = 0;
+                int fullReprojectCount = initialFullReprojectCount;
                 long enumDirsMs = 0;
                 long enumEntriesMs = 0;
                 long sqliteDiffMs = 0;
@@ -1226,6 +1279,7 @@ namespace TiefseeFilterApp
                 string currentYearMonth = DateTime.Now.ToString("yyyy-MM", System.Globalization.CultureInfo.InvariantCulture);
                 int skippedDirs = 0;
                 var cleanLeafCandidates = new List<(DirEnumResultMac Dir, Dictionary<string, DirSnapshotRowMac> ExistingSnaps)>();
+                var skippedSnapshotRefreshCandidates = new List<DirEnumResultMac>();
                 var snapshotDeleteSet = new HashSet<string>(PathComparer);
                 var dirsMutatedInDb = new HashSet<string>(PathComparer);
                 var dirtySnapshotDirs = new ConcurrentDictionary<string, byte>(PathComparer);
@@ -1247,8 +1301,10 @@ namespace TiefseeFilterApp
                         dirSnapshots, dbCountsByDir, failedDirPrefixes,
                         out int rootFiles, out int rootSkippedDirs,
                         out bool enumPermissionDenied, out bool enumHadErrors,
-                        out int fileDenied, out int fileIncomplete);
+                        out int fileDenied, out int fileIncomplete,
+                        out long rootStatCount);
                     enumEntriesMs += phaseSw.ElapsedMilliseconds;
+                    statCount += rootStatCount;
                     if (token != _scanToken) return;
 
                     totalFiles += rootFiles;
@@ -1268,7 +1324,8 @@ namespace TiefseeFilterApp
                         int prevToParseCount = toParse.Count;
                         int prevDeletedCount = deletedPaths.Count;
                         SqliteDiffRootStreamingMac(root, recursive, diskList, failedDirPrefixes, targetCacheVer,
-                            toParse, oldAiHits, deletedPaths, ref anyVisibleDelta, ref cacheHits);
+                            toParse, oldAiHits, deletedPaths, ref anyVisibleDelta, ref cacheHits,
+                            cachedNoneIndices, ref statCount);
                         sqliteDiffMs += phaseSw.ElapsedMilliseconds;
                         if (!rootAnyIncomplete)
                             scannedRoots.Add(root);
@@ -1290,7 +1347,13 @@ namespace TiefseeFilterApp
                             var dr = diskList[j];
                             if (dr == null) continue;
                             if (!string.IsNullOrEmpty(dr.NormDir)) diskNormDirs.Add(dr.NormDir);
-                            if (dr.SkippedUnchanged || !dr.Completed || dr.Denied) continue;
+                            if (dr.SkippedUnchanged)
+                            {
+                                if (!dr.HadMembershipDelta && (dr.HadStaleRefresh || dr.SnapModelVer != CurrentModelVer || dr.SnapTargetCacheVer != targetCacheVer))
+                                    skippedSnapshotRefreshCandidates.Add(dr);
+                                continue;
+                            }
+                            if (!dr.Completed || dr.Denied) continue;
                             if (IsQqPicMonthLeafDirMac(dr.FullPath, out string leafMonth))
                             {
                                 if (!dr.HasSubdirs && string.CompareOrdinal(leafMonth, currentYearMonth) < 0 && dr.DirMtime > 0)
@@ -1364,6 +1427,7 @@ namespace TiefseeFilterApp
                 }
                 if (deletedPaths.Count > 0)
                 {
+                    foreach (string dp in deletedPaths) affectedPathsForReproject.Add(dp);
                     phaseSw.Restart();
                     deletedCount = SqliteDeletePaths(deletedPaths);
                     deleteStaleMs += phaseSw.ElapsedMilliseconds;
@@ -1404,8 +1468,12 @@ namespace TiefseeFilterApp
                     {
                         if (token != _scanToken) return;
                         var df = toParse[idx];
+                        Interlocked.Increment(ref filesOpened);
+                        bool wasKnownNone = cachedNoneIndices.Contains(idx);
                         var meta = ClassifyMetadata(df.FullPath, enableStealth, fastAlphaOnly);
                         oldAiHits.TryGetValue(idx, out var oldCe);
+                        if (wasKnownNone || (oldCe == null && string.Equals(meta.Source, "none", StringComparison.Ordinal)))
+                            Interlocked.Increment(ref noneFilesOpened);
 
                         if (meta.ReadFailed)
                         {
@@ -1456,7 +1524,8 @@ namespace TiefseeFilterApp
                         var ce = new CacheEntry
                         {
                             p = df.FullPath, t = df.Ticks, s = df.Size,
-                            v = targetCacheVer, mv = CurrentModelVer, src = meta.Source, mdl = meta.Model, pr = meta.Prompt, qq = qq
+                            v = targetCacheVer, mv = CurrentModelVer, src = meta.Source, mdl = meta.Model, pr = meta.Prompt, qq = qq,
+                            stDev = df.StDev, stIno = df.StIno
                         };
                         List<CacheEntry> toFlush = null;
                         lock (ckLock)
@@ -1472,7 +1541,14 @@ namespace TiefseeFilterApp
                         {
                             if (!watchTouched.IsEmpty)
                                 toFlush.RemoveAll(e => watchTouched.TryGetValue(e.p, out var tw2) && (tw2.Deleted || tw2.Mtime > e.t || (tw2.Mtime == e.t && tw2.Size == e.s)));
-                            if (toFlush.Count > 0) SqliteUpsertEntries(toFlush, accounts);
+                            if (toFlush.Count > 0)
+                            {
+                                lock (ckLock)
+                                {
+                                    foreach (var e in toFlush) affectedPathsForReproject.Add(e.p);
+                                }
+                                SqliteUpsertEntries(toFlush, accounts);
+                            }
                         }
                         if (isInitialScan) Interlocked.Increment(ref _done);
                     });
@@ -1484,7 +1560,11 @@ namespace TiefseeFilterApp
                 {
                     if (!watchTouched.IsEmpty)
                         leftover.RemoveAll(e => watchTouched.TryGetValue(e.p, out var tw2) && (tw2.Deleted || tw2.Mtime > e.t || (tw2.Mtime == e.t && tw2.Size == e.s)));
-                    if (leftover.Count > 0) SqliteUpsertEntries(leftover, accounts);
+                    if (leftover.Count > 0)
+                    {
+                        foreach (var e in leftover) affectedPathsForReproject.Add(e.p);
+                        SqliteUpsertEntries(leftover, accounts);
+                    }
                 }
                 SqliteEnsureTsvHydratedOnceMac();
                 parseMs += phaseSw.ElapsedMilliseconds;
@@ -1513,6 +1593,7 @@ namespace TiefseeFilterApp
                     }
                     if (confirmedVanished.Count > 0)
                     {
+                        foreach (string vp in confirmedVanished) affectedPathsForReproject.Add(vp);
                         phaseSw.Restart();
                         int vanishedDeleted = SqliteDeletePaths(confirmedVanished);
                         deleteStaleMs += phaseSw.ElapsedMilliseconds;
@@ -1564,6 +1645,22 @@ namespace TiefseeFilterApp
                         continue;
                     }
                     snapshotUpserts.Add((dr.NormDir, dr.DirMtime, targetCacheVer, CurrentModelVer, dr.Files.Count, false));
+                }
+                for (int i = 0; i < skippedSnapshotRefreshCandidates.Count; i++)
+                {
+                    var dr = skippedSnapshotRefreshCandidates[i];
+                    if (dirtySnapshotDirs.ContainsKey(dr.NormDir))
+                    {
+                        snapshotDeleteSet.Add(dr.NormDir);
+                        continue;
+                    }
+                    long afterMtime = SafeGetDirMtimeUtcTicksMac(dr.FullPath);
+                    if (afterMtime != dr.DirMtime || dr.DirMtime <= 0)
+                    {
+                        snapshotDeleteSet.Add(dr.NormDir);
+                        continue;
+                    }
+                    snapshotUpserts.Add((dr.NormDir, dr.DirMtime, targetCacheVer, CurrentModelVer, dr.SkippedFileCount, false));
                 }
                 if (!watchTouched.IsEmpty)
                 {
@@ -1618,7 +1715,23 @@ namespace TiefseeFilterApp
                         && Interlocked.Exchange(ref _testScanActivateDelayUsed, 1) == 0)
                         Thread.Sleep(actDelayMs);
 #endif
-                    if (!SqliteRebuildAndActivateLibraryMac(scanSnap, out resultCount, out deduped)) return;
+                    bool canDeltaReproject = !isInitialScan
+                        && !string.IsNullOrEmpty(GetCurrentLibraryKeyMac())
+                        && transList.Count == 0
+                        && affectedPathsForReproject.Count > 0
+                        && affectedPathsForReproject.Count <= 2000;
+                    if (canDeltaReproject)
+                    {
+                        if (!SqliteReprojectDeltaMac(scanSnap, affectedPathsForReproject, out resultCount, out deduped, out bool deltaUsedFull)) return;
+                        if (deltaUsedFull) fullReprojectCount++;
+                    }
+                    else
+                    {
+                        if (!SqliteRebuildAndActivateLibraryMac(scanSnap, out resultCount, out deduped)) return;
+                        fullReprojectCount++;
+                    }
+                    long firstQueryableFinal = initialFirstQueryableMs >= 0 ? initialFirstQueryableMs : scanWatch.ElapsedMilliseconds;
+                    long reconcileMsFinal = scanWatch.ElapsedMilliseconds;
                     lock (_stateLock)
                     {
                         if (!MatchesActiveScanSnapshotLocked(scanSnap)) return;
@@ -1626,33 +1739,60 @@ namespace TiefseeFilterApp
                         _recordsById.Clear();
                         _total = _done = totalFiles;
                         _scanning = false; _reconciling = false; _dataVersion++;
+                        _macReconcileTelemetry = new ReconcileTelemetrySnapshotMac
+                        {
+                            FirstQueryableMs = firstQueryableFinal,
+                            StatCount = statCount,
+                            FilesOpened = filesOpened,
+                            NoneFilesOpened = noneFilesOpened,
+                            FullReprojectCount = fullReprojectCount,
+                            ReconcileMs = reconcileMsFinal,
+                            SkippedDirs = skippedDirs,
+                            ReconcileSeq = Interlocked.Increment(ref _macReconcileSeq)
+                        };
                     }
                 }
                 else
                 {
                     if (string.IsNullOrEmpty(GetCurrentLibraryKeyMac()))
                     {
-                        if (!SqliteTryLoadLibrarySnapshotMac(scanSnap, out resultCount, out _, out deduped)) return;
+                        if (!SqliteTryLoadLibrarySnapshotMac(scanSnap, out resultCount, out _, out deduped, out bool lateReprojected)) return;
+                        if (lateReprojected) fullReprojectCount++;
                     }
                     else
                         lock (_stateLock) { resultCount = _stats != null && _stats.TryGetValue("all", out int curAll) ? curAll : 0; }
+                    long firstQueryableFinal = initialFirstQueryableMs >= 0 ? initialFirstQueryableMs : scanWatch.ElapsedMilliseconds;
+                    long reconcileMsFinal = scanWatch.ElapsedMilliseconds;
                     lock (_stateLock)
                     {
                         if (!MatchesActiveScanSnapshotLocked(scanSnap)) return;
                         _total = _done = totalFiles;
                         _reconciling = false;
                         resultCount = _stats != null && _stats.TryGetValue("all", out int curAll2) ? curAll2 : resultCount;
+                        _macReconcileTelemetry = new ReconcileTelemetrySnapshotMac
+                        {
+                            FirstQueryableMs = firstQueryableFinal,
+                            StatCount = statCount,
+                            FilesOpened = filesOpened,
+                            NoneFilesOpened = noneFilesOpened,
+                            FullReprojectCount = fullReprojectCount,
+                            ReconcileMs = reconcileMsFinal,
+                            SkippedDirs = skippedDirs,
+                            ReconcileSeq = Interlocked.Increment(ref _macReconcileSeq)
+                        };
                     }
                 }
                 publishMs += phaseSw.ElapsedMilliseconds;
 
                 if (readFailed > 0) LogWarn("扫描时有 " + readFailed + " 个文件暂时读不了（可能正被 QQ 写入），未写入缓存，下次再读");
                 long totalMs = scanWatch.ElapsedMilliseconds;
+                long firstQMsLog = initialFirstQueryableMs >= 0 ? initialFirstQueryableMs : totalMs;
                 double secs = scanWatch.Elapsed.TotalSeconds;
                 long liveMb = GC.GetTotalMemory(false) >> 20;
-                LogInfo(string.Format("{0} {1}：文件 {2}，缓存命中 {3}，新解析 {4}，移除 {5}，去重合并 {6}，结果 {7} 张，耗时 {8:F1} 秒（其中枚举 {9} ms；totalMs={10} enumDirsMs={11} enumEntriesMs={12} sqliteDiffMs={13} deleteStaleMs={14} parseMs={15} publishMs={16} skippedDirs={17}），回收前托管内存 {18} MB",
+                LogInfo(string.Format("{0} {1}：文件 {2}，缓存命中 {3}，新解析 {4}，移除 {5}，去重合并 {6}，结果 {7} 张，耗时 {8:F1} 秒（其中枚举 {9} ms；totalMs={10} enumDirsMs={11} enumEntriesMs={12} sqliteDiffMs={13} deleteStaleMs={14} parseMs={15} publishMs={16} skippedDirs={17} first_queryable_ms={18} stat_count={19} files_opened={20} none_files_opened={21} full_reproject_count={22} reconcile_ms={23}），回收前托管内存 {24} MB",
                     isInitialScan ? "扫描完成" : "后台对账完成", folder, totalFiles, cacheHits, toParseCount, deletedCount, deduped, resultCount, secs, enumMs,
-                    totalMs, enumDirsMs, enumEntriesMs, sqliteDiffMs, deleteStaleMs, parseMs, publishMs, skippedDirs, liveMb));
+                    totalMs, enumDirsMs, enumEntriesMs, sqliteDiffMs, deleteStaleMs, parseMs, publishMs, skippedDirs,
+                    firstQMsLog, statCount, filesOpened, noneFilesOpened, fullReprojectCount, totalMs, liveMb));
                 ScheduleAnimIndex(isInitialScan ? 500 : 300);
                 ScheduleTomatoScan(isInitialScan ? 1000 : 500);
                 SchedulePrmIndex(isInitialScan ? 8000 : 3000);

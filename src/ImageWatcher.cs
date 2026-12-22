@@ -588,6 +588,10 @@ namespace TiefseeFilterApp
             public CacheEntry OldCache;
             public MetaResult Meta;
             public bool CacheHit;
+#if MACOS
+            public long StDev;
+            public long StIno;
+#endif
         }
 
         private static string FindOwningRoot(string fullPath, IReadOnlyList<string> roots)
@@ -926,13 +930,31 @@ namespace TiefseeFilterApp
                     long ticks = fi.LastWriteTimeUtc.Ticks, size = fi.Length;
                     CacheEntry old;
 #if MACOS
+                    long stDev = 0, stIno = 0;
+                    if (PosixFs.TryLStat(fi.FullName, out var stId, out _))
+                    {
+                        if (stId.IsSymlink) continue;
+                        if (stId.IsRegularFile)
+                        {
+                            stDev = stId.Dev;
+                            stIno = stId.Ino;
+                            ticks = stId.MtimeTicks;
+                            size = stId.Size;
+                        }
+                    }
                     if (SqliteTryGetEntry(fi.FullName, out old)) knownInCache.Add(fi.FullName);
+                    bool identitySwapped = old != null && old.stIno != 0 && stIno != 0 && (old.stDev != stDev || old.stIno != stIno);
 #else
                     lock (_cacheFileLock) { EnsureCacheLoadedLocked().TryGetValue(fi.FullName, out old); }
+                    bool identitySwapped = false;
 #endif
-                    if (IsCacheHit(old, ticks, size, cacheVer))
+                    if (!identitySwapped && IsCacheHit(old, ticks, size, cacheVer))
                     {
+#if MACOS
+                        resolved.Add(new PendingResolvedItem { Fi = fi, OldCache = old, CacheHit = true, StDev = stDev, StIno = stIno });
+#else
                         resolved.Add(new PendingResolvedItem { Fi = fi, OldCache = old, CacheHit = true });
+#endif
                         continue;
                     }
                     var meta = ClassifyMetadata(fi.FullName, enableStealth, fastAlpha);
@@ -948,17 +970,25 @@ namespace TiefseeFilterApp
                         if (n <= MaxWatchRetries) { _pendingImages[fi.FullName] = DateTime.UtcNow; continue; } // 正在写入：稍后再读
                         // 多次读不了：先按「无数据」显示，但不写缓存，下次扫描再读
                         int dummyRetry2; _watchRetries.TryRemove(fi.FullName, out dummyRetry2);
+#if MACOS
+                        resolved.Add(new PendingResolvedItem { Fi = fi, OldCache = old, Meta = meta, CacheHit = false, StDev = stDev, StIno = stIno });
+#else
                         resolved.Add(new PendingResolvedItem { Fi = fi, OldCache = old, Meta = meta, CacheHit = false });
+#endif
                         continue;
                     }
                     int dummy; _watchRetries.TryRemove(fi.FullName, out dummy);
                     // 与扫描路径相同的保护：同一文件已解析出 AI 来源而这次读成「无数据」时保留旧结果
-                    if (meta.Source == "none" && old != null && old.t == ticks && old.s == size && old.src != "none")
+                    if (!identitySwapped && meta.Source == "none" && old != null && old.t == ticks && old.s == size && old.src != "none")
                     {
                         meta.Source = old.src; meta.Prompt = old.pr ?? "";
                         if (string.IsNullOrEmpty(meta.Model)) meta.Model = old.mdl ?? "";
                     }
+#if MACOS
+                    resolved.Add(new PendingResolvedItem { Fi = fi, OldCache = old, Meta = meta, CacheHit = false, StDev = stDev, StIno = stIno });
+#else
                     resolved.Add(new PendingResolvedItem { Fi = fi, OldCache = old, Meta = meta, CacheHit = false });
+#endif
                 }
                 catch (Exception ex) { LogError("收录新图失败 " + fi.FullName, ex); }
             }
@@ -978,7 +1008,7 @@ namespace TiefseeFilterApp
                     nr = NewRecordFromCache(fi, item.OldCache, q);
 #if MACOS
                     if (!string.Equals(q, item.OldCache.qq ?? "", StringComparison.Ordinal))
-                        newCache.Add(new CacheEntry { p = fi.FullName, t = fi.LastWriteTimeUtc.Ticks, s = fi.Length, v = cacheVer, mv = CurrentModelVer, src = item.OldCache.src, mdl = item.OldCache.mdl, pr = item.OldCache.pr, qq = q });
+                        newCache.Add(new CacheEntry { p = fi.FullName, t = fi.LastWriteTimeUtc.Ticks, s = fi.Length, v = cacheVer, mv = CurrentModelVer, src = item.OldCache.src, mdl = item.OldCache.mdl, pr = item.OldCache.pr, qq = q, stDev = item.StDev, stIno = item.StIno });
 #endif
                 }
                 else
@@ -987,7 +1017,11 @@ namespace TiefseeFilterApp
                     string qq = ResolveSenderQq(fi.FullName, meta.Chunks, qqMap);
                     nr = NewRecordFromMeta(fi, meta, qq);
                     if (!meta.ReadFailed)
+#if MACOS
+                        newCache.Add(new CacheEntry { p = fi.FullName, t = fi.LastWriteTimeUtc.Ticks, s = fi.Length, v = cacheVer, mv = CurrentModelVer, src = meta.Source, mdl = meta.Model, pr = meta.Prompt, qq = qq, stDev = item.StDev, stIno = item.StIno });
+#else
                         newCache.Add(new CacheEntry { p = fi.FullName, t = fi.LastWriteTimeUtc.Ticks, s = fi.Length, v = cacheVer, mv = CurrentModelVer, src = meta.Source, mdl = meta.Model, pr = meta.Prompt, qq = qq });
+#endif
                 }
                 InitRecordAccount(nr, accounts);
                 newRecs.Add(nr);
@@ -1373,7 +1407,9 @@ namespace TiefseeFilterApp
                     src = item.Meta.Source,
                     mdl = item.Meta.Model,
                     pr = item.Meta.Prompt,
-                    qq = qq
+                    qq = qq,
+                    stDev = item.Df.StDev,
+                    stIno = item.Df.StIno
                 });
             }
 

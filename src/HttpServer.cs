@@ -22,7 +22,20 @@ namespace TiefseeFilterApp
         // === 本地 HTTP 服务 ===
         private static void AcceptLoop()
         {
+#if MACOS
+            while (_running)
+            {
+                try
+                {
+                    var c = _listener.AcceptTcpClientAsync(_shutdownCts.Token).GetAwaiter().GetResult();
+                    NativeMethods.DisableHandleInheritance(c.Client);
+                    ThreadPool.QueueUserWorkItem(delegate { HandleClient(c); });
+                }
+                catch { if (!_running) break; }
+            }
+#else
             while (_running) { try { var c = _listener.AcceptTcpClient(); NativeMethods.DisableHandleInheritance(c.Client); ThreadPool.QueueUserWorkItem(delegate { HandleClient(c); }); } catch { if (!_running) break; } }
+#endif
         }
 
         private static void HandleClient(TcpClient client)
@@ -338,6 +351,7 @@ namespace TiefseeFilterApp
                             { "tomato_version", _tomatoVersion },   // 后台新认出了小番茄混淆图：网页刷新这一页的缩略图和标注
 #if MACOS
                             { "tomato_count", _tomatoCount }, { "tomato_done", _tomatoDone }, { "tomato_total", _tomatoTotal }, { "tomato_running", _tomatoRunning },
+                            { "reconcile_telemetry", BuildReconcileTelemetryPayloadLocked() },
 #endif
                             { "sim_done", _simDone }, { "sim_total", _simTotal }, { "sim_running", _simRunning }, { "sim_enabled", _config.sim_index },
                             { "sim_all_done", _simAllDone }, { "sim_all_total", _simAllTotal },
