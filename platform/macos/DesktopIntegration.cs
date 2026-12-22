@@ -174,6 +174,94 @@ internal static partial class Program
         catch { return dstPng; }
     }
 
+    private static readonly string[] MacProtectedContainerSubtrees =
+    {
+        "Library/Containers",
+        "Library/Group Containers",
+        "Library/Mail",
+        "Library/Messages",
+        "Library/Safari",
+    };
+
+    private static bool RequiresMacClipboardStaging(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        var candidates = new HashSet<string>(PathComparer);
+        try { candidates.Add(Path.GetFullPath(path)); } catch { }
+        try
+        {
+            string resolved = NativeMethods.ResolveExistingPath(path);
+            if (!string.IsNullOrEmpty(resolved)) candidates.Add(resolved);
+        }
+        catch { }
+
+        var protectedRoots = new HashSet<string>(PathComparer);
+        void AddProtectedRoot(string root)
+        {
+            if (string.IsNullOrWhiteSpace(root)) return;
+            try
+            {
+                string full = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
+                if (!string.IsNullOrEmpty(full)) protectedRoots.Add(full);
+            }
+            catch { }
+            try
+            {
+                string res = NativeMethods.ResolveExistingPath(root).TrimEnd(Path.DirectorySeparatorChar);
+                if (!string.IsNullOrEmpty(res)) protectedRoots.Add(res);
+            }
+            catch { }
+        }
+
+        foreach (string sub in MacProtectedContainerSubtrees)
+            AddProtectedRoot(Path.Combine(UserHome, sub.Replace('/', Path.DirectorySeparatorChar)));
+
+        string testProtected = (Environment.GetEnvironmentVariable("KOKOMI_TEST_TCC_PROTECTED_ROOT") ?? "").Trim();
+        if (testProtected.Length > 0)
+        {
+            foreach (string entry in testProtected.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+                AddProtectedRoot(entry.Trim());
+        }
+
+        foreach (string c in candidates)
+        {
+            foreach (string r in protectedRoots)
+            {
+                if (c.StartsWith(r + Path.DirectorySeparatorChar, PathComparison))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static void PruneMacCopyTempDir(int maxKeep = 24)
+    {
+        try
+        {
+            if (!Directory.Exists(CopyTempDir)) return;
+            var dirs = Directory.GetDirectories(CopyTempDir);
+            if (dirs.Length <= maxKeep) return;
+            Array.Sort(dirs, (a, b) => Directory.GetLastWriteTimeUtc(b).CompareTo(Directory.GetLastWriteTimeUtc(a)));
+            for (int i = maxKeep; i < dirs.Length; i++)
+            {
+                try { Directory.Delete(dirs[i], true); } catch { }
+            }
+        }
+        catch { }
+    }
+
+    private static string StageMacClipboardBytes(ImageRecord record, byte[] bytes, string fileName)
+    {
+        string safeName = string.IsNullOrWhiteSpace(fileName) ? "image.png" : fileName;
+        foreach (char c in Path.GetInvalidFileNameChars()) safeName = safeName.Replace(c, '_');
+        string dir = Path.Combine(CopyTempDir, record.id.ToString());
+        Directory.CreateDirectory(dir);
+        string destPath = Path.Combine(dir, safeName);
+        WriteImageAtomic(destPath, bytes);
+        PruneMacCopyTempDir();
+        return destPath;
+    }
+
     private static Dictionary<string, object> CopyImageToClipboard(ImageRecord record)
         => CopyImageToClipboardWithState(record, out _, out _);
 
@@ -198,19 +286,16 @@ internal static partial class Program
                 {
                     png = metaPng;
                     if (preferMetadataPngFile)
-                    {
-                        string safeName = string.IsNullOrEmpty(metaName) ? "image_with_meta.png" : metaName;
-                        foreach (char c in Path.GetInvalidFileNameChars()) safeName = safeName.Replace(c, '_');
-                        string dir = Path.Combine(CopyTempDir, record.id.ToString());
-                        Directory.CreateDirectory(dir);
-                        string metaPath = Path.Combine(dir, safeName);
-                        WriteImageAtomic(metaPath, metaPng);
-                        original = metaPath;
-                    }
+                        original = StageMacClipboardBytes(record, metaPng, string.IsNullOrEmpty(metaName) ? "image_with_meta.png" : metaName);
                 }
             }
             if (png == null) png = PrepareClipboardPngBytes(raw);
-            if (original.Length == 0) original = ClipboardFileFor(record);
+            if (original.Length == 0)
+            {
+                original = RequiresMacClipboardStaging(record.path)
+                    ? StageMacClipboardBytes(record, raw, RealFileName(record))
+                    : ClipboardFileFor(record);
+            }
             copiedFilePath = original;
             return CopyPngToClipboardWithState(original, png, out changeCount);
         }

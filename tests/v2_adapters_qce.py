@@ -573,6 +573,7 @@ end if
             "KOKOMI_TEST_PASTEBOARD": board,
             "KOKOMI_TEST_TAKOMA_OPENER": str(opener_script),
             "KOKOMI_TEST_TAKOMA_APP_DIRS": str(pwa_dir),
+            "KOKOMI_TEST_TCC_PROTECTED_ROOT": str(lib / "protected_qq"),
             "KOKOMI_DESKTOP_BACKGROUND": "1",
             "KOKOMI_VERIFY_ACCESSIBILITY_SETTINGS": "1",
         }
@@ -592,11 +593,26 @@ end if
                 jpg_exif[0x010E] = "1girl, golden hair, jpeg_takoma_marker"
                 jpg_im.save(jpg_path, format="JPEG", quality=92, exif=jpg_exif.tobytes())
 
+                # Add a synthetic TCC-protected QQ container image (distinct pixels)
+                prot_root = lib / "protected_qq"
+                prot_ori = prot_root / "Ori"
+                prot_ori.mkdir(parents=True)
+                prot_png = prot_ori / "protected_nai.png"
+                prot_im = picture()
+                ImageDraw.Draw(prot_im).rectangle((200, 10, 420, 180), fill=(40, 180, 220))
+                prot_meta = PngImagePlugin.PngInfo()
+                prot_meta.add_text("Software", "NovelAI")
+                prot_meta.add_text("Description", "1girl, blue ribbon, tcc_staged_marker")
+                prot_meta.add_text("Comment", json.dumps({"prompt": "1girl, blue ribbon, tcc_staged_marker", "steps": 28, "seed": 8888}))
+                prot_im.save(prot_png, format="PNG", pnginfo=prot_meta)
+                prot_bytes = prot_png.read_bytes()
+
                 records = scan(url, lib)
                 rec_id = records["pwa_test.png"]["id"]
                 jpg_rec = records["nai_exif.jpg"]
                 assert jpg_rec["source"] == "novelai", jpg_rec
                 jpg_id = jpg_rec["id"]
+                prot_id = records["protected_nai.png"]["id"]
 
                 # Case A: Admin-only PWA ignored -> browser tab focus
                 imp_admin = request(url, "/api/takoma_import", {"id": rec_id}, timeout=10)
@@ -675,6 +691,33 @@ end if
                 assert Path(pb_jpg_cp_info["path"]).resolve() == jpg_path.resolve(), pb_jpg_cp_info
                 re_cp_png = drop(url, pb_jpg_cp)
                 assert re_cp_png.get("source") == "novelai" and "jpeg_takoma_marker" in (re_cp_png.get("prompt") or ""), re_cp_png
+
+                # Verify TCC-protected container PNG stages cleanly into drop_cache/copy while unprotected PNG keeps original path
+                imp_unprot = request(url, "/api/takoma_import", {"id": rec_id}, timeout=10)
+                assert imp_unprot.get("ok") and imp_unprot.get("clipboard_intact") is True, imp_unprot
+                pb_unprot_info = json.loads(subprocess.check_output([str(readback), board, str(root / "pb_unprot.png")], timeout=5))
+                assert Path(pb_unprot_info["path"]).resolve() == nai_png.resolve(), pb_unprot_info
+
+                imp_prot = request(url, "/api/takoma_import", {"id": prot_id}, timeout=10)
+                assert imp_prot.get("ok") and imp_prot.get("clipboard_intact") is True, imp_prot
+                pb_prot_info = json.loads(subprocess.check_output([str(readback), board, str(root / "pb_prot.png")], timeout=5))
+                staged_imp_path = Path(pb_prot_info["path"]).resolve()
+                assert (Path(runtime) / "drop_cache" / "copy").resolve() in staged_imp_path.parents, staged_imp_path
+                assert prot_root.resolve() not in staged_imp_path.parents, staged_imp_path
+                try:
+                    prot_ori.chmod(0o000)
+                    assert staged_imp_path.read_bytes() == prot_bytes
+                    re_prot = drop(url, staged_imp_path)
+                    assert re_prot.get("source") == "novelai" and "tcc_staged_marker" in (re_prot.get("prompt") or ""), re_prot
+                finally:
+                    prot_ori.chmod(0o755)
+
+                cp_prot = request(url, "/api/copy_image", {"id": prot_id}, timeout=10)
+                assert cp_prot.get("ok") is True and cp_prot.get("with_bitmap") is True, cp_prot
+                pb_prot_cp_info = json.loads(subprocess.check_output([str(readback), board, str(root / "pb_prot_cp.png")], timeout=5))
+                staged_cp_path = Path(pb_prot_cp_info["path"]).resolve()
+                assert (Path(runtime) / "drop_cache" / "copy").resolve() in staged_cp_path.parents, staged_cp_path
+                assert staged_cp_path.read_bytes() == prot_bytes
 
                 # Verify real compiled Kokomi.DesktopBridge accessibility-status + /api/open_accessibility_settings
                 bridge_bin = Path(binary).parent / "Kokomi.DesktopBridge"

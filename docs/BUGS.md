@@ -17,6 +17,7 @@
 | `BUG-23` | 右侧栏信息排版 | `#sideMeta` 右侧定位按钮继承绝对定位且输出文字名，与「目录：Thumb 缩略图」重影 | ✅ 已解决 | 左列补「文件」标签、正文 `.meta-body` 独立块换行、右侧改紧凑文件夹图标（Chrome 几何回归防重） |
 | `BUG-24` | macOS 导入到 Takoma | AppleScript 在 Chrome `tell` 块误把 `tab` 解析为类名，且缺少浏览器 PWA 应用优先切换 | ✅ 已解决 | 改 `"focused\|"` + 补充 `NSAppleEventsUsageDescription`，新增运行/已装 PWA（Chromium XML 与 Safari bplist）优先直切与按生图 URL 精准过滤 |
 | `BUG-25` | macOS 自动粘贴与元数据 | macOS 点导入只切窗口不自动按 `⌘V`、提示条被盖住，且 JPG/WebP 转剪贴板丢 AI 参数 | ✅ 已解决 | 新增 `DesktopBridge` 实时前台核验、`⌘V` 自动粘贴、顶部无焦点浮层兜底与辅助功能设置直达，复用 `BuildMetadataPng` 保留非 PNG 参数 |
+| `BUG-26` | 容器图剪贴板粘贴 | QQ 容器图写原路径到剪贴板，浏览器无容器权限且优先读路径，致 `⌘V` 静默无反应 | ✅ 已解决 | `DesktopIntegration` 对 `Library/Containers` 等受保护路径先无损原子暂存到 `drop_cache/copy` 再写入剪贴板并保留最晚 24 份（含合成锁定目录回归） |
 | `ENV-01` | macOS 系统 / 存储 | 重签掉 TCC 权限；外置稀疏镜像随机 I/O 拖慢扫图与拷贝 | ⚠️ TCC 机制 / ✅ 已迁原生 APFS | 需重开关 TCC；已迁移至 `disk7s2` 原生 APFS（`182k` 遍历 `3.34 s` / 读 `686.1 MB/s` / 启动对账 `2.3 s`） |
 | `ENV-02` | NapCat 运行时 | 原版 `napcat.mjs` 注册登录监听过晚导致卡死无快速登录 | ✅ 本机已热修 | 升级外部 QCE 包时需复查 `.bak-pre-racefix` |
 | `ENV-03` | QQ 服务端 | 含大量撤回空洞的 20–40 万级大群需逐页向腾讯补拉，网络往返受限 | ⚠️ QQ 底层限制 | 提至 `500`/页约快 2 倍，极端大群仍需分批 |
@@ -90,6 +91,10 @@ Parallels Windows 11 实机通过 build.ps1 -BuildOnly -NoPause 编译主程序�
   - 在 `platform/macos/DesktopBridge.swift` 新增 `accessibility-status`、`paste-to-app` 与顶部无焦点提示条 `hud`：通过系统级 `AXUIElementCreateSystemWide()` + `RunLoop` 步进轮询确认真实前台窗口已切到目标 PWA/浏览器及页面标题就绪（新开窗口等待标题含 `Takoma`/`Image Generation` 并留出挂载缓冲），再次核对剪贴板 `changeCount` 未被篡改后用 `.privateState` 发送 `⌘V`。
   - 当系统未授予辅助功能权限时：每轮会话最多由系统官方弹窗引导一次，之后弹出不抢焦点的顶部悬浮提示条并在检索器 Toast 提供「打开辅助功能设置」（`POST /api/open_accessibility_settings`）直达系统设置。
   - 在 `platform/macos/DesktopIntegration.cs` 复用 `BuildMetadataPng` 为带参数的非 PNG 图片生成含完整 `tEXt` 元数据的 PNG 写入剪贴板（导入到 Takoma 时同步写出临时 `*_with_meta.png` 作 `.fileURL`；常规复制保留原 `.jpg`/`.webp` 文件路径）。并在 `tests/v2_adapters_qce.py` 与 `tests/contracts.py` 补全实机二进制辅助功能状态检查、各粘贴分支及 JPEG EXIF 参数往返回归。
+
+### `BUG-26` — QQ 容器目录图片写进剪贴板后在 Takoma / 浏览器按 `⌘V` 无反应（✅ 已解决）
+- **原因**：Chromium/Safari 在 macOS 剪贴板同时看到文件引用（`public.file-url` / `NSFilenamesPboardType`）和位图图像时，会刻意忽略 PNG 图像只读取磁盘文件。而 QQ 图片位于系统容器目录，普通浏览器不具备完全磁盘访问权限导致读取失败，前端在读取粘贴文件报错后静默无提示。
+- **方案**：在 `platform/macos/DesktopIntegration.cs` 新增 `RequiresMacClipboardStaging` 与 `StageMacClipboardBytes`：凡路径位于 `Library/Containers`、`Library/Group Containers`、`Library/Mail`、`Library/Messages`、`Library/Safari` 下的文件，在写入剪贴板时先原子暂存一份无容器权限限制的字节级副本到应用自身 `drop_cache/copy/<id>/` 并按最近使用清理（保留最新 24 份）；非受保护目录仍保持零多余拷贝。并在 `tests/v2_adapters_qce.py` 通过 `KOKOMI_TEST_TCC_PROTECTED_ROOT` + `chmod 000` 验证无原目录读权限时仍能完整粘贴与保留 NovelAI 参数。
 
 ## 一、QCE 桥接、重洗与双号实机验收闭环（2026-12-07）
 
