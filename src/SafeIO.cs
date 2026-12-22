@@ -163,7 +163,11 @@ namespace TiefseeFilterApp
         private static string AutoBackupRoot { get { return Path.Combine(DataDir, "backup_auto"); } }
         private static readonly string[] SmallDataFiles = new string[]
         {
+#if MACOS
             "tiefsee_filter_config.json", "image_stars.json", "qq_people.json", "qq_groups.json", "qce_export_state.json", "qce_synced_files.json"
+#else
+            "tiefsee_filter_config.json", "image_stars.json", "image_trash.json", "qq_people.json", "qq_groups.json", "qce_export_state.json", "qce_synced_files.json"
+#endif
         };
 
         private static void RunAutoBackup()

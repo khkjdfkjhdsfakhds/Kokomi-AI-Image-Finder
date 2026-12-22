@@ -14,19 +14,41 @@ internal readonly struct PosixFileIdentity
     public readonly long Size;
     public readonly long MtimeTicks;
     public readonly ushort Mode;
+    public readonly uint Uid;
 
-    public PosixFileIdentity(long dev, long ino, long size, long mtimeTicks, ushort mode)
+    public PosixFileIdentity(long dev, long ino, long size, long mtimeTicks, ushort mode, uint uid = 0)
     {
         Dev = dev;
         Ino = ino;
         Size = size;
         MtimeTicks = mtimeTicks;
         Mode = mode;
+        Uid = uid;
     }
 
     public bool IsRegularFile => (Mode & PosixFs.S_IFMT) == PosixFs.S_IFREG;
     public bool IsDirectory => (Mode & PosixFs.S_IFMT) == PosixFs.S_IFDIR;
     public bool IsSymlink => (Mode & PosixFs.S_IFMT) == PosixFs.S_IFLNK;
+    public ushort Permissions => (ushort)(Mode & 0x1FF);
+}
+
+internal readonly struct PosixVolumeIdentity
+{
+    public readonly string MountRoot;
+    public readonly long FsidLo;
+    public readonly long FsidHi;
+
+    public PosixVolumeIdentity(string mountRoot, long fsidLo, long fsidHi)
+    {
+        MountRoot = mountRoot ?? "";
+        FsidLo = fsidLo;
+        FsidHi = fsidHi;
+    }
+
+    public bool Matches(string expectedMountRoot, long expectedFsidLo, long expectedFsidHi)
+        => FsidLo == expectedFsidLo
+           && FsidHi == expectedFsidHi
+           && string.Equals(MountRoot, expectedMountRoot ?? "", StringComparison.Ordinal);
 }
 
 internal static class PosixFs
@@ -52,9 +74,26 @@ internal static class PosixFs
     internal const int EPERM = 1;
     internal const int ENOENT = 2;
     internal const int EACCES = 13;
+    internal const int EEXIST = 17;
+    internal const int EXDEV = 18;
+    internal const int ENOTDIR = 20;
     internal const int EISDIR = 21;
+    internal const int EROFS = 30;
     internal const int EWOULDBLOCK = 35;
     internal const int ELOOP = 62;
+    internal const int ENOTEMPTY = 66;
+
+    // Verified macOS arm64 Darwin constants (via cc offsetof/sizeof):
+    // sizeof(struct statfs) = 2168, f_fsid.val[0] @ 48, f_fsid.val[1] @ 52, f_mntonname @ 88 (1024 bytes).
+    internal const int DarwinStatFsSize = 2168;
+    internal const int DarwinStatFsFsidLoOffset = 48;
+    internal const int DarwinStatFsFsidHiOffset = 52;
+    internal const int DarwinStatFsMntOnNameOffset = 88;
+    internal const int DarwinStatFsMntOnNameLen = 1024;
+    internal const uint RENAME_EXCL = 0x00000004u;
+    internal const int AT_REMOVEDIR = 0x80;
+    internal const ushort ModeOwnerOnlyDir = 0x1C0; // 0700
+    internal const int SIGKILL = 9;
 
     // Exact macOS arm64 Darwin struct stat layout (verified via cc offsetof: sizeof = 144).
     [StructLayout(LayoutKind.Explicit, Size = 144)]
@@ -100,6 +139,33 @@ internal static class PosixFs
     [DllImport(LibSystem, EntryPoint = "rename", SetLastError = true)]
     private static extern int RenameUtf8([MarshalAs(UnmanagedType.LPUTF8Str)] string source, [MarshalAs(UnmanagedType.LPUTF8Str)] string destination);
 
+    [DllImport(LibSystem, EntryPoint = "fstatfs", SetLastError = true)]
+    private static extern int FStatFsRaw(int fd, [Out] byte[] buf);
+
+    [DllImport(LibSystem, EntryPoint = "openat", SetLastError = true)]
+    private static extern int OpenAtNoCreateRaw(int dirfd, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
+
+    [DllImport(LibSystem, EntryPoint = "mkdirat", SetLastError = true)]
+    private static extern int MkdirAtRaw(int dirfd, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, ushort mode);
+
+    [DllImport(LibSystem, EntryPoint = "renameatx_np", SetLastError = true)]
+    private static extern int RenameAtXNpRaw(
+        int fromfd, [MarshalAs(UnmanagedType.LPUTF8Str)] string from,
+        int tofd, [MarshalAs(UnmanagedType.LPUTF8Str)] string to,
+        uint flags);
+
+    [DllImport(LibSystem, EntryPoint = "unlinkat", SetLastError = true)]
+    private static extern int UnlinkAtRaw(int dirfd, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flag);
+
+    [DllImport(LibSystem, EntryPoint = "getuid")]
+    internal static extern uint GetUid();
+
+    [DllImport(LibSystem, EntryPoint = "getpid")]
+    private static extern int GetPidRaw();
+
+    [DllImport(LibSystem, EntryPoint = "kill", SetLastError = true)]
+    private static extern int KillRaw(int pid, int sig);
+
     private static PosixFileIdentity ToIdentity(in DarwinArm64Stat st)
     {
         long mtimeTicks = UnixEpochTicks + st.st_mtime_sec * TimeSpan.TicksPerSecond + (st.st_mtime_nsec / 100L);
@@ -108,7 +174,8 @@ internal static class PosixFs
             ino: unchecked((long)st.st_ino),
             size: st.st_size,
             mtimeTicks: mtimeTicks,
-            mode: st.st_mode);
+            mode: st.st_mode,
+            uid: st.st_uid);
     }
 
     internal static bool TryLStat(string path, out PosixFileIdentity identity, out int errno)
@@ -279,5 +346,255 @@ internal static class PosixFs
             }
             Thread.Sleep(50);
         }
+    }
+
+    internal static bool TryOpenDirNoFollow(string dirPath, out SafeFileHandle dirHandle, out int errno)
+    {
+        dirHandle = null;
+        errno = 0;
+        if (string.IsNullOrEmpty(dirPath))
+        {
+            errno = ENOENT;
+            return false;
+        }
+        int fd = OpenRaw(dirPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+        if (fd < 0)
+        {
+            errno = Marshal.GetLastPInvokeError();
+            return false;
+        }
+        dirHandle = new SafeFileHandle(new IntPtr(fd), ownsHandle: true);
+        return true;
+    }
+
+    internal static bool TryOpenAtNoFollow(SafeFileHandle dirHandle, string name, out SafeFileHandle fileHandle, out int errno)
+    {
+        fileHandle = null;
+        errno = 0;
+        if (dirHandle == null || dirHandle.IsInvalid || dirHandle.IsClosed || string.IsNullOrEmpty(name))
+        {
+            errno = ENOENT;
+            return false;
+        }
+        bool addedRef = false;
+        try
+        {
+            dirHandle.DangerousAddRef(ref addedRef);
+            int fd = OpenAtNoCreateRaw((int)dirHandle.DangerousGetHandle(), name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            if (fd < 0)
+            {
+                errno = Marshal.GetLastPInvokeError();
+                return false;
+            }
+            fileHandle = new SafeFileHandle(new IntPtr(fd), ownsHandle: true);
+            return true;
+        }
+        finally
+        {
+            if (addedRef) dirHandle.DangerousRelease();
+        }
+    }
+
+    internal static bool TryOpenDirAtNoFollow(SafeFileHandle dirHandle, string name, out SafeFileHandle subDirHandle, out int errno)
+    {
+        subDirHandle = null;
+        errno = 0;
+        if (dirHandle == null || dirHandle.IsInvalid || dirHandle.IsClosed || string.IsNullOrEmpty(name))
+        {
+            errno = ENOENT;
+            return false;
+        }
+        bool addedRef = false;
+        try
+        {
+            dirHandle.DangerousAddRef(ref addedRef);
+            int fd = OpenAtNoCreateRaw((int)dirHandle.DangerousGetHandle(), name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (fd < 0)
+            {
+                errno = Marshal.GetLastPInvokeError();
+                return false;
+            }
+            subDirHandle = new SafeFileHandle(new IntPtr(fd), ownsHandle: true);
+            return true;
+        }
+        finally
+        {
+            if (addedRef) dirHandle.DangerousRelease();
+        }
+    }
+
+    internal static bool TryMkdirAt(SafeFileHandle dirHandle, string name, ushort mode, out int errno)
+    {
+        errno = 0;
+        if (dirHandle == null || dirHandle.IsInvalid || dirHandle.IsClosed || string.IsNullOrEmpty(name))
+        {
+            errno = ENOENT;
+            return false;
+        }
+        bool addedRef = false;
+        try
+        {
+            dirHandle.DangerousAddRef(ref addedRef);
+            if (MkdirAtRaw((int)dirHandle.DangerousGetHandle(), name, mode) != 0)
+            {
+                errno = Marshal.GetLastPInvokeError();
+                return false;
+            }
+            return true;
+        }
+        finally
+        {
+            if (addedRef) dirHandle.DangerousRelease();
+        }
+    }
+
+    internal static bool TryRenameAtExcl(
+        SafeFileHandle fromDir, string fromName,
+        SafeFileHandle toDir, string toName,
+        out int errno)
+    {
+        errno = 0;
+        if (fromDir == null || fromDir.IsInvalid || fromDir.IsClosed ||
+            toDir == null || toDir.IsInvalid || toDir.IsClosed ||
+            string.IsNullOrEmpty(fromName) || string.IsNullOrEmpty(toName))
+        {
+            errno = ENOENT;
+            return false;
+        }
+        bool fromRef = false, toRef = false;
+        try
+        {
+            fromDir.DangerousAddRef(ref fromRef);
+            toDir.DangerousAddRef(ref toRef);
+            int rc = RenameAtXNpRaw(
+                (int)fromDir.DangerousGetHandle(), fromName,
+                (int)toDir.DangerousGetHandle(), toName,
+                RENAME_EXCL);
+            if (rc != 0)
+            {
+                errno = Marshal.GetLastPInvokeError();
+                return false;
+            }
+            return true;
+        }
+        finally
+        {
+            if (toRef) toDir.DangerousRelease();
+            if (fromRef) fromDir.DangerousRelease();
+        }
+    }
+
+    internal static bool TryUnlinkAt(SafeFileHandle dirHandle, string name, bool removeDir, out int errno)
+    {
+        errno = 0;
+        if (dirHandle == null || dirHandle.IsInvalid || dirHandle.IsClosed || string.IsNullOrEmpty(name))
+        {
+            errno = ENOENT;
+            return false;
+        }
+        bool addedRef = false;
+        try
+        {
+            dirHandle.DangerousAddRef(ref addedRef);
+            if (UnlinkAtRaw((int)dirHandle.DangerousGetHandle(), name, removeDir ? AT_REMOVEDIR : 0) != 0)
+            {
+                errno = Marshal.GetLastPInvokeError();
+                return false;
+            }
+            return true;
+        }
+        finally
+        {
+            if (addedRef) dirHandle.DangerousRelease();
+        }
+    }
+
+    internal static bool TryFStatFs(int fd, out PosixVolumeIdentity vol, out int errno, string diagnosticDirPath = null)
+    {
+        vol = default;
+        errno = 0;
+        if (fd < 0)
+        {
+            errno = ENOENT;
+            return false;
+        }
+        byte[] buf = new byte[DarwinStatFsSize];
+        if (FStatFsRaw(fd, buf) != 0)
+        {
+            errno = Marshal.GetLastPInvokeError();
+            return false;
+        }
+        int fsidLo = BitConverter.ToInt32(buf, DarwinStatFsFsidLoOffset);
+        int fsidHi = BitConverter.ToInt32(buf, DarwinStatFsFsidHiOffset);
+        int nul = Array.IndexOf(buf, (byte)0, DarwinStatFsMntOnNameOffset, DarwinStatFsMntOnNameLen);
+        int strLen = nul >= DarwinStatFsMntOnNameOffset ? (nul - DarwinStatFsMntOnNameOffset) : DarwinStatFsMntOnNameLen;
+        string mntOn = System.Text.Encoding.UTF8.GetString(buf, DarwinStatFsMntOnNameOffset, strLen);
+        vol = new PosixVolumeIdentity(mntOn, fsidLo, fsidHi);
+        if (TryApplyTestFsidOverride(diagnosticDirPath, ref vol))
+            return true;
+        return true;
+    }
+
+    internal static bool TryFStatFs(SafeFileHandle dirHandle, out PosixVolumeIdentity vol, out int errno, string diagnosticDirPath = null)
+    {
+        vol = default;
+        errno = 0;
+        if (dirHandle == null || dirHandle.IsInvalid || dirHandle.IsClosed)
+        {
+            errno = ENOENT;
+            return false;
+        }
+        bool addedRef = false;
+        try
+        {
+            dirHandle.DangerousAddRef(ref addedRef);
+            return TryFStatFs((int)dirHandle.DangerousGetHandle(), out vol, out errno, diagnosticDirPath);
+        }
+        finally
+        {
+            if (addedRef) dirHandle.DangerousRelease();
+        }
+    }
+
+    // Test-only env hook (strictly inactive when KOKOMI_TEST_TRASH_FSID_OVERRIDE is unset).
+    // Supports either inline "prefix|mount_root|fsid_lo|fsid_hi" or "@<file_path>" containing one rule per line.
+    private static bool TryApplyTestFsidOverride(string dirPath, ref PosixVolumeIdentity vol)
+    {
+        string spec = Environment.GetEnvironmentVariable("KOKOMI_TEST_TRASH_FSID_OVERRIDE");
+        if (string.IsNullOrEmpty(spec) || string.IsNullOrEmpty(dirPath)) return false;
+        string raw = spec;
+        if (spec.StartsWith("@", StringComparison.Ordinal))
+        {
+            string filePath = spec.Substring(1);
+            if (!File.Exists(filePath)) return false;
+            try { raw = File.ReadAllText(filePath); }
+            catch { return false; }
+        }
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        string normDir = dirPath.TrimEnd('/');
+        foreach (string line in raw.Split(new[] { '\r', '\n', ';' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            string[] parts = line.Trim().Split('|');
+            if (parts.Length != 4) continue;
+            string prefix = parts[0].TrimEnd('/');
+            if (prefix.Length == 0) continue;
+            if (string.Equals(normDir, prefix, StringComparison.Ordinal) ||
+                normDir.StartsWith(prefix + "/", StringComparison.Ordinal))
+            {
+                if (long.TryParse(parts[2], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out long lo) &&
+                    long.TryParse(parts[3], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out long hi))
+                {
+                    vol = new PosixVolumeIdentity(parts[1], lo, hi);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    internal static void KillSelfSigKillForTest()
+    {
+        KillRaw(GetPidRaw(), SIGKILL);
+        Environment.FailFast("Test crash injection SIGKILL fallback");
     }
 }

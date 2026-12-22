@@ -100,7 +100,7 @@ namespace TiefseeFilterApp
                         string p = kv.Key; CacheEntry ce = kv.Value;
                         int li = -1;
                         for (int i = 0; i < roots.Count; i++) if (p.StartsWith(roots[i], PathComparison)) { li = i; break; }
-                        if (li < 0) continue;
+                        if (li < 0 || IsTrashed(p)) continue;
                         string m = ExtractNtqqMd5Key(p);
                         string key = !string.IsNullOrEmpty(m) ? "m:" + m.ToLowerInvariant() : "p:" + PathKey(p) + "|" + ce.t + "|" + ce.s;
                         SimEntry e;

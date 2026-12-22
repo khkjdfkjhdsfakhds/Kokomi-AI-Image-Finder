@@ -415,6 +415,7 @@ namespace TiefseeFilterApp
                     {
 #if MACOS
                         if ((sub.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                        if (sub.Name.StartsWith(TrashStageDirPrefix, StringComparison.Ordinal)) continue;
 #endif
                         if (!sub.Name.Equals(ViewDirName, StringComparison.OrdinalIgnoreCase) && IsQqDirectoryWhitelisted(sub.FullName))
                             stack.Push(sub);
@@ -451,7 +452,11 @@ namespace TiefseeFilterApp
                         if (IsAppleDouble(fi.Name) || (fi.Attributes & FileAttributes.ReparsePoint) != 0) continue;
 #endif
                         string ext = fi.Extension;
+#if MACOS
                         if (!string.IsNullOrEmpty(ext) && ImageExts.Contains(ext) && fi.Length > 0) local.Add(fi);
+#else
+                        if (!string.IsNullOrEmpty(ext) && ImageExts.Contains(ext) && fi.Length > 0 && !IsTrashed(fi.FullName)) local.Add(fi);
+#endif
                     }
                 }
                 catch (UnauthorizedAccessException ex) { Interlocked.Increment(ref denied); LogWarn("枚举目录无权限 " + dirs[i].FullName + "：" + ex.Message); }
@@ -671,7 +676,7 @@ namespace TiefseeFilterApp
                             ShouldIncludePredicate = (ref FileSystemEntry entry) =>
                             {
                                 if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) return false;
-                                if (entry.IsDirectory) return !entry.FileName.Equals(ViewDirName, StringComparison.OrdinalIgnoreCase);
+                                if (entry.IsDirectory) return !entry.FileName.Equals(ViewDirName, StringComparison.OrdinalIgnoreCase) && !entry.FileName.StartsWith(TrashStageDirPrefix, StringComparison.Ordinal);
                                 return canContainImages
                                     && !IsAppleDoubleSpan(entry.FileName)
                                     && IsImageExtSpan(entry.FileName)

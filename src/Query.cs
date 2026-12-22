@@ -204,6 +204,8 @@ namespace TiefseeFilterApp
 
         private static List<ImageRecord> FilterMatchedRecords(FilterSpec spec)
         {
+            if (string.Equals((spec.source ?? "").Trim(), "trash", StringComparison.OrdinalIgnoreCase))
+                return FilterRecordsFromSnapshot(TrashRecords(), spec);
             List<ImageRecord> snapshot;
             lock (_stateLock) { snapshot = new List<ImageRecord>(_records); }
             return FilterRecordsFromSnapshot(snapshot, spec);
@@ -309,10 +311,10 @@ namespace TiefseeFilterApp
             foreach (var r in snapshot)
             {
                 if (onlyIds != null && !onlyIds.Contains(r.id)) continue;
-                // 过滤图（占位元数据）：来源「过滤图」只看命中规则的；总开关打开时命中的图在其它来源里都不出现
+                // 过滤图（占位元数据）：来源「过滤图」只看命中规则的；总开关打开时命中的图在其它来源里都不出现（回收站不受过滤图隐藏）
                 if (normSrc == "filtered") { if (PhRuleOf(r) == null) continue; }
-                else if (phOn && PhRuleOf(r) != null) continue;
-                if (normSrc == "filtered") { }
+                else if (phOn && normSrc != "trash" && PhRuleOf(r) != null) continue;
+                if (normSrc == "filtered" || normSrc == "trash") { }
                 else if (normSrc == "anim") { if (!IsAnimRecord(r)) continue; }       // 动图（GIF / WebP，按文件内容识别）
                 else if (normSrc == "ai") { if (r.source == "none" && !IsTomatoRecord(r) && !IsAnimRecord(r)) continue; }
                 else if (normSrc == "tomato") { if (!(r.source == "none" && IsTomatoRecord(r))) continue; }
@@ -365,6 +367,14 @@ namespace TiefseeFilterApp
                     if (!ok) continue;
                 }
                 matched.Add(r);
+            }
+            if (normSrc == "trash" && (string.IsNullOrEmpty(spec.sort) || spec.sort == "new" || spec.sort == "old"))
+            {
+                var at = TrashTimes();
+                Func<ImageRecord, long> t = delegate(ImageRecord r) { long v; return at.TryGetValue(r.id, out v) ? v : 0; };
+                return spec.sort == "old"
+                    ? matched.OrderBy(t).ThenBy(r => r.mtime).ToList()
+                    : matched.OrderByDescending(t).ThenByDescending(r => r.mtime).ToList();
             }
             return SortRecords(matched, spec.sort);
         }
@@ -560,6 +570,8 @@ namespace TiefseeFilterApp
             var d = ItemJsonCoreLocked(r, starSnap, acctLabels);
             if (r.source == "none" && IsTomatoRecord(r)) d["tomato"] = true; // 小番茄混淆图（显示还原后的样子）
             if (IsAnimRecord(r)) d["anim"] = r.anim == 'w' ? "webp" : "gif"; // 动图：卡片上标「动图」
+            var tr = TrashInfoOf(r.id);
+            if (tr != null) d["trash"] = tr;
             string ph = PhRuleOf(r);
             if (ph != null) d["ph"] = ph;                       // 命中的过滤规则（右栏提示「命中过滤规则」）
             else if (r.phExcRule != null) d["ph_exc"] = r.phExcRule; // 本来会命中，用户标了「不是占位图」
@@ -869,12 +881,12 @@ namespace TiefseeFilterApp
         private static ImageRecord GetRecordById(int id)
         {
 #if MACOS
-            ImageRecord direct = GetDropRecord(id) ?? GetForeignRecord(id);
+            ImageRecord direct = GetTrashRecord(id) ?? GetDropRecord(id) ?? GetForeignRecord(id);
             if (direct != null) return direct;
             return GetLibraryRecordByIdMac(id);
 #else
             lock (_stateLock) { ImageRecord rec; if (_recordsById.TryGetValue(id, out rec)) return rec; }
-            return GetDropRecord(id) ?? GetForeignRecord(id); // 拖进网页查看的临时图片（DropInspect.cs）/ 找相似图时其它图库里的图（SimGlobal.cs）
+            return GetTrashRecord(id) ?? GetDropRecord(id) ?? GetForeignRecord(id); // 临时回收站 / 拖进网页查看的临时图片 / 其它图库里的图
 #endif
         }
     }

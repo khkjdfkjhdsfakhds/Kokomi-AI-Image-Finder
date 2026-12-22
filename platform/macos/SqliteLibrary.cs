@@ -198,14 +198,15 @@ internal static partial class Program
         if (normRoots.Count == 0) return list;
         var seenFileIds = normRoots.Count > 1 ? new HashSet<long>() : null;
 
-        IntPtr stmt = SqliteNative.PrepareOrThrow(db, @"
+        IntPtr stmt = SqliteNative.PrepareOrThrow(db, $@"
             SELECT f.file_id, f.path, f.account_id, f.mtime, f.size, f.source, f.model, f.family,
                    f.display_hint, f.origin_tag, f.qq_media_key, f.content_md5, f.sender_qq, f.chat_time,
                    EXISTS(SELECT 1 FROM file_payload fp WHERE fp.file_id = f.file_id AND fp.prompt != ''),
                    COALESCE(fa.anim_kind, ''), COALESCE(fa.tomato_state, -1), COALESCE(fa.tomato_dir, 0), COALESCE(fa.tomato_src_path, '')
             FROM file f
             LEFT JOIN file_analysis fa ON fa.file_id = f.file_id AND fa.mtime = f.mtime AND fa.size = f.size
-            WHERE f.path >= ?1 AND f.path < ?2;");
+            WHERE f.path >= ?1 AND f.path < ?2
+              AND {ActiveTrashExcludeFileSql("f")};");
         try
         {
             foreach (string nr in normRoots)
@@ -2422,6 +2423,8 @@ internal static partial class Program
         pageSize = ClampPageSize(pageSize);
         if (spec.similar_to > 0)
             return QuerySimilarRecordsMac(spec, page, pageSize);
+        if (string.Equals((spec.source ?? "").Trim(), "trash", StringComparison.OrdinalIgnoreCase))
+            return QueryTrashRecordsMac(spec, page, pageSize);
 
         var ctx = PrepareQueryContextMac(spec);
         var transMatches = FilterTransientRecords(spec);
@@ -2688,6 +2691,8 @@ internal static partial class Program
         };
         if (r.source == "none" && (preTomato ?? IsTomatoRecord(r))) d["tomato"] = true;
         if (IsAnimRecord(r)) d["anim"] = r.anim == 'w' ? "webp" : "gif";
+        var tr = TrashInfoOf(r.id);
+        if (tr != null) d["trash"] = tr;
         bool isLocalSqlite = r._fileId > 0 && ForeignLibName(r.id) == null && r.origin_tag != "drop";
         string ph = isLocalSqlite ? (string.IsNullOrEmpty(r.phRule) ? null : r.phRule) : PhRuleOf(r);
         if (ph != null) d["ph"] = ph;
@@ -2912,6 +2917,8 @@ internal static partial class Program
 
     private static List<ImageRecord> ResolveTargetRecordsMac(FilterSpec spec, List<int> ids)
     {
+        if (string.Equals((spec.source ?? "").Trim(), "trash", StringComparison.OrdinalIgnoreCase))
+            return ResolveTrashTargetRecordsMac(spec, ids);
         var ctx = PrepareQueryContextMac(spec);
         var transMatches = FilterTransientRecords(spec);
         var matchedIds = new List<int>();
@@ -3313,9 +3320,10 @@ internal static partial class Program
             }
         }
 
+        string trashExcludeSql = ActiveTrashExcludeFileSql("f");
         if (md5Keys.Count > 0)
         {
-            using var stmt = new SqliteStmtScope(db, selectCols + "WHERE f.qq_media_key = ?1;");
+            using var stmt = new SqliteStmtScope(db, selectCols + $"WHERE f.qq_media_key = ?1 AND {trashExcludeSql};");
             foreach (string m in md5Keys)
             {
                 SqliteNative.Reset(stmt.Stmt);
@@ -3326,7 +3334,7 @@ internal static partial class Program
         }
         if (fileIds.Count > 0)
         {
-            using var stmt = new SqliteStmtScope(db, selectCols + "WHERE f.file_id = ?1;");
+            using var stmt = new SqliteStmtScope(db, selectCols + $"WHERE f.file_id = ?1 AND {trashExcludeSql};");
             foreach (long fid in fileIds)
             {
                 SqliteNative.Reset(stmt.Stmt);

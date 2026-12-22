@@ -636,11 +636,10 @@ internal static partial class Program
         ");
     }
 
-    private static bool HasAllV2SchemaLocked(IntPtr db)
+    private static bool HasNonTrashV2SchemaLocked(IntPtr db)
     {
         if (!HasTableLocked(db, "file") || !HasTableLocked(db, "file_payload") ||
-            !HasTableLocked(db, "file_analysis") || !HasTableLocked(db, "library_image") ||
-            !HasTableLocked(db, "trash_item") || !HasTableLocked(db, "trash_file"))
+            !HasTableLocked(db, "file_analysis") || !HasTableLocked(db, "library_image"))
             return false;
 
         var fCols = GetTableColumnsLocked(db, "file");
@@ -961,13 +960,17 @@ internal static partial class Program
             else
             {
                 ApplyRuntimeConnectionPragmasLocked(_cacheDb);
-                if (!HasAllV2SchemaLocked(_cacheDb))
+                // Do NOT silently recreate dropped/corrupted trash_item/trash_file on an already-v2 DB;
+                // InitializeTrashOnStartupMac() detects missing/corrupt trash tables and locks out (_trashBlocked=true).
+                if (!HasNonTrashV2SchemaLocked(_cacheDb))
                 {
                     SqliteNative.ExecOrThrow(_cacheDb, "BEGIN IMMEDIATE;");
                     bool committed = false;
                     try
                     {
-                        EnsureSchemaV2TablesLocked(_cacheDb);
+                        EnsureSourceSightingColumnsLocked(_cacheDb);
+                        EnsureSchemaV2PlaceholderColumnsLocked(_cacheDb);
+                        EnsureSchemaV2ExtensionColumnsAndIndexesLocked(_cacheDb);
                         SqliteNative.ExecOrThrow(_cacheDb, "COMMIT;");
                         committed = true;
                     }
@@ -2693,11 +2696,12 @@ internal static partial class Program
         lock (_cacheFileLock)
         {
             IntPtr db = EnsureCacheDbOpenedLocked();
-            IntPtr stmt = SqliteNative.PrepareOrThrow(db, @"
+            IntPtr stmt = SqliteNative.PrepareOrThrow(db, $@"
                 SELECT f.file_id, f.path, f.mtime, f.size, f.source, f.qq_media_key,
                        COALESCE(fa.sim_state, -1), COALESCE(fa.sim_p, 0), COALESCE(fa.sim_d, 0)
                 FROM file f
-                LEFT JOIN file_analysis fa ON fa.file_id = f.file_id AND fa.mtime = f.mtime AND fa.size = f.size;");
+                LEFT JOIN file_analysis fa ON fa.file_id = f.file_id AND fa.mtime = f.mtime AND fa.size = f.size
+                WHERE {ActiveTrashExcludeFileSql("f")};");
             try
             {
                 while (SqliteNative.Step(stmt) == SqliteNative.Row)

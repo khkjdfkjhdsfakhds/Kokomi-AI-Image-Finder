@@ -21,6 +21,7 @@ namespace TiefseeFilterApp
         private static readonly ConcurrentDictionary<string, DateTime> _pendingDeletes = new ConcurrentDictionary<string, DateTime>(PathComparer);
         private static readonly ConcurrentDictionary<string, int> _watchRetries = new ConcurrentDictionary<string, int>(PathComparer);
         private static readonly ConcurrentDictionary<string, int> _watcherOverflows = new ConcurrentDictionary<string, int>(PathComparer);
+        private static readonly Dictionary<string, int> _reuseIdByPath = new Dictionary<string, int>(PathComparer); // 在 _stateLock 内访问
         private static readonly Dictionary<string, int> _reuseIdByMd5 = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase); // 在 _stateLock 内访问
         private static int _watchVersion = 0;      // 监控造成的数据变化次数（前端据此显示「有 N 张新图」而不是直接重排）
         private static int _watchAddedTotal = 0;   // 监控累计新增的图片数
@@ -388,6 +389,7 @@ namespace TiefseeFilterApp
             if (sender is FileSystemWatcher watcher && watcher.IncludeSubdirectories &&
                 !string.IsNullOrEmpty(path) &&
                 path.IndexOf(ViewDirName, StringComparison.OrdinalIgnoreCase) < 0 &&
+                !IsTrashStagingPath(path) &&
                 !IsTempOrNoiseFilePathMac(path) &&
                 !IsWatchableImagePath(path) &&
                 IsQqDirectoryWhitelisted(path) &&
@@ -468,6 +470,7 @@ namespace TiefseeFilterApp
         {
             if (string.IsNullOrEmpty(fullPath) || fullPath.IndexOf(ViewDirName, StringComparison.OrdinalIgnoreCase) >= 0) return false;
 #if MACOS
+            if (IsTrashStagingPath(fullPath)) return false;
             if (IsAppleDouble(Path.GetFileName(fullPath))) return false;
 #endif
             if (!IsQqFilePathWhitelisted(fullPath)) return false;
@@ -865,6 +868,9 @@ namespace TiefseeFilterApp
             {
                 string ownerRoot = FindOwningRoot(fp, readableRoots);
                 if (ownerRoot == null) continue; // 旧目录或无权限目录的事件
+#if !MACOS
+                if (IsTrashed(fp)) continue; // 在回收站里（ImageTrash.cs）
+#endif
                 if (deniedDuringReady.Contains(ownerRoot)) continue;
                 try
                 {
@@ -1078,7 +1084,7 @@ namespace TiefseeFilterApp
             var missingDeletes = new List<string>();
             foreach (string p in deletes)
             {
-                if (!File.Exists(p)) missingDeletes.Add(p); // 删除后又被写回来了，交给新增流程（锁外检查磁盘）
+                if (!File.Exists(p) || IsTrashed(p)) missingDeletes.Add(p); // 删除后又被写回来了，交给新增流程（锁外检查磁盘）
             }
             // Keep all paths here so the watcher can promote a hidden duplicate after deletion.
             var reevaluate = new List<string>();
@@ -1159,7 +1165,8 @@ namespace TiefseeFilterApp
                         continue;
                     }
                     int reuse;
-                    if (dedupe && !string.IsNullOrEmpty(nr.md5) && _reuseIdByMd5.TryGetValue(nr.md5, out reuse) && !_recordsById.ContainsKey(reuse)) { nr.id = reuse; _reuseIdByMd5.Remove(nr.md5); }
+                    if (_reuseIdByPath.TryGetValue(nr.path, out reuse) && !_recordsById.ContainsKey(reuse)) { nr.id = reuse; _reuseIdByPath.Remove(nr.path); }
+                    else if (dedupe && !string.IsNullOrEmpty(nr.md5) && _reuseIdByMd5.TryGetValue(nr.md5, out reuse) && !_recordsById.ContainsKey(reuse)) { nr.id = reuse; _reuseIdByMd5.Remove(nr.md5); }
                     else nr.id = Interlocked.Increment(ref _nextRecordId);
                     _recordsById[nr.id] = nr;
                     _recByPath[nr.path] = nr;

@@ -348,6 +348,10 @@ namespace TiefseeFilterApp
                             { "unmatched_ai_count", _unmatchedAiCount },
                             // 监控造成的变化：前端据此显示「有 N 张新图」提示条，而不是直接重排页面
                             { "watch_version", _watchVersion }, { "watch_added", _watchAddedTotal },
+                            { "trash_count", _trashCount }, { "trash_version", _trashVersion },
+#if MACOS
+                            { "trash_blocked", _trashBlocked },
+#endif
                             { "tomato_version", _tomatoVersion },   // 后台新认出了小番茄混淆图：网页刷新这一页的缩略图和标注
 #if MACOS
                             { "tomato_count", _tomatoCount }, { "tomato_done", _tomatoDone }, { "tomato_total", _tomatoTotal }, { "tomato_running", _tomatoRunning },
@@ -731,6 +735,10 @@ namespace TiefseeFilterApp
                     return;
                 }
                 if (path == "/api/undo_move") { SendJson(ns, UndoLastMove()); return; }
+                // 删除图片 = 放进临时回收站（ImageTrash.cs / MacTrash.cs），24 小时后才彻底删除；期间可以还原
+                if (path == "/api/delete_images") { SendJson(ns, MoveToTrash(body)); return; }
+                if (path == "/api/trash/restore") { SendJson(ns, RestoreTrash(body)); return; }
+                if (path == "/api/trash/purge") { SendJson(ns, PurgeTrashNow(body)); return; }
                 if (path == "/api/count")
                 {
                     var ids = GetBodyIntList(body, "ids");

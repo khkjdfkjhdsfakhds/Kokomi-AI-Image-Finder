@@ -44,6 +44,7 @@ internal static partial class Program
             {
                 LoadConfig();
                 InitializeCacheDbOnStartupMac();
+                InitializeTrashOnStartupMac();
                 CleanupDropDir();
                 CleanupLeftoverViewDirsOnStartup();
                 new Thread(StartupBackgroundWork) { IsBackground = true, Name = "Startup" }.Start();

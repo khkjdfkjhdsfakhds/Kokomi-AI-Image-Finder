@@ -168,6 +168,7 @@ namespace TiefseeFilterApp
             url = "http://127.0.0.1:" + Port;   // 默认端口被别的程序占用时可能换了端口（PortGuard.cs）
 
             LoadConfig();
+            LoadTrash(); // 先载入回收站记录，再开始扫描，免得把回收站里的图又扫进列表
             LogInfo(string.Format("启动 版本={5}（{6} 编译） pid={0} 端口={1} 监听句柄防继承={2} dev={3} 目录={4}", Process.GetCurrentProcess().Id, Port, _listenerNoInherit, _devMode, AppDir, AppVersionText, KokomiBuild.BuildInfo.BuiltAt));
             // 启动即在后台：自动备份 → 清理上次残留的翻看队列 → 载入缓存与来源档案并扫描上次的图库（打开网页时通常已经可用，审查 P2）
             var startupThread = new Thread(StartupBackgroundWork) { IsBackground = true, Name = "Startup", Priority = ThreadPriority.BelowNormal };
@@ -276,6 +277,7 @@ namespace TiefseeFilterApp
                 else if (a.Equals("--no-browser", StringComparison.OrdinalIgnoreCase)) _openBrowserOnStart = false;
                 else if (a.Equals("--dev", StringComparison.OrdinalIgnoreCase)) _devMode = true;
                 else if (a.Equals("--update-no-github", StringComparison.OrdinalIgnoreCase)) _updNoGithubForTest = true;   // 测试检查更新的 Gitee 备用
+                else if (a.StartsWith("--trash-seconds=", StringComparison.OrdinalIgnoreCase) && int.TryParse(a.Substring(16), out p) && p > 0) _trashSecondsOverride = p;
                 else if (a.StartsWith("--warm-seconds=", StringComparison.OrdinalIgnoreCase) && int.TryParse(a.Substring(15), out p) && p > 0) _warmKeepSecondsOverride = p;
             }
         }

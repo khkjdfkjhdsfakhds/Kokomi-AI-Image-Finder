@@ -153,7 +153,22 @@ def test(binary):
             assert item_id in request(url, "/api/tomato_flags", {"ids": [item_id]})["ids"]
             assert request(url, "/api/tomato_mark", {"id": item_id, "tomato": False})["ok"]
             assert not request(url, "/api/tomato_flags", {"ids": [item_id]})["ids"]
-            print("PASS thumbnail-cache removal and Tomato manual override")
+
+            # Exercise Temporary Trash HTTP contracts (/api/delete_images, /api/trash/restore, /api/trash/purge)
+            trash_copy = a / "trash_contract.png"
+            picture().save(trash_copy)
+            trash_rec = scan(url, a)["trash_contract.png"]
+            run_id = request(url, "/api/scan_status")["run_id"]
+            assert request(url, "/api/delete_images", {"ids": [trash_rec["id"]], "run_id": run_id})["ok"]
+            trash_items = request(url, "/api/query", {"source": "trash", "page": 1, "page_size": 50})["items"]
+            assert len(trash_items) == 1, trash_items
+            assert request(url, "/api/trash/restore", {"ids": [trash_items[0]["id"]], "run_id": run_id})["ok"]
+            restored_rec = scan(url, a)["trash_contract.png"]
+            assert request(url, "/api/delete_images", {"ids": [restored_rec["id"]], "run_id": run_id})["ok"]
+            trash_items2 = request(url, "/api/query", {"source": "trash", "page": 1, "page_size": 50})["items"]
+            assert request(url, "/api/trash/purge", {"ids": [trash_items2[0]["id"]], "run_id": run_id})["ok"]
+            assert not trash_copy.exists()
+            print("PASS thumbnail-cache removal, Tomato manual override, and Temporary Trash contracts")
 
             exports = home / "exports"
             exports.mkdir()
