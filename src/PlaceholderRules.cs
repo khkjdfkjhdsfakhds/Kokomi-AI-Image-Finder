@@ -36,6 +36,8 @@ namespace TiefseeFilterApp
         public int AW = -1, AH = -1;         // 图片实际像素
         public double Steps = double.NaN, Cfg = double.NaN;
         public string Seed, Sampler, Software;
+        public bool GenOld;                  // 以前读的，还不认 Takoma：代号先照用，后台再读一次
+        public string Gen;                   // NAI 生成方式的代号（PromptDetail.cs FillNaiGens，k = Takoma 出的图）；null = 还没读过，空 = 普通文生图 / 不是 NAI
     }
 
     internal static partial class Program
@@ -73,6 +75,7 @@ namespace TiefseeFilterApp
                 new PhRule { id = "d-phrase", name = "占位短语", conditions = { c("positive", "eq_any", "There's nothing here\nnothing\nnope\n19irl, 5olo\nfuckfuckfuck") } },
                 new PhRule { id = "d-noversion", name = "模型只写 NovelAI + 种子 0", conditions = { c("source", "eq", "novelai"), c("model", "eq_any", "NovelAI"), c("seed", "eq_any", "0") } },
                 new PhRule { id = "d-zero", name = "参数尺寸为 0", conditions = { c("size", "zero", "") } },
+                new PhRule { id = "d-empty", name = "NAI 图没有任何提示词", conditions = { c("source", "eq", "novelai"), c("all_chars", "lt", "1"), c("negative", "empty", "") } },
                 new PhRule { id = "d-software", name = "不是生图软件", conditions = { c("software", "eq_any", "图片管理器") } },
             };
         }
@@ -160,7 +163,7 @@ namespace TiefseeFilterApp
                 string[] lines = (c.value ?? "").Replace("\r", "").Split('\n').Select(x => x.Trim()).Where(x => x.Length > 0).ToArray();
                 if (c.op == "eq_any" || c.op == "not_any")
                     cc.EqSet = new HashSet<string>(lines.Select(x => c.field == "seed" ? x : NormPh(x)), StringComparer.Ordinal);
-                else if (c.op == "contains_any") cc.ContainsList = lines.Select(x => x.ToLowerInvariant()).ToList();
+                else if (c.op == "contains_any") cc.ContainsList = lines.Select(x => NormQuotes(x.ToLowerInvariant())).ToList();
                 else if (c.op == "regex") cc.Re = new Regex(c.value ?? "", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
                 else if (!PhNoValueOps.Contains(c.op) && c.field != "source") double.TryParse((c.value ?? "").Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out cc.Num);
                 cr.Conds.Add(cc);
@@ -175,13 +178,21 @@ namespace TiefseeFilterApp
             return list;
         }
 
-        /// <summary>「等于」比较用：不分大小写、合并空白、去掉首尾空格和末尾的省略号 / 感叹号等标点。</summary>
+        /// <summary>弯引号 / 撇号统一成直的（’ ‘ ′ → '，“ ” ″ → "）：There’s nothing here 和 There's nothing here 算一样（v1.46）。</summary>
+        internal static string NormQuotes(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return s ?? "";
+            return s.Replace('\u2019', '\'').Replace('\u2018', '\'').Replace('\u2032', '\'').Replace('\uFF07', '\'')
+                    .Replace('\u201C', '"').Replace('\u201D', '"').Replace('\u2033', '"').Replace('\uFF02', '"');
+        }
+
+        /// <summary>「等于」比较用：不分大小写、合并空白、引号统一、去掉首尾空格和末尾的省略号 / 感叹号等标点。</summary>
         internal static string NormPh(string s)
         {
             if (string.IsNullOrEmpty(s)) return "";
             var sb = new StringBuilder(s.Length);
             bool space = false;
-            foreach (char ch in s.Trim())
+            foreach (char ch in NormQuotes(s).Trim())
             {
                 char c = ch == '　' ? ' ' : ch;
                 if (char.IsWhiteSpace(c)) { if (!space) sb.Append(' '); space = true; continue; }
@@ -195,45 +206,61 @@ namespace TiefseeFilterApp
         internal sealed class PhInput
         {
             public string Source = "none", Model = "", Positive = "", Negative = "";
+            public string Extra = ""; // 主提示词以外、图里另外写着的正向文字（Description / prompt 和主提示词不一样时才有），只有「包含」会看它
             public int Characters, Tags, PosChars, AllChars; // AllChars = 正向 + 所有角色正向提示词的字数（不算负向）
             public PhParams Params;
         }
 
+        private static readonly Regex PhCharLineRe = new Regex(@"^\[角色\d+( 负向)?\]", RegexOptions.Compiled);
         private static readonly Regex PhWeightRe = new Regex(@"-?\d+(?:\.\d+)?::|::|[{}\[\]()]|:\s*-?\d+(?:\.\d+)?\s*$", RegexOptions.Compiled);
 
-        /// <summary>按缓存提示词的格式拆开：开头可能有「[隐写识别]」；「[UC] 」行 = 负向；「[角色N] 」行 = 角色词（「[角色N 负向] 」不算）；其余是正向。</summary>
+        /// <summary>
+        /// 按缓存提示词的格式拆开：开头可能有「[隐写识别]」；「[UC] 」= 负向；「[角色N] 」= 角色词（「[角色N 负向] 」不算）；其余是正向。
+        /// 有「[主提示词] 」时正向就是它（和右栏显示的一致），前面的文字放进 Extra。
+        /// </summary>
         internal static PhInput BuildPhInput(string source, string model, string prompt, PhParams prm)
         {
             var inp = new PhInput { Source = source ?? "none", Model = model ?? "", Params = prm };
             string text = prompt ?? "";
             if (text.StartsWith("[隐写识别]", StringComparison.Ordinal)) text = text.Substring("[隐写识别]".Length);
-            var pos = new StringBuilder(); var neg = new StringBuilder();
+            var pos = new StringBuilder(); var neg = new StringBuilder(); var main = new StringBuilder();
+            const int SecPos = 0, SecNeg = 1, SecChar = 2, SecSkip = 3, SecMain = 4;
+            int sec = SecPos;
             foreach (string raw in text.Split('\n'))
             {
                 string l = raw.TrimEnd('\r');
-                if (l.StartsWith("[UC]", StringComparison.Ordinal)) { neg.Append(l.Substring(4).Trim()).Append('\n'); continue; }
-                if (l.StartsWith("[角色", StringComparison.Ordinal))
+                if (l.StartsWith("[UC]", StringComparison.Ordinal)) { sec = SecNeg; l = l.Substring(4).Trim(); }
+                else if (l.Length > 0 && l[0] == '[' && PhCharLineRe.IsMatch(l))
                 {
                     int close = l.IndexOf(']');
-                    if (close > 0 && l.Substring(0, close).IndexOf("负向", StringComparison.Ordinal) < 0)
-                    {
-                        inp.Characters++;
-                        inp.AllChars += PhCountChars(l.Substring(close + 1));
-                    }
-                    continue;
+                    sec = l.Substring(0, close).IndexOf("负向", StringComparison.Ordinal) < 0 ? SecChar : SecSkip;
+                    if (sec == SecChar) inp.Characters++;
+                    l = l.Substring(close + 1);
                 }
-                if (l.Trim() == "---") continue; // ComfyUI 没追踪到时的分隔线
-                pos.Append(l).Append('\n');
+                else if (l.StartsWith("[主提示词]", StringComparison.Ordinal)) { sec = SecMain; l = l.Substring(6).Trim(); }
+                else if (l.StartsWith("Negative prompt:", StringComparison.Ordinal)) { sec = SecNeg; l = l.Substring(16).Trim(); }
+                else if (l.StartsWith("Steps: ", StringComparison.Ordinal)) sec = SecSkip;
+                if (sec == SecNeg) neg.Append(l).Append('\n');
+                else if (sec == SecMain) main.Append(l).Append('\n');
+                else if (sec == SecChar) inp.AllChars += PhCountChars(l);
+                else if (sec == SecPos && l.Trim() != "---") pos.Append(l).Append('\n'); // --- = ComfyUI 没追踪到时的分隔线
             }
-            inp.Positive = pos.ToString().Trim();
+            inp.Positive = main.Length > 0 ? main.ToString().Trim() : pos.ToString().Trim();
+            if (main.Length > 0) inp.Extra = pos.ToString().Trim();
             inp.Negative = neg.ToString().Trim();
             int tags = 0;
             foreach (string t in inp.Positive.Split(new[] { ',', '，', '\n', '、' }, StringSplitOptions.None))
-                if (PhWeightRe.Replace(t, "").Trim().Length > 0) tags++;
+                if (PhHasWord(t) || PhWeightRe.Replace(t, "").Trim().Length > 0) tags++;
             inp.Tags = tags;
             inp.PosChars = PhCountChars(inp.Positive);
             inp.AllChars += inp.PosChars;
             return inp;
+        }
+
+        private static bool PhHasWord(string t)
+        {
+            for (int i = 0; i < t.Length; i++) if (char.IsLetter(t[i])) return true;
+            return false;
         }
 
         /// <summary>字数：不算空白，emoji 这类两个编码单元的字算一个。</summary>
@@ -270,9 +297,15 @@ namespace TiefseeFilterApp
             text = text ?? "";
             switch (c.Op)
             {
-                case "eq_any": return c.EqSet != null && c.EqSet.Contains(NormPh(text));
+                case "eq_any":
+                    if (c.EqSet == null) return false;
+                    if (c.EqSet.Contains(NormPh(text))) return true;
+                    if (text.IndexOf('\n') < 0) return false;
+                    bool anyLine = false;
+                    foreach (string ln in text.Split('\n')) { if (ln.Trim().Length == 0) continue; if (!c.EqSet.Contains(NormPh(ln))) return false; anyLine = true; }
+                    return anyLine;
                 case "not_any": return c.EqSet != null && !c.EqSet.Contains(NormPh(text));
-                case "contains_any": { string low = text.ToLowerInvariant(); return c.ContainsList != null && c.ContainsList.Any(x => low.IndexOf(x, StringComparison.Ordinal) >= 0); }
+                case "contains_any": { string low = NormQuotes(text.ToLowerInvariant()); return c.ContainsList != null && c.ContainsList.Any(x => low.IndexOf(x, StringComparison.Ordinal) >= 0); }
                 case "empty": return text.Trim().Length == 0;
                 case "regex": try { return c.Re != null && c.Re.IsMatch(text); } catch (RegexMatchTimeoutException) { return false; }
             }
@@ -306,7 +339,7 @@ namespace TiefseeFilterApp
                         foreach (char ch in t) if (char.IsLetterOrDigit(ch)) return false;
                         return true;
                     }
-                    return PhTextHit(c, inp.Positive);
+                    return PhTextHit(c, inp.Positive) || (c.Op == "contains_any" && inp.Extra.Length > 0 && PhTextHit(c, inp.Extra));
                 case "negative": return PhTextHit(c, inp.Negative);
                 case "pos_tags": return PhNumHit(c, inp.Tags);
                 case "pos_chars": return PhNumHit(c, inp.PosChars);
@@ -333,6 +366,34 @@ namespace TiefseeFilterApp
         }
 
         private static readonly Regex PhSizeRe = new Regex(@"(\d+)\s*[x×X*]\s*(\d+)", RegexOptions.Compiled);
+
+        /// <summary>BuildPromptDetail 的结果 → 参数 + NAI 生成方式。</summary>
+        internal static PhParams PhParamsFromDet(Dictionary<string, object> det, int actualW, int actualH)
+        {
+            var p = PhParamsFromDetail(det != null && det.ContainsKey("params") ? det["params"] as IEnumerable<object[]> : null, actualW, actualH);
+            p.Gen = det != null && det.ContainsKey("gen") ? det["gen"] as string ?? "" : "";
+            return p;
+        }
+        /// <summary>索引文件里怎么写：没用到任何一种写「-」，好和以前没有这一栏的旧记录区分开。前面的 2 = 会认 Takoma 的版本读的；以后再加新代号就换成 3，旧的会自动重读。</summary>
+        internal const string PrmGenVer = "2";
+        internal static string PrmGenText(string gen) { return PrmGenVer + (string.IsNullOrEmpty(gen) ? "-" : gen); }
+        internal static bool PrmGenIsOld(string[] f) { return f.Length < 11 || !f[10].StartsWith(PrmGenVer, StringComparison.Ordinal); }
+        internal static string PrmGenFrom(string[] f)
+        {
+            if (f.Length < 11) return null;
+            string g = f[10].TrimStart('0', '1', '2', '3', '4', '5', '6', '7', '8', '9');
+            return g == "-" ? "" : g;
+        }
+
+        // 来源下拉里的分类和代号：nai_i 图生图 / nai_e 放大增强 / nai_m 局部重绘 / nai_r 精准参考 / nai_v Vibe / takoma（电脑和手机共用）
+        internal const string GenCodes = "iemrvk";
+        internal static string GenSourceName(char code) { return code == 'k' ? "takoma" : "nai_" + code; }
+        /// <summary>来源是上面这几类时返回代号，不是返回 '\0'。</summary>
+        internal static char GenCodeOf(string source)
+        {
+            if (source == "takoma") return 'k';
+            return source != null && source.Length == 5 && source[4] != 'k' && source.StartsWith("nai_", StringComparison.Ordinal) && GenCodes.IndexOf(source[4]) >= 0 ? source[4] : '\0';
+        }
 
         /// <summary>从提示词详情的参数表（[名称, 值] 列表，和右栏显示的一样）里取出规则要用的参数。</summary>
         internal static PhParams PhParamsFromDetail(IEnumerable<object[]> rows, int actualW, int actualH)

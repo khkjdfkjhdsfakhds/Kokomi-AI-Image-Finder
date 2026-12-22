@@ -29,7 +29,8 @@ namespace TiefseeFilterApp
             { "Steps", "步数" }, { "Sampler", "采样器" }, { "Schedule type", "调度器" }, { "CFG scale", "CFG" }, { "Seed", "种子" },
             { "Size", "尺寸" }, { "Model", "模型" }, { "Model hash", "模型哈希" }, { "Denoising strength", "重绘幅度" },
             { "Clip skip", "Clip Skip" }, { "Hires upscale", "高清放大倍数" }, { "Hires upscaler", "高清放大算法" },
-            { "Hires steps", "高清步数" }, { "VAE hash", "VAE 哈希" }, { "Version", "版本" }
+            { "Hires steps", "高清步数" }, { "VAE hash", "VAE 哈希" }, { "Version", "版本" },
+            { "Software", "软件" }, { "Styles", "风格" }, { "Performance", "性能" }
         };
 
         private sealed class PromptDetail
@@ -39,6 +40,9 @@ namespace TiefseeFilterApp
             public readonly List<Dictionary<string, object>> Characters = new List<Dictionary<string, object>>();
             public readonly List<Dictionary<string, object>> Loras = new List<Dictionary<string, object>>();
             public readonly List<object[]> Params = new List<object[]>();
+            /// <summary>NAI 生成方式的代号（见 FillNaiGens）；空 = 普通文生图 / 不是 NAI。</summary>
+            public string Gen = "";
+            public readonly List<Dictionary<string, object>> Gens = new List<Dictionary<string, object>>();
 
             public void AddParam(string label, object value)
             {
@@ -94,7 +98,7 @@ namespace TiefseeFilterApp
                 { "ok", true }, { "id", rec.id }, { "source", rec.source },
                 { "stealth", (rec.prompt ?? "").StartsWith(StealthPrefix, StringComparison.Ordinal) },
                 { "positive", d.Positive }, { "negative", d.Negative }, { "characters", d.Characters },
-                { "loras", d.Loras }, { "params", d.Params }, { "has_workflow", hasWorkflow }
+                { "loras", d.Loras }, { "params", d.Params }, { "has_workflow", hasWorkflow }, { "gen", d.Gen }, { "gens", d.Gens }
             };
         }
 
@@ -103,8 +107,11 @@ namespace TiefseeFilterApp
         {
             var chunks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (rec == null || rec.source == "none" || !File.Exists(rec.path)) return chunks;
+#if !KOKOMI_ANDROID
+            if (rec.tomatoMeta) return ReadTomatoRawChunks(rec); // 参数藏在还原后的图里（TomatoLibrary.cs）
+#endif
             var blob = new StringBuilder();
-            bool isPng = false;
+            bool isPng = false, isLosslessWebp = false;
             try
             {
                 using (var fs = new FileStream(rec.path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536, FileOptions.SequentialScan))
@@ -119,18 +126,24 @@ namespace TiefseeFilterApp
                     }
                     else if (n >= 12 && head[0] == 0x52 && head[1] == 0x49 && head[2] == 0x46 && head[3] == 0x46 && head[8] == 0x57 && head[9] == 0x45 && head[10] == 0x42 && head[11] == 0x50)
                     {
-                        fs.Seek(12, SeekOrigin.Begin); chunks = ReadWebpMetadataChunks(fs, blob);
+                        bool lossless; fs.Seek(12, SeekOrigin.Begin); chunks = ReadWebpMetadataChunks(fs, blob, out lossless);
+                        isLosslessWebp = lossless;
                     }
                     else if (n >= 2 && head[0] == 0xFF && head[1] == 0xD8)
                     {
                         fs.Seek(2, SeekOrigin.Begin); chunks = ReadJpegMetadataChunks(fs, blob);
                     }
+                    else if (IsAvifHead(head, n)) { int aw, ah; chunks = ReadAvifMetadataChunks(fs, out aw, out ah); }
                 }
             }
             catch { }
             if (isPng && (rec.prompt ?? "").StartsWith(StealthPrefix, StringComparison.Ordinal))
             {
                 try { foreach (var kv in ReadStealthPng(rec.path, false)) chunks[kv.Key] = kv.Value; } catch { }
+            }
+            else if (isLosslessWebp && (rec.prompt ?? "").StartsWith(StealthPrefix, StringComparison.Ordinal))
+            {
+                try { foreach (var kv in ReadStealthWebp(rec.path, false)) chunks[kv.Key] = kv.Value; } catch { }
             }
             // JPEG / WebP：EXIF 里没整理出来时，再从原始文本里捞 JSON（ComfyUI 的 Workflow/Prompt、NAI 的 Comment）
             if (!isPng && blob.Length > 0 && !chunks.ContainsKey("prompt") && !chunks.ContainsKey("workflow") && !chunks.ContainsKey("Comment"))
@@ -181,8 +194,11 @@ namespace TiefseeFilterApp
         private static void FillNovelAiDetail(ImageRecord rec, Dictionary<string, string> chunks, PromptDetail d)
         {
             IDictionary<string, object> c = null;
+            // Takoma 生图站的图：参数和 NovelAI 一样，另外多一栏自己的记录（提示词模板、用了哪些通配符……），有这一栏就是
+            bool takoma = GetDict(chunks, "Takoma").Length > 0 || GetDict(chunks, "TakomaParams").Length > 0;
+            if (takoma) d.Gen += 'k';
             string comment = GetDict(chunks, "Comment");
-            if (comment.Length > 0) { try { c = NewJson().DeserializeObject(comment) as IDictionary<string, object>; } catch { } }
+            if (comment.Length > 0) { try { c = DeserializeLooseJson(comment) as IDictionary<string, object>; } catch { } }
             if (c == null)
             {
                 string text = GetDict(chunks, "Description");
@@ -217,13 +233,92 @@ namespace TiefseeFilterApp
             d.AddParam("噪声调度", JGet(c, "noise_schedule"));
             d.AddParam("种子", JGet(c, "seed"));
             if (JGet(c, "sm") is bool && (bool)JGet(c, "sm")) d.AddParam("SMEA", (JGet(c, "sm_dyn") is bool && (bool)JGet(c, "sm_dyn")) ? "SMEA + DYN" : "SMEA");
-            if (JStr(c, "request_type").IndexOf("img2img", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                d.AddParam("图生图强度", JGet(c, "strength"));
-                d.AddParam("图生图噪声", JGet(c, "noise"));
-            }
+            FillNaiGens(c, d);
             d.AddParam("软件", GetDict(chunks, "Software"));
+            if (takoma) d.AddParam("生图网站", "Takoma");
         }
+
+        // ---------- NAI 生成方式：图生图 / 放大增强 / 局部重绘 / 精准参考（PR，旧名角色参考 CR）/ Vibe ----------
+        // 代号：i 图生图，e 放大增强，m 局部重绘，r 精准参考，v Vibe
+        private static void FillNaiGens(IDictionary<string, object> c, PromptDetail d)
+        {
+            string rt = JStr(c, "request_type");
+            if (rt.IndexOf("infill", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                var i2 = JGet(c, "img2img") as IDictionary<string, object>;
+                AddNaiGen(d, 'm', "局部重绘", JoinDots(NumText("强度", JGet(i2 ?? c, "strength")), NumText("噪声", JGet(i2 ?? c, "noise"))));
+            }
+            else if (rt.IndexOf("img2img", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                string how = JoinDots(NumText("强度", JGet(c, "strength")), NumText("噪声", JGet(c, "noise")));
+                if (JGet(c, "upscaled_enhance") is bool && (bool)JGet(c, "upscaled_enhance"))
+                {
+                    string uw = ToInvariantString(JGet(c, "upscaled_width")), uh = ToInvariantString(JGet(c, "upscaled_height"));
+                    AddNaiGen(d, 'e', "放大增强", JoinDots(how, uw.Length > 0 && uh.Length > 0 ? "放大到 " + uw + " × " + uh : ""));
+                }
+                else AddNaiGen(d, 'i', "图生图", how);
+            }
+
+            var rs = JItems(c, "director_reference_strengths"); var rd = JItems(c, "director_reference_descriptions"); var r2 = JItems(c, "director_reference_secondary_strengths");
+            int n = Math.Max(rs.Count, rd.Count);
+            if (n == 0) n = Math.Max(JItems(c, "director_references").Count, JItems(c, "director_reference_images").Count); // 第三方工具的写法
+            if (n > 0)
+            {
+                var each = new List<string>();
+                for (int k = 0; k < n; k++)
+                {
+                    string type = k < rd.Count ? NaiReferenceType(JNestedStr(rd[k] as IDictionary<string, object>, "caption", "base_caption")) : "";
+                    double x; // 还原度 = 1 - 第二强度；官网默认是 1（第二强度 0），不是默认值时才写出来
+                    string fid = k < r2.Count && TryNum(r2[k], out x) && x > 0 ? "还原度 " + (1 - x).ToString("0.##", CultureInfo.InvariantCulture) : "";
+                    each.Add(JoinDots(type, k < rs.Count ? NumText("强度", rs[k]) : "", fid));
+                }
+                AddNaiGen(d, 'r', "精准参考（PR / CR）", NumberedList(each));
+            }
+
+            var vs = JItems(c, "reference_strength_multiple"); var vi = JItems(c, "reference_information_extracted_multiple");
+            n = Math.Max(Math.Max(vs.Count, vi.Count), JItems(c, "reference_image_multiple").Count);
+            double one;
+            if (n > 0)
+            {
+                var each = new List<string>();
+                for (int k = 0; k < n; k++) each.Add(JoinDots(k < vs.Count ? NumText("强度", vs[k]) : "", k < vi.Count ? NumText("信息提取", vi[k]) : ""));
+                AddNaiGen(d, 'v', "Vibe Transfer", NumberedList(each));
+            }
+            else if (TryNum(JGet(c, "reference_strength"), out one) && one > 0) // 早期只能放一张时的写法
+                AddNaiGen(d, 'v', "Vibe Transfer", JoinDots(NumText("强度", one), NumText("信息提取", JGet(c, "reference_information_extracted"))));
+        }
+
+        private static void AddNaiGen(PromptDetail d, char code, string name, string info)
+        {
+            d.Gen += code;
+            d.Gens.Add(new Dictionary<string, object> { { "code", code.ToString() }, { "name", name }, { "info", info } });
+        }
+
+        private static string NaiReferenceType(string s)
+        {
+            s = (s ?? "").Trim();
+            if (s.Length == 0) return "";
+            return string.Join(" + ", s.Split('&').Select(x =>
+            {
+                string t = x.Trim(), low = t.ToLowerInvariant(), tail = "";
+                // V5 的后缀：_mainoutfit = 勾了「保持同一套服装」，_anyoutfit = 服装不限
+                if (low.EndsWith("_mainoutfit", StringComparison.Ordinal)) { low = low.Substring(0, low.Length - 11); tail = "（同一套服装）"; }
+                else if (low.EndsWith("_anyoutfit", StringComparison.Ordinal)) { low = low.Substring(0, low.Length - 10); tail = "（服装不限）"; }
+                switch (low) { case "character": return "角色" + tail; case "style": return "画风" + tail; case "outfit": case "costume": case "clothing": return "服装" + tail; default: return t; }
+            }));
+        }
+
+        private static List<object> JItems(IDictionary<string, object> c, string key)
+        {
+            var res = new List<object>(); var l = JGet(c, key) as IList;
+            if (l != null) foreach (var x in l) if (x != null) res.Add(x);
+            return res;
+        }
+
+        private static bool TryNum(object v, out double x) { return double.TryParse(ToInvariantString(v), NumberStyles.Float, CultureInfo.InvariantCulture, out x); }
+        private static string NumText(string label, object v) { double x; return TryNum(v, out x) ? label + " " + x.ToString("0.##", CultureInfo.InvariantCulture) : ""; }
+        private static string JoinDots(params string[] parts) { return string.Join(" · ", parts.Where(p => !string.IsNullOrEmpty(p))); }
+        private static string NumberedList(List<string> each) { return each.Count == 1 ? each[0] : each.Count + " 张：" + string.Join("；", each.Select((x, i) => (i + 1) + ") " + x)); }
 
         private static void SplitNaiUc(string text, PromptDetail d) { SplitUcPrompt(text, d); }
 
@@ -258,10 +353,10 @@ namespace TiefseeFilterApp
         // ---------- A1111 / Forge parameters ----------
         private static void FillA1111Detail(ImageRecord rec, Dictionary<string, string> chunks, PromptDetail d)
         {
-            string text = GetDict(chunks, "parameters");
+            string foreignModel, text = ForeignToA1111(chunks, out foreignModel) ?? GetDict(chunks, "parameters"); // SwarmUI / Fooocus 等：整理成 WebUI 的写法再拆
             if (text.Length == 0) text = StripStealthPrefix(rec.prompt);
             text = text.Replace("\r\n", "\n").Trim();
-            if (text.StartsWith("{")) { d.Positive = text; return; } // InvokeAI 等 JSON 元数据：原样展示
+            if (text.StartsWith("{") && text.IndexOf("\nSteps: ", StringComparison.Ordinal) < 0) { d.Positive = text; return; } // 认不出的 JSON 元数据：原样展示（提示词本身写成 JSON 的照常拆）
 
             int stepsIdx = text.StartsWith("Steps: ", StringComparison.Ordinal) ? 0 : text.LastIndexOf("\nSteps: ", StringComparison.Ordinal);
             string head = stepsIdx >= 0 ? text.Substring(0, stepsIdx) : text;
@@ -281,7 +376,7 @@ namespace TiefseeFilterApp
                 foreach (Match m in A1111ParamRe.Matches(paramLine))
                 {
                     string k = m.Groups[1].Value.Trim(), v = m.Groups[2].Value.Trim();
-                    if (k.Length == 0 || v.Length == 0) continue;
+                    if (k.Length == 0 || v.Length == 0 || v == "?") continue; // ? = 别的工具没写步数
                     if (v.Length >= 2 && v[0] == '"' && v[v.Length - 1] == '"') v = v.Substring(1, v.Length - 2).Replace("\\\"", "\"");
                     string label;
                     d.AddParam(A1111KeyLabels.TryGetValue(k, out label) ? label : k, v);

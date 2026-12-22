@@ -86,6 +86,7 @@ namespace TiefseeFilterApp
         // 过滤图（占位元数据，PlaceholderFilter.cs）：ph_filter = 命中规则的图归到「过滤图」、其它地方不再出现（默认关）；ph_rules = null 时用内置默认规则；ph_exceptions = 用户标了「不是占位图」的图
         public bool ph_filter = false;
         public List<PhRule> ph_rules = null;
+        public int ph_rules_ver = 0;            // 已补过哪一版的内置默认规则（PlaceholderFilter.cs PhDefaultsVer）
         public List<string> ph_exceptions = new List<string>();
         public string skip_update_version = "";
         // 2026-12-02：启动时就在后台载入上次的图库（打开网页即可用），需要记住上次扫描的两个选项
@@ -160,7 +161,10 @@ namespace TiefseeFilterApp
         internal bool _isTomato;
         internal string _tomatoSrcPath = "";
         internal int _tomatoDir;
+        internal string _prmGen;
+        internal int _prmGenVer;
 #endif
+        internal bool tomatoMeta;        // 参数是从还原后的小番茄混淆图里读出来的（TomatoLibrary.cs）
         // 过滤图（不进缓存）：phRule = 命中的规则名；phExcRule = 本来会命中、但用户标了例外；phVer = 按哪一版规则判断的；prm = 从元数据读出的参数（image_params.tsv）
         internal int phVer;
         internal string phRule, phExcRule;
@@ -182,6 +186,7 @@ namespace TiefseeFilterApp
         internal string lowerFor;     // 算 lower 时用的 pr（同一个字符串对象才算命中）
         internal string lower;
         internal int negStart;
+        internal bool tomato = false; // 是小番茄混淆图还原后读出来的参数替身（TomatoLibrary.cs）
 #if MACOS
         internal long stDev;
         internal long stIno;

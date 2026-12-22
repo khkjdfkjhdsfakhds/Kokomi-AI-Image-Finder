@@ -361,8 +361,11 @@ namespace TiefseeFilterApp
                             { "sim_all_done", _simAllDone }, { "sim_all_total", _simAllTotal },
                             // 动图识别进度：来源下拉「动图」的张数；网页正在看动图时 anim_version 变了就刷新
                             { "anim_count", _animCount }, { "anim_done", _animDone }, { "anim_total", _animTotal }, { "anim_running", _animRunning }, { "anim_version", _animVersion },
+                            // 后台重查「无数据」进度（MetaRecheck.cs）
+                            { "recheck_running", _rcRunning }, { "recheck_done", _rcDone }, { "recheck_total", _rcTotal }, { "recheck_found", _rcFound },
                             // 过滤图：规则 / 例外 / 参数变了 ph_version 就变，网页据此刷新计数和「过滤图」列表
-                            { "ph_version", _phVer }, { "ph_filter", _config.ph_filter }, { "ph_params_done", _prmDone }, { "ph_params_total", _prmTotal }, { "ph_params_running", _prmRunning },
+                            { "ph_version", _phVer + _prmStatVer }, { "ph_filter", _config.ph_filter }, { "ph_params_done", _prmDone }, { "ph_params_total", _prmTotal }, { "ph_params_running", _prmRunning },
+                            { "gen_version", _genVer }, // NAI 生成方式（图生图 / 重绘 / 参考 / Vibe / Takoma）：后台又读出了一批
                             // 后台换了新版本（部署 / 升级后）：旧网页据此提示刷新
                             { "run_id", RunId }, { "build", KokomiBuild.BuildInfo.BuiltAt }, { "app_version", AppVersionText }
                         };

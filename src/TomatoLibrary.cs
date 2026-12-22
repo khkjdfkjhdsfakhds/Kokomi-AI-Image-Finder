@@ -34,6 +34,7 @@ namespace TiefseeFilterApp
 
 #if MACOS
         private static readonly HashSet<long> _tomatoTransientSkips = new HashSet<long>();
+        private static readonly HashSet<long> _tomatoMetaTransientSkips = new HashSet<long>();
         private static System.Threading.Timer _tomatoBgTimer;
         private static void EnsureTomatoThreadStartedLocked()
         {
@@ -57,9 +58,92 @@ namespace TiefseeFilterApp
                 if (old != null) { try { old.Dispose(); } catch { } }
             }
         }
+        private static void ScheduleTomatoMeta(int delayMs) { ScheduleTomatoScan(delayMs); }
+#else
+        private static void ScheduleTomatoMeta(int delayMs) { }
 #endif
 
         private static string TomatoKey(ImageRecord r) { return PathKey(r.path) + "|" + r.mtime + "|" + r.size; }
+
+        private static string TomatoMetaPath { get { return Path.Combine(DataDir, "tomato_meta.tsv"); } }
+
+        private static string TomatoUnesc(string s)
+        {
+            if (string.IsNullOrEmpty(s) || s.IndexOf('\\') < 0) return s ?? "";
+            var sb = new StringBuilder(s.Length);
+            for (int i = 0; i < s.Length; i++)
+            {
+                if (s[i] != '\\' || i + 1 >= s.Length) { sb.Append(s[i]); continue; }
+                char c = s[++i];
+                sb.Append(c == 't' ? '\t' : c == 'r' ? '\r' : c == 'n' ? '\n' : c);
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// 把源文件（PNG）里的文本块（tEXt / zTXt / iTXt：ComfyUI 工作流、A1111 / NAI 参数等）原样放进目标 PNG（插在 IHDR 后面）。
+        /// 源文件不是 PNG、没有文本块或读不了时原样返回。
+        /// </summary>
+        private static byte[] CopyPngTextChunks(string srcFile, byte[] png)
+        {
+            if (string.IsNullOrEmpty(srcFile) || !File.Exists(srcFile)) return png;
+            try { return CopyPngTextChunks(ReadAllBytesShared(srcFile), png); }
+            catch (Exception) { return png; }
+        }
+
+        private static byte[] CopyPngTextChunks(byte[] src, byte[] png)
+        {
+            if (src == null || png == null || src.Length < 33 || png.Length < 33 || !HasPngSig(src) || !HasPngSig(png)) return png;
+            if (Encoding.ASCII.GetString(png, 12, 4) != "IHDR") return png;
+            using (var text = new MemoryStream())
+            {
+                long i = 8;
+                while (i + 12 <= src.Length)
+                {
+                    long len = ((long)src[i] << 24) | ((long)src[i + 1] << 16) | ((long)src[i + 2] << 8) | src[i + 3];
+                    if (len < 0 || i + 12 + len > src.Length) break;
+                    string type = Encoding.ASCII.GetString(src, (int)i + 4, 4);
+                    if (type == "tEXt" || type == "zTXt" || type == "iTXt") text.Write(src, (int)i, (int)(12 + len));
+                    if (type == "IEND") break;
+                    i += 12 + len;
+                }
+                if (text.Length == 0) return png;
+                int ihdrLen = (png[8] << 24) | (png[9] << 16) | (png[10] << 8) | png[11];
+                int at = 8 + 12 + ihdrLen;
+                if (ihdrLen < 0 || at > png.Length) return png;
+                using (var o = new MemoryStream(png.Length + (int)text.Length))
+                {
+                    o.Write(png, 0, at); text.WriteTo(o); o.Write(png, at, png.Length - at);
+                    return o.ToArray();
+                }
+            }
+        }
+
+        private static bool HasPngSig(byte[] b)
+        {
+            return b.Length >= 8 && b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47 && b[4] == 0x0D && b[5] == 0x0A && b[6] == 0x1A && b[7] == 0x0A;
+        }
+
+        private static byte[] PreserveTomatoTextChunks(string recordPath, string externalSrcPath, byte[] png)
+        {
+            if (png == null) return null;
+            byte[] after = CopyPngTextChunks(recordPath, png);
+            if (ReferenceEquals(after, png) && !string.IsNullOrEmpty(externalSrcPath) && !string.Equals(externalSrcPath, recordPath, PathComparison))
+                after = CopyPngTextChunks(externalSrcPath, png);
+            return after;
+        }
+
+        /// <summary>详情 / 导出用：从还原后的图里读原始参数块。</summary>
+        private static Dictionary<string, string> ReadTomatoRawChunks(ImageRecord rec)
+        {
+            byte[] png = GetTomatoRestoredPng(rec);
+            if (png == null) return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            using (var ms = new MemoryStream(png, false))
+            {
+                var m = ClassifyMetadataFromStream(ms, rec != null ? rec.path : "tomato.png", true, false);
+                return m != null && m.Chunks != null ? m.Chunks : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            }
+        }
 
         // 还原用的来源（v1.4）：QQ 同一张图有好几份（Ori 原图、Thumb 里的 _720 / _0 等）。去重后留下的那份可能被 QQ 缩小过
         // （例如原图 1024×1024 的混淆图，_0 是缩到 648×648 的 PNG）——缩小会把相邻像素混在一起，打乱的顺序就再也还原不回来；
@@ -124,7 +208,8 @@ namespace TiefseeFilterApp
 
         private static bool IsTomatoCandidate(ImageRecord r)
         {
-            if (r == null || r.source != "none" || r.origin_tag == "drop") return false;
+            // v1.45+：带 PNG 文本块（ComfyUI/A1111）的混淆图也纳入候选，还原后文本块一并保留
+            if (r == null || r.origin_tag == "drop") return false;
             if (r.size < MinTomatoBytes) return false;
             return !r.path.EndsWith(".gif", StringComparison.OrdinalIgnoreCase);
         }
@@ -211,8 +296,41 @@ namespace TiefseeFilterApp
                     if (!string.Equals(curLib, skipLib, StringComparison.Ordinal))
                     {
                         _tomatoTransientSkips.Clear();
+                        _tomatoMetaTransientSkips.Clear();
                         skipLib = curLib;
                     }
+                    // 1) Metadata-only backfill for existing tomato_state=1 rows with unchecked/stale tomato_meta_*
+                    var metaBatch = SqliteFetchTomatoMetaBackfillBatchMac(50, _tomatoMetaTransientSkips);
+                    if (metaBatch.Count > 0)
+                    {
+                        _tomatoRunning = true;
+                        for (int i = 0; i < metaBatch.Count; i++)
+                        {
+                            if (!_running || _scanning || _reconciling || !string.Equals(curLib, GetCurrentLibraryKeyMac(), StringComparison.Ordinal)) break;
+                            bool hasQueued;
+                            lock (_tomatoLock) { hasQueued = _tomatoQueue.Count > 0; }
+                            if (hasQueued) break;
+                            var item = metaBatch[i];
+                            try
+                            {
+                                ForgetTomatoPng(TomatoKey(item));
+                                byte[] png = File.Exists(item.path) ? GetTomatoRestoredPng(item) : null;
+                                if (png != null)
+                                    ExtractAndSaveTomatoMetaMac(item, png, item._tomatoSrcPath ?? "");
+                                else if (item._fileId > 0)
+                                    _tomatoMetaTransientSkips.Add(item._fileId);
+                            }
+                            catch (Exception ex)
+                            {
+                                LogWarn("补读混淆图参数失败 " + item.name + "：" + ex.Message);
+                                if (item._fileId > 0) _tomatoMetaTransientSkips.Add(item._fileId);
+                            }
+                            bgChecked++;
+                            if ((bgChecked & 15) == 0) Thread.Sleep(2);
+                        }
+                        continue;
+                    }
+                    // 2) Pixel scramble detection for unchecked candidates
                     var batch = SqliteFetchUncheckedTomatoBatchMac(100, _tomatoTransientSkips);
                     if (batch.Count == 0)
                     {
@@ -375,9 +493,12 @@ namespace TiefseeFilterApp
         /// <summary>认定是混淆图以后：先把还原后的大图放进内存、缩略图做好（网页刷新时直接就有），再记下结果和来源。</summary>
         private static void FinishTomato(ImageRecord r, string key, int[] restored, int w, int h, bool alpha, TomatoSrc src)
         {
+            byte[] png = null;
+            string extSrc = src != null ? (src.File ?? "") : "";
             try
             {
-                byte[] png = EncodeArgbPng(restored, w, h, alpha);
+                png = EncodeArgbPng(restored, w, h, alpha);
+                png = PreserveTomatoTextChunks(r.path, extSrc, png);
                 RememberTomatoPng(key, png);
                 byte[] thumb = null;
 #if MACOS
@@ -390,10 +511,39 @@ namespace TiefseeFilterApp
             catch (Exception ex) { LogWarn("生成混淆图的还原缩略图失败：" + ex.Message); }
 #if MACOS
             RecordTomatoResultMac(r, true, src);
+            // 原文件没有文本块元数据（Layer 1 == none）：从还原后的 PNG 中提取隐藏元数据（如 NAI 隐写）作为 Layer 2 叠加层
+            if (png != null && (r.source == "none" || r.tomatoMeta))
+            {
+                try { ExtractAndSaveTomatoMetaMac(r, png, extSrc); }
+                catch (Exception ex) { LogWarn("读混淆图参数失败 " + r.name + "：" + ex.Message); }
+            }
 #else
             RecordTomatoResult(key, true, src);
 #endif
         }
+
+#if MACOS
+        private static void ExtractAndSaveTomatoMetaMac(ImageRecord r, byte[] restoredPng, string tomatoSrcPath)
+        {
+            if (r == null || restoredPng == null) return;
+            MetaResult m;
+            using (var ms = new MemoryStream(restoredPng, false))
+            {
+                m = ClassifyMetadataFromStream(ms, r.path, true, false);
+            }
+            if (m == null || m.ReadFailed) return;
+            long srcMtime = r.mtime, srcSize = r.size;
+            if (!string.IsNullOrEmpty(tomatoSrcPath))
+            {
+                if (PosixFs.TryLStat(tomatoSrcPath, out var st, out _) && st.IsRegularFile)
+                {
+                    srcMtime = st.MtimeTicks;
+                    srcSize = st.Size;
+                }
+            }
+            SqliteSaveTomatoMetaMac(r, m, tomatoSrcPath ?? "", srcMtime, srcSize);
+        }
+#endif
 
 #if MACOS
         private static void RecordTomatoResultMac(ImageRecord r, bool isTomato, TomatoSrc src)
@@ -463,6 +613,10 @@ namespace TiefseeFilterApp
             FinishTomato(r, key, best, bw, bh, balpha, new TomatoSrc { Dir = bdir, File = bc.Own ? "" : bc.File });
             LogInfo("手动解混淆：" + r.name + "（" + bdetail + (bc.Own ? "" : "；用另一份「" + Path.GetFileName(bc.File) + "」") + "，平滑度 " + bratio.ToString("0.00") + "）");
             var res = new Dictionary<string, object> { { "ok", true }, { "ratio", Math.Round(bratio, 2) }, { "other_copy", !bc.Own } };
+#if MACOS
+            var freshItem = TomatoItemJsonMac(GetRecordById(r.id) ?? r);
+            if (freshItem != null) res["item"] = freshItem;
+#endif
             if (bratio > 1.1) res["warn"] = "解出来不太像原图：这张图可能不是小番茄混淆图，或者被 QQ 缩小 / 压缩过，没法还原。可以点「不是混淆图」改回来。";
             return res;
         }
@@ -474,6 +628,16 @@ namespace TiefseeFilterApp
                 for (var n = _tomatoPngCache.First; n != null; n = n.Next) if (n.Value.Key == key) { _tomatoPngCache.Remove(n); break; }
                 _tomatoPngCache.AddFirst(new KeyValuePair<string, byte[]>(key, png));
                 while (_tomatoPngCache.Count > 4) _tomatoPngCache.RemoveLast();
+            }
+        }
+
+        private static void ForgetTomatoPng(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return;
+            lock (_tomatoPngCache)
+            {
+                for (var n = _tomatoPngCache.First; n != null; n = n.Next)
+                    if (n.Value.Key == key) { _tomatoPngCache.Remove(n); break; }
             }
         }
 
@@ -495,6 +659,7 @@ namespace TiefseeFilterApp
                 if (spx != null)
                 {
                     byte[] spng = EncodeArgbPng(ApplyTomatoDir(spx, w, h, tsDir), w, h, alpha);
+                    spng = PreserveTomatoTextChunks(r.path, tsFile, spng);
                     RememberTomatoPng(key, spng);
                     return spng;
                 }
@@ -509,6 +674,7 @@ namespace TiefseeFilterApp
                 if (spx != null)
                 {
                     byte[] spng = EncodeArgbPng(ApplyTomatoDir(spx, w, h, ts.Dir), w, h, alpha);
+                    spng = PreserveTomatoTextChunks(r.path, ts.File, spng);
                     RememberTomatoPng(key, spng);
                     return spng;
                 }
@@ -521,6 +687,7 @@ namespace TiefseeFilterApp
             int[] restored = DetectTomatoPixels(px, w, h, out detail);
             if (restored == null) return null;
             byte[] png = EncodeArgbPng(restored, w, h, alpha);
+            png = PreserveTomatoTextChunks(r.path, "", png);
             RememberTomatoPng(key, png);
             return png;
         }
@@ -549,25 +716,40 @@ namespace TiefseeFilterApp
         {
             if (r == null || r.origin_tag == "drop") return new Dictionary<string, object> { { "error", "记录不存在，请刷新后重试" } };
             if (isTomato) return ForceLibraryTomato(r);
+            ForgetTomatoPng(TomatoKey(r));
 #if MACOS
             RecordTomatoResultMac(r, false, null);
+            var fresh = GetRecordById(r.id) ?? r;
+            var res = new Dictionary<string, object> { { "ok", true } };
+            var item = TomatoItemJsonMac(fresh);
+            if (item != null) res["item"] = item;
+            return res;
 #else
             RecordTomatoResult(TomatoKey(r), false, null);
-#endif
             return new Dictionary<string, object> { { "ok", true } };
+#endif
         }
 
-        /// <summary>网页轮询到 tomato_version 变化后问：这些 id 里哪些是混淆图。</summary>
+        /// <summary>网页轮询到 tomato_version 变化后问：这些 id 里哪些是混淆图；还原后读出参数的另外带上新的列表项（items）。</summary>
         private static Dictionary<string, object> GetTomatoFlags(List<int> ids)
         {
             var hit = new List<int>();
+            var items = new List<object>();
             if (ids != null)
                 foreach (int id in ids)
                 {
                     var r = GetRecordById(id);
-                    if (r != null && IsTomatoRecord(r)) hit.Add(id);
+                    if (r == null || !IsTomatoRecord(r)) continue;
+                    hit.Add(id);
+#if MACOS
+                    if (r.tomatoMeta)
+                    {
+                        var item = TomatoItemJsonMac(r);
+                        if (item != null) items.Add(item);
+                    }
+#endif
                 }
-            return new Dictionary<string, object> { { "ok", true }, { "ids", hit } };
+            return new Dictionary<string, object> { { "ok", true }, { "ids", hit }, { "items", items } };
         }
 
         /// <summary>混淆图另存成还原后的 PNG 文件（复制图片 / 用看图软件打开时用）；失败返回 null。</summary>

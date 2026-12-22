@@ -27,6 +27,11 @@ internal static partial class Program
     {
         ParseCommandLine(args);
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        foreach (string a in args)
+        {
+            if (a.StartsWith("--selftest-imaging=", StringComparison.OrdinalIgnoreCase))
+                return RunImagingSelfTestMac(a.Substring(19).Trim('"'));
+        }
         try
         {
             DataDir = ResolveDataDirectory(DataDir);

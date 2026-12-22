@@ -41,8 +41,10 @@ namespace TiefseeFilterApp
         private const int ModelVerNovelAi = 5;
         // 模型/提示词解析版本。2 = NAI 角色提示词写入缓存文本 + 模型名去 .gguf；
         // 3 = ComfyUI 主模型沿主采样器回溯 + API 生图记为「API: xxx」+ ComfyUI 提示词改为「正向 / [UC] 负向」格式 + JPEG/WebP 按 EXIF 字段解析（审查 S1~S4、S7）；
+        // 5 = NAI V4+ 的主提示词（v4_prompt.base_caption）和 Description / prompt 不一样时写进缓存文本（v1.47，只有 NovelAI 的图要重新解析，见 IsCacheHit；4 是没发布过的中间版本）；
+        // 6 = 其它工具（SwarmUI / Fooocus 等）的参数整理成 WebUI 写法（v1.47，只有「其它AI」的图要重新解析）；
         // 升版后已缓存的 AI 图会重新解析一次（字段格式不变，旧版 exe 仍可读取：命中条件是 mv >= 它自己的版本；src = none 的记录不受影响）
-        private const int CurrentModelVer = 3;
+        private const int CurrentModelVer = 6;
 
         private static int NoneMode(int cacheVer)
         {
@@ -72,7 +74,7 @@ namespace TiefseeFilterApp
         private static readonly string DefaultQceExportsDir = Path.Combine(DefaultQceBaseDir, "exports");
 
         // v1.3 起加上 .gif：普通文件夹里扩展名就是 .gif 的动图也能收进图库（「动图」筛选才完整）；QQ 改成 .jpg 的动图本来就在
-        private static readonly HashSet<string> ImageExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".png", ".jpg", ".jpeg", ".webp", ".jfif", ".gif" };
+        private static readonly HashSet<string> ImageExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".png", ".jpg", ".jpeg", ".webp", ".jfif", ".gif", ".avif" };
         private static readonly HashSet<string> ExportExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".json", ".jsonl", ".html", ".htm", ".txt", ".csv" };
 
         private static readonly Regex QqExplicitRe = new Regex(@"(?:qq[_\-]?|[\[\(])([1-9]\d{4,11})(?:[\]\)_\-\.])", RegexOptions.Compiled | RegexOptions.IgnoreCase);
@@ -473,6 +475,7 @@ namespace TiefseeFilterApp
 #endif
             try { if (_bgTimer != null) _bgTimer.Dispose(); } catch { }
             StopImageWatcher();
+            CancelMetaRecheck();
 #if MACOS
             try { _shutdownCts.Cancel(); } catch { }
 #endif

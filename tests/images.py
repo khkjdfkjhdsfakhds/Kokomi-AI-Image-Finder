@@ -300,7 +300,7 @@ def test(binary):
             assert sg["00_same_lib_match.png"]["id"] == same_match_id and "lib" not in sg["00_same_lib_match.png"], sg["00_same_lib_match.png"]
             assert sg["rotated.png"].get("lib") == b.name, sg["rotated.png"]
 
-            # Slice 4D: Stealth >=100KB/512px threshold & fast_alpha_only toggle invalidates ONLY .png (0 JPEG re-parse).
+            # Slice 4D: Lifted Stealth <100KB/512px floor (v2.0) & fast_alpha_only toggle invalidates ONLY .png (0 JPEG re-parse).
             import sqlite3
             stealth_dir = home / "隐写阈值与仅PNG失效"
             stealth_dir.mkdir()
@@ -315,23 +315,23 @@ def test(binary):
             assert request(url, "/api/scan", {"folder": str(stealth_dir), "fast_alpha": True, "wait": True})["ok"]
             wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
             first_q = {it["name"]: it for it in request(url, "/api/query", {"source": "all"})["items"]}
-            assert first_q["small_compressed_stealth.png"]["source"] == "none", first_q
+            assert first_q["small_compressed_stealth.png"]["source"] == "novelai", first_q
             assert first_q["rgb_full_stealth.png"]["source"] == "none", first_q
             sqlite_path = data / "tiefsee_filter_cache.sqlite"
             with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
                 ver_jpg_before = conn.execute("SELECT cache_ver FROM file WHERE path = ?", (str(plain_jpg.resolve()),)).fetchone()[0]
                 ver_png_before = conn.execute("SELECT cache_ver FROM file WHERE path = ?", (str(rgb_full.resolve()),)).fetchone()[0]
-            assert ver_jpg_before == 11 and ver_png_before == 11, (ver_jpg_before, ver_png_before)
+            assert ver_jpg_before == 21 and ver_png_before == 21, (ver_jpg_before, ver_png_before)
 
             assert request(url, "/api/scan", {"folder": str(stealth_dir), "fast_alpha": False, "wait": True})["ok"]
             wait_for(lambda: not request(url, "/api/scan_status")["scanning"])
             second_q = {it["name"]: it for it in request(url, "/api/query", {"source": "all"})["items"]}
             assert second_q["rgb_full_stealth.png"]["source"] == "novelai", second_q
-            assert second_q["small_compressed_stealth.png"]["source"] == "none", second_q
+            assert second_q["small_compressed_stealth.png"]["source"] == "novelai", second_q
             with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
                 ver_jpg_after = conn.execute("SELECT cache_ver FROM file WHERE path = ?", (str(plain_jpg.resolve()),)).fetchone()[0]
                 ver_png_after = conn.execute("SELECT cache_ver FROM file WHERE path = ?", (str(rgb_full.resolve()),)).fetchone()[0]
-            assert ver_jpg_after == 11 and ver_png_after == 12, (ver_jpg_after, ver_png_after)
+            assert ver_jpg_after == 21 and ver_png_after == 22, (ver_jpg_after, ver_png_after)
             print("PASS Slice 4 Tomato background screener, SimGlobal current-lib merge, and Stealth/PNG-only cache invalidation")
 
 

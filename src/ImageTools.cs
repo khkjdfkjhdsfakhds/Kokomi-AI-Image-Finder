@@ -129,7 +129,7 @@ namespace TiefseeFilterApp
                 text.Add(new KeyValuePair<string, string>("parameters", StripStealthPrefix(rec.prompt)));
             if (text.Count == 0) { error = "没能从该图片中读到可写回的原始参数"; return null; }
 
-            byte[] src = File.ReadAllBytes(rec.path);
+            byte[] src = (IsTomatoRecord(rec) ? GetTomatoRestoredPng(rec) : null) ?? File.ReadAllBytes(rec.path); // 混淆图：导出还原后的图
             byte[] basePng;
             if (src.Length > 8 && src[0] == 0x89 && src[1] == 0x50 && src[2] == 0x4E && src[3] == 0x47) basePng = src;
             else
@@ -235,7 +235,7 @@ namespace TiefseeFilterApp
         {
             string name = rec == null ? "" : (string.IsNullOrEmpty(rec.name) ? Path.GetFileName(rec.path ?? "") : rec.name);
             if (string.IsNullOrEmpty(name)) name = "image";
-            string want = mime == "image/png" ? ".png" : mime == "image/webp" ? ".webp" : mime == "image/gif" ? ".gif" : mime == "image/bmp" ? ".bmp" : ".jpg";
+            string want = mime == "image/png" ? ".png" : mime == "image/webp" ? ".webp" : mime == "image/gif" ? ".gif" : mime == "image/bmp" ? ".bmp" : mime == "image/avif" ? ".avif" : ".jpg";
             string ext = (Path.GetExtension(name) ?? "").ToLowerInvariant();
             bool ok = want == ".jpg" ? (ext == ".jpg" || ext == ".jpeg" || ext == ".jfif") : ext == want;
             if (!ok) name = Path.GetFileNameWithoutExtension(name) + want;
