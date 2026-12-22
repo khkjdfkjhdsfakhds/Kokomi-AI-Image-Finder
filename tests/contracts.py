@@ -178,6 +178,9 @@ def test(binary):
             item_id = record["id"]
             assert request(url, "/api/count", {"ids": [item_id]})["count"] == 1
             assert request(url, "/api/star_scopes")["ok"]
+            assert request(url, "/api/ph_rules?quick=1")["ok"]
+            assert request(url, "/api/ph_switch", {"on": True})["ok"]
+            assert request(url, "/api/ph_switch", {"on": False})["ok"]
             assert request(url, "/api/drag_info?id=" + str(item_id))["ok"]
             assert request(url, "/api/img_dims?id=" + str(item_id)) == {"w": 512, "h": 512}
             assert not request(url, "/api/move_undo_info")["available"]

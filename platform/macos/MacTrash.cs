@@ -2068,8 +2068,8 @@ internal static partial class Program
         }
         return new Dictionary<string, object>
         {
-            { "total", total }, { "page", page }, { "pages", pages },
-            { "page_size", pageSize }, { "run_id", RunId }, { "items", items }
+            { "total", total }, { "files", total }, { "page", page }, { "pages", pages },
+            { "page_size", pageSize }, { "run_id", RunId }, { "same_version", _sameVersion }, { "items", items }
         };
     }
 

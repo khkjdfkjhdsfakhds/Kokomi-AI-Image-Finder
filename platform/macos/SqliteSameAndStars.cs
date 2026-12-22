@@ -516,9 +516,11 @@ internal static partial class Program
         public Dictionary<int, SameGroup> GroupsById = new();
         public HashSet<SameGroup> DupGroups = new();
         public HashSet<int> DupIds = new();
+        public int ActiveDupCount;
         public HashSet<int> SamePromptIds = new();
         public Dictionary<string, int> BorrowedBySource = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, int> BorrowedGenCounts = new(StringComparer.OrdinalIgnoreCase);
+        public int BorrowedAiDelta;
     }
 
     private static readonly object _libSameOverlayLock = new object();
@@ -543,8 +545,9 @@ internal static partial class Program
         var onceGroup = new HashSet<SameGroup>();
         var promptCheckCandidates = new List<(int Id, long RepFileId, string RepPath, string Qqmk, string Src, bool HasTomMeta, ulong PromptKey, ImageRecord Twin)>();
 
+        var phHiddenIds = phOn ? new HashSet<int>() : null;
         using (var stmt = new SqliteStmtScope(db, @"
-            SELECT li.id, li.rep_file_id, li.rep_path, li.qq_media_key, li.source, li.ph_rule, li.prompt_key, li.has_tomato_meta
+            SELECT li.id, li.rep_file_id, li.rep_path, li.qq_media_key, li.source, li.ph_rule, li.prompt_key, li.has_tomato_meta, li.is_tomato, li.anim_kind
             FROM library_image li
             WHERE li.library_key = ?1;"))
         {
@@ -560,17 +563,22 @@ internal static partial class Program
                 string phRule = SqliteNative.ColText(stmt.Stmt, 5);
                 ulong pkey = unchecked((ulong)SqliteNative.ColumnInt64(stmt.Stmt, 6));
                 bool hasTomMeta = SqliteNative.ColumnInt(stmt.Stmt, 7) != 0;
-
-                if (phOn && phRule.Length > 0) continue;
+                bool isTom = SqliteNative.ColumnInt(stmt.Stmt, 8) != 0;
+                string animK = SqliteNative.ColText(stmt.Stmt, 9);
+                bool isAnim = animK == "g" || animK == "w";
 
                 SameGroup g = null;
                 if (qqmk.Length > 0) v.ByMd5.TryGetValue(qqmk.ToLowerInvariant(), out g);
                 if (g == null && repPath.Length > 0) v.ByPath.TryGetValue(repPath, out g);
-                if (g != null)
+                if (g != null) ov.GroupsById[id] = g;
+
+                if (phOn && phRule.Length > 0)
                 {
-                    ov.GroupsById[id] = g;
-                    if (!onceGroup.Add(g)) ov.DupGroups.Add(g);
+                    phHiddenIds.Add(id);
+                    continue;
                 }
+
+                if (g != null && !onceGroup.Add(g)) ov.DupGroups.Add(g);
 
                 ImageRecord twin = null;
                 if (src == "none" && g != null)
@@ -587,6 +595,7 @@ internal static partial class Program
                         ov.Twins[id] = (g, twin);
                         ov.BorrowedBySource.TryGetValue(twin.source, out int bc);
                         ov.BorrowedBySource[twin.source] = bc + 1;
+                        if (!isTom && !isAnim) ov.BorrowedAiDelta++;
                         if (twin.source == "novelai")
                         {
                             string gc = NaiGenOf(twin);
@@ -621,7 +630,13 @@ internal static partial class Program
         if (ov.DupGroups.Count > 0)
         {
             foreach (var kv in ov.GroupsById)
-                if (ov.DupGroups.Contains(kv.Value)) ov.DupIds.Add(kv.Key);
+            {
+                if (ov.DupGroups.Contains(kv.Value))
+                {
+                    ov.DupIds.Add(kv.Key);
+                    if (phHiddenIds == null || !phHiddenIds.Contains(kv.Key)) ov.ActiveDupCount++;
+                }
+            }
         }
 
         if (promptCheckCandidates.Count > 0)
@@ -735,13 +750,18 @@ internal static partial class Program
                 res.TryGetValue(kv.Key, out int cur);
                 res[kv.Key] = cur + kv.Value;
             }
+            if (ov.BorrowedAiDelta > 0)
+            {
+                res.TryGetValue("ai", out int curAi);
+                res["ai"] = curAi + ov.BorrowedAiDelta;
+            }
         }
         res.TryGetValue("all", out int allN);
         res.TryGetValue("none", out int noneN);
         res["meta"] = Math.Max(0, allN - noneN) + borrowed;
         res["borrowed"] = borrowed;
         res["twin"] = borrowed;
-        res["dup"] = ov != null ? ov.DupIds.Count : 0;
+        res["dup"] = ov != null ? ov.ActiveDupCount : 0;
         res["sprompt"] = ov != null ? ov.SamePromptIds.Count : 0;
         return res;
     }
@@ -814,10 +834,15 @@ internal static partial class Program
         {
             if (r == null) continue;
             EnsureRecordPayloadLoadedMac(r);
+            if (r.prm == null && r._fileId > 0 && r.source != "none") SqliteLoadPhParamsForRecordMac(r, computeIfMissing: false);
             var g = SameOf(r);
             var tw = TwinOf(r);
             var mt = tw ?? r;
-            if (tw != null) EnsureRecordPayloadLoadedMac(tw);
+            if (tw != null)
+            {
+                EnsureRecordPayloadLoadedMac(tw);
+                if (tw.prm == null && tw._fileId > 0 && tw.source != "none") SqliteLoadPhParamsForRecordMac(tw, computeIfMissing: false);
+            }
             if (!preTomatoMap.ContainsKey(r))
                 preTomatoMap[r] = IsTomatoRecord(r);
             int sp = SamePromptCount(r);
@@ -1158,6 +1183,7 @@ internal static partial class Program
                     if (rec != null && seenIds.Add(rec.id))
                     {
                         EnsureRecordPayloadLoadedMac(rec);
+                        if (rec.prm == null && rec._fileId > 0 && rec.source != "none") SqliteLoadPhParamsForRecordMac(rec, computeIfMissing: false);
                         res.Add(rec);
                     }
                 }
@@ -1182,6 +1208,7 @@ internal static partial class Program
                 if (kr != null && kr.origin_tag != "drop" && seenIds.Add(kr.id))
                 {
                     EnsureRecordPayloadLoadedMac(kr);
+                    if (kr.prm == null && kr._fileId > 0 && kr.source != "none") SqliteLoadPhParamsForRecordMac(kr, computeIfMissing: false);
                     res.Add(kr);
                 }
             }

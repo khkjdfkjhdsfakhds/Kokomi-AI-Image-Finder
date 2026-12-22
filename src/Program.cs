@@ -558,6 +558,7 @@ namespace TiefseeFilterApp
 
             if (_config.fav_qqs == null) _config.fav_qqs = new List<QqFavorite>();
             if (_config.ph_exceptions == null) _config.ph_exceptions = new List<string>();
+            AddNewDefaultPhRules(); // 自己改过过滤规则的人：补上新版本增加的默认规则（只补一次）
             if (_config.last_roots == null) _config.last_roots = new List<string>();
             if (_config.last_account_ids == null) _config.last_account_ids = new List<string>();
             DedupeFolderFavs();
