@@ -177,7 +177,8 @@ internal static partial class Program
     private static Dictionary<string, object> CopyImageToClipboard(ImageRecord record)
         => CopyImageToClipboardWithState(record, out _, out _);
 
-    private static Dictionary<string, object> CopyImageToClipboardWithState(ImageRecord record, out long changeCount, out string copiedFilePath)
+    private static Dictionary<string, object> CopyImageToClipboardWithState(
+        ImageRecord record, out long changeCount, out string copiedFilePath, bool preferMetadataPngFile = false)
     {
         changeCount = -1;
         copiedFilePath = "";
@@ -185,8 +186,31 @@ internal static partial class Program
             return new() { { "error", "未找到该图片文件，请刷新后重试" } };
         try
         {
-            byte[] png = PrepareClipboardPngBytes(ReadAllBytesShared(record.path));
-            string original = ClipboardFileFor(record);
+            byte[] raw = ReadAllBytesShared(record.path);
+            bool isRawPng = raw != null && raw.Length > 8 &&
+                            raw[0] == 0x89 && raw[1] == 0x50 && raw[2] == 0x4E && raw[3] == 0x47;
+            byte[] png = null;
+            string original = "";
+            if (!isRawPng && !string.Equals(record.source, "none", StringComparison.OrdinalIgnoreCase))
+            {
+                byte[] metaPng = BuildMetadataPng(record, out string metaName, out _);
+                if (metaPng != null)
+                {
+                    png = metaPng;
+                    if (preferMetadataPngFile)
+                    {
+                        string safeName = string.IsNullOrEmpty(metaName) ? "image_with_meta.png" : metaName;
+                        foreach (char c in Path.GetInvalidFileNameChars()) safeName = safeName.Replace(c, '_');
+                        string dir = Path.Combine(CopyTempDir, record.id.ToString());
+                        Directory.CreateDirectory(dir);
+                        string metaPath = Path.Combine(dir, safeName);
+                        WriteImageAtomic(metaPath, metaPng);
+                        original = metaPath;
+                    }
+                }
+            }
+            if (png == null) png = PrepareClipboardPngBytes(raw);
+            if (original.Length == 0) original = ClipboardFileFor(record);
             copiedFilePath = original;
             return CopyPngToClipboardWithState(original, png, out changeCount);
         }
@@ -194,9 +218,10 @@ internal static partial class Program
     }
 
     private static Dictionary<string, object> CopyResolvedRecordToClipboardMac(ImageRecord record)
-        => CopyResolvedRecordToClipboardMac(record, out _, out _);
+        => CopyResolvedRecordToClipboardMac(record, out _, out _, preferMetadataPngFile: false);
 
-    private static Dictionary<string, object> CopyResolvedRecordToClipboardMac(ImageRecord record, out long changeCount, out string copiedFilePath)
+    private static Dictionary<string, object> CopyResolvedRecordToClipboardMac(
+        ImageRecord record, out long changeCount, out string copiedFilePath, bool preferMetadataPngFile = false)
     {
         changeCount = -1;
         copiedFilePath = "";
@@ -223,7 +248,7 @@ internal static partial class Program
             copiedFilePath = restoredFile;
             return CopyPngToClipboardWithState(restoredFile, restoredPng, out changeCount);
         }
-        return CopyImageToClipboardWithState(chosen, out changeCount, out copiedFilePath);
+        return CopyImageToClipboardWithState(chosen, out changeCount, out copiedFilePath, preferMetadataPngFile);
     }
 
     private static Dictionary<string, object> CopyPngToClipboard(string original, byte[] png)
@@ -326,6 +351,28 @@ internal static partial class Program
         {
             LogError("打开完全磁盘访问权限设置失败", ex);
             return new() { { "error", "无法打开系统设置，请手动前往「隐私与安全性 → 完全磁盘访问权限」。" } };
+        }
+    }
+
+    private static Dictionary<string, object> OpenMacAccessibilitySettings()
+    {
+        const string destination = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+        try
+        {
+            string verify = Environment.GetEnvironmentVariable("KOKOMI_VERIFY_ACCESSIBILITY_SETTINGS");
+            if (verify != null)
+            {
+                if (!_devMode || verify != "1")
+                    return new() { { "error", "辅助功能权限设置的测试模式未启用。" } };
+                WriteTextAtomic(Path.Combine(DataDir, "verify-accessibility-settings.txt"), destination, false);
+            }
+            else RunDesktopProcess("/usr/bin/open", 10000, destination);
+            return new() { { "ok", true } };
+        }
+        catch (Exception ex)
+        {
+            LogError("打开辅助功能权限设置失败", ex);
+            return new() { { "error", "无法打开系统设置，请手动前往「隐私与安全性 → 辅助功能」。" } };
         }
     }
 

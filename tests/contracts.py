@@ -159,6 +159,7 @@ def test(binary):
         la_label = f"io.github.khkjdfkjhdsfakhds.kokomi-contracts-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         env = {
             "KOKOMI_VERIFY_PICKER_CANCEL": "1",
+            "KOKOMI_VERIFY_ACCESSIBILITY_SETTINGS": "1",
             "KOKOMI_DESKTOP_BACKGROUND": "1",
             "KOKOMI_TEST_LAUNCHAGENTS_DIR": str(launch_agents),
             "KOKOMI_TEST_LAUNCHAGENT_LABEL": la_label,
@@ -238,7 +239,9 @@ def test(binary):
             assert tf.get("ok") is True and tf.get("focused") is True and tf.get("browser") == "Google Chrome", tf
             ti = request(url, "/api/takoma_import", {"id": item_id})
             assert ti.get("ok") is True and ti.get("copied") is True and ti.get("focused") is True and ti.get("clipboard_intact") is True and "⌘V" in ti.get("hint", ""), ti
-            print("PASS LaunchAgent autostart, Takoma focus/import, and macOS viewer env/store contracts")
+            ax = request(url, "/api/open_accessibility_settings", {})
+            assert "测试模式未启用" in (ax.get("error") or ""), ax
+            print("PASS LaunchAgent autostart, Takoma focus/import, accessibility route, and macOS viewer env/store contracts")
 
             # Exercise loopback LAN & mobile info/switch management contracts (with --lan-loopback --lan-port=0)
             m_info = request(url, "/api/m/info")

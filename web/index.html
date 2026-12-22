@@ -5708,7 +5708,12 @@ async function importToTakoma() {
   if (res.error) return toast('导入失败：' + res.error, 'err');
   if (isMac) {
     if (!res.copied || !res.clipboard_intact) return toast(res.hint || '剪贴板中的图片已变化，请重试。', 'warn');
-    return toast(res.hint || `${res.focused ? '已切到 Takoma' : res.opened ? '已打开 Takoma' : '图片已复制'}，请在 Takoma 中按 ⌘V 粘贴。`, 'ok', { timeout: 9000 });
+    if (res.pasted) return toast(res.hint || `已自动导入到 ${res.browser || 'Takoma'}`, 'ok', { timeout: 4000 });
+    const opts = { timeout: 10000 };
+    if (res.accessibility_granted === false) {
+      opts.action = { label: '打开辅助功能设置', fn: () => api('/api/open_accessibility_settings', {}) };
+    }
+    return toast(res.hint || `${res.focused ? '已切到 Takoma' : res.opened ? '已打开 Takoma' : '图片已复制'}，请在 Takoma 中按 ⌘V 粘贴。`, res.accessibility_granted === false ? 'warn' : 'ok', opts);
   }
   if (res.pasted) toast(res.firefox ? '已切到 Firefox 里的 Takoma 并粘贴；没弹出导入窗口的话，在 Takoma 里点一下再按 Ctrl+V' : `已${res.opened ? '打开' : '切到'} ${res.browser} 里的 Takoma 并粘贴`, 'ok', { timeout: 4000 });
   else toast(`图片已复制到剪贴板。${res.reason}，请在 Takoma 里按 Ctrl+V`, 'warn', { timeout: 9000 });

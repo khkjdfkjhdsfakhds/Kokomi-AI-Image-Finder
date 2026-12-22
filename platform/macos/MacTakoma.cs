@@ -40,11 +40,15 @@ internal static partial class Program
         new("Vivaldi", "chromium", "/Vivaldi.app/"),
     };
 
+    private static bool _macAccessibilityPromptedOnce;
+
     private sealed class MacTakomaNavResult
     {
         public bool Focused;
         public bool Opened;
         public string Browser = "";
+        public string TargetKind = "";  // pwa | browser | any_browser | ""
+        public string TargetMatch = ""; // bundle path for pwa, AppBundleMarker for browser
         public string FocusStatus = "not_found"; // focused_pwa | opened_pwa | focused | not_found | timeout | denied | error
         public string OpenError = "";
     }
@@ -332,6 +336,8 @@ internal static partial class Program
                     Focused = pwa.Running,
                     Opened = !pwa.Running,
                     Browser = pwa.DisplayName,
+                    TargetKind = "pwa",
+                    TargetMatch = pwa.BundlePath,
                     FocusStatus = pwa.Running ? "focused_pwa" : "opened_pwa",
                 };
                 return true;
@@ -354,6 +360,8 @@ internal static partial class Program
                 Focused = pwa.Running,
                 Opened = !pwa.Running,
                 Browser = pwa.DisplayName,
+                TargetKind = "pwa",
+                TargetMatch = pwa.BundlePath,
                 FocusStatus = pwa.Running ? "focused_pwa" : "opened_pwa",
             };
             return true;
@@ -641,6 +649,13 @@ internal static partial class Program
         if (changed) SaveConfig();
     }
 
+    private static string ResolveMacTakomaBrowserMarker(string browserName)
+    {
+        if (string.IsNullOrWhiteSpace(browserName)) return "";
+        var hit = MacTakomaBrowsers.FirstOrDefault(b => string.Equals(b.AppName, browserName, StringComparison.OrdinalIgnoreCase));
+        return hit != null ? hit.AppBundleMarker : "";
+    }
+
     private static MacTakomaNavResult FocusOrOpenTakomaMac()
     {
         var nav = new MacTakomaNavResult();
@@ -682,6 +697,9 @@ internal static partial class Program
                         {
                             nav.Focused = true;
                             nav.Browser = browser;
+                            string marker = ResolveMacTakomaBrowserMarker(browser);
+                            nav.TargetKind = marker.Length > 0 ? "browser" : "any_browser";
+                            nav.TargetMatch = marker.Length > 0 ? marker : browser;
                             nav.FocusStatus = "focused";
                             TryRememberMacTakomaBrowser(browser);
                             return nav;
@@ -702,6 +720,8 @@ internal static partial class Program
             if (openCompleted && openCode == 0)
             {
                 nav.Opened = true;
+                nav.TargetKind = "any_browser";
+                nav.TargetMatch = "";
                 try
                 {
                     var obj = NewJson().DeserializeObject(openStdout) as Dictionary<string, object>;
@@ -738,6 +758,9 @@ internal static partial class Program
             {
                 nav.Focused = true;
                 nav.Browser = stdout.Substring("focused|".Length).Trim();
+                string marker = ResolveMacTakomaBrowserMarker(nav.Browser);
+                nav.TargetKind = marker.Length > 0 ? "browser" : "any_browser";
+                nav.TargetMatch = marker;
                 nav.FocusStatus = "focused";
                 TryRememberMacTakomaBrowser(nav.Browser);
                 return nav;
@@ -772,6 +795,13 @@ internal static partial class Program
                 openArgs.Add("-a");
                 openArgs.Add(preferred);
                 nav.Browser = preferred;
+                nav.TargetKind = "browser";
+                nav.TargetMatch = ResolveMacTakomaBrowserMarker(preferred);
+            }
+            else
+            {
+                nav.TargetKind = "any_browser";
+                nav.TargetMatch = "";
             }
             openArgs.Add(TakomaUrl);
             bool openOk = RunTakomaSubprocess("/usr/bin/open", openArgs.ToArray(), TakomaOpenTimeoutMs,
@@ -784,6 +814,104 @@ internal static partial class Program
             nav.OpenError = "打不开 Takoma 网页：" + ex.Message;
         }
         return nav;
+    }
+
+    private static void TryAutoPasteToTakomaMac(
+        MacTakomaNavResult nav,
+        long expectedChangeCount,
+        string testOpener,
+        out bool pasted,
+        out bool accessibilityGranted,
+        out bool clipboardStillIntact,
+        out string pasteReason)
+    {
+        pasted = false;
+        accessibilityGranted = false;
+        clipboardStillIntact = true;
+        pasteReason = "";
+
+        if (!string.IsNullOrEmpty(testOpener))
+        {
+            bool completed = RunTakomaSubprocess(
+                testOpener,
+                new[] { "paste", nav.TargetKind ?? "", nav.TargetMatch ?? "", nav.Opened ? "1" : "0", expectedChangeCount.ToString() },
+                5000,
+                out int code, out string stdout, out _, out bool timedOut);
+            if (!completed || timedOut || code != 0 || string.IsNullOrWhiteSpace(stdout))
+            {
+                pasteReason = "accessibility_denied";
+                return;
+            }
+            try
+            {
+                var obj = NewJson().DeserializeObject(stdout) as Dictionary<string, object>;
+                if (obj == null)
+                {
+                    pasteReason = "accessibility_denied";
+                    return;
+                }
+                if (obj.TryGetValue("trusted", out object to) && to is bool tb) accessibilityGranted = tb;
+                if (obj.TryGetValue("pasted", out object po) && po is bool pb) pasted = pb;
+                if (obj.TryGetValue("clipboard_intact", out object co) && co is bool cb) clipboardStillIntact = cb;
+                if (obj.TryGetValue("reason", out object ro) && ro != null) pasteReason = ro.ToString() ?? "";
+                if (!accessibilityGranted && pasteReason.Length == 0) pasteReason = "accessibility_denied";
+            }
+            catch
+            {
+                pasteReason = "accessibility_denied";
+            }
+            return;
+        }
+
+        if (Environment.GetEnvironmentVariable("KOKOMI_DESKTOP_BACKGROUND") == "1" || string.IsNullOrEmpty(nav.TargetKind))
+        {
+            pasteReason = "background_mode";
+            return;
+        }
+
+        bool shouldPrompt = !_macAccessibilityPromptedOnce;
+        try
+        {
+            string raw = RunDesktopBridge(
+                16000,
+                "paste-to-app",
+                nav.TargetKind,
+                nav.TargetMatch ?? "",
+                nav.Opened ? "1" : "0",
+                expectedChangeCount.ToString(),
+                shouldPrompt ? "1" : "0");
+            var obj = string.IsNullOrWhiteSpace(raw) ? null : NewJson().DeserializeObject(raw) as Dictionary<string, object>;
+            if (obj != null)
+            {
+                if (obj.TryGetValue("trusted", out object to) && to is bool tb) accessibilityGranted = tb;
+                if (obj.TryGetValue("pasted", out object po) && po is bool pb) pasted = pb;
+                if (obj.TryGetValue("clipboard_intact", out object co) && co is bool cb) clipboardStillIntact = cb;
+                if (obj.TryGetValue("reason", out object ro) && ro != null) pasteReason = ro.ToString() ?? "";
+            }
+            if (!accessibilityGranted && shouldPrompt) _macAccessibilityPromptedOnce = true;
+        }
+        catch (Exception ex)
+        {
+            pasteReason = "bridge_error";
+            LogWarn("Takoma 自动粘贴失败：" + ex.Message);
+        }
+    }
+
+    private static void TryShowMacTakomaHud(string message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return;
+        if (Environment.GetEnvironmentVariable("KOKOMI_DESKTOP_BACKGROUND") == "1") return;
+        if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("KOKOMI_TEST_TAKOMA_OPENER"))) return;
+        try
+        {
+            string bridge = Path.Combine(AppDir, "Kokomi.DesktopBridge");
+            if (!File.Exists(bridge)) return;
+            var psi = new ProcessStartInfo(bridge) { UseShellExecute = false };
+            psi.ArgumentList.Add("hud");
+            psi.ArgumentList.Add(message);
+            using var p = Process.Start(psi);
+        }
+        catch { }
     }
 
     private static bool PathsEqualMac(string a, string b)
@@ -848,7 +976,8 @@ internal static partial class Program
         lock (_takomaLock)
         {
             var sw = Stopwatch.StartNew();
-            var copyRes = CopyResolvedRecordToClipboardMac(rec, out long expectedChangeCount, out string copiedFilePath);
+            string testOpener = (Environment.GetEnvironmentVariable("KOKOMI_TEST_TAKOMA_OPENER") ?? "").Trim();
+            var copyRes = CopyResolvedRecordToClipboardMac(rec, out long expectedChangeCount, out string copiedFilePath, preferMetadataPngFile: true);
             if (copyRes.TryGetValue("error", out object copyErrObj) && copyErrObj != null && !string.IsNullOrEmpty(copyErrObj.ToString()))
             {
                 return new Dictionary<string, object>
@@ -858,6 +987,7 @@ internal static partial class Program
                     { "focused", false },
                     { "opened", false },
                     { "pasted", false },
+                    { "accessibility_granted", false },
                     { "clipboard_intact", false },
                     { "browser", "" },
                     { "hint", "" },
@@ -867,43 +997,59 @@ internal static partial class Program
 
             var nav = FocusOrOpenTakomaMac();
 
-            // Re-read pasteboard state after focus/open to verify clipboard was not overwritten mid-operation.
+            bool pasted = false;
+            bool accessibilityGranted = false;
+            bool pasteClipboardIntact = true;
+            string pasteReason = "";
+            if (nav.Focused || nav.Opened)
+            {
+                TryAutoPasteToTakomaMac(
+                    nav, expectedChangeCount, testOpener,
+                    out pasted, out accessibilityGranted, out pasteClipboardIntact, out pasteReason);
+            }
+
+            // Re-read pasteboard state after focus/open/paste to verify clipboard was not overwritten mid-operation.
             bool clipboardIntact = false;
             if (expectedChangeCount >= 0 && TryReadPasteboardStateMac(out long actualChangeCount, out bool hasPng, out string actualPath))
             {
-                clipboardIntact = actualChangeCount == expectedChangeCount && hasPng && PathsEqualMac(actualPath, copiedFilePath);
+                clipboardIntact = pasteClipboardIntact && actualChangeCount == expectedChangeCount && hasPng && PathsEqualMac(actualPath, copiedFilePath);
             }
+
+            string targetLabel = nav.FocusStatus == "focused_pwa" || nav.FocusStatus == "opened_pwa"
+                ? "Takoma 应用（" + (nav.Browser.Length > 0 ? nav.Browser : "Takoma") + "）"
+                : ((nav.Browser.Length > 0 ? nav.Browser : "浏览器") + " 中的 Takoma");
 
             string hint;
             string reason;
             if (!clipboardIntact)
             {
-                hint = "剪贴板在切换浏览器期间已被其他程序改动，请重新点击导入后在 Takoma 页面按 ⌘V";
+                hint = "剪贴板在切换期间已被其他程序改动，请重新点击导入后在 Takoma 页面按 ⌘V";
                 reason = "剪贴板内容已变化";
             }
-            else if (nav.FocusStatus == "focused_pwa")
+            else if (pasted)
             {
-                hint = "已复制图片并切到 Takoma 应用（" + (nav.Browser.Length > 0 ? nav.Browser : "Takoma") + "），请按 ⌘V 粘贴导入";
-                reason = "macOS 需手动按 ⌘V 粘贴";
+                hint = "已复制图片并自动导入到 " + targetLabel;
+                reason = "";
             }
-            else if (nav.Focused)
+            else if (nav.Focused || nav.Opened)
             {
-                hint = "已复制图片并切到 " + (nav.Browser.Length > 0 ? nav.Browser : "浏览器") + " 中的 Takoma，请按 ⌘V 粘贴导入";
-                reason = "macOS 需手动按 ⌘V 粘贴";
-            }
-            else if (nav.FocusStatus == "opened_pwa")
-            {
-                hint = "已复制图片并打开 Takoma 应用（" + (nav.Browser.Length > 0 ? nav.Browser : "Takoma") + "），请在页面加载后按 ⌘V 粘贴导入";
-                reason = "已打开 Takoma 应用，请按 ⌘V 粘贴";
-            }
-            else if (nav.Opened)
-            {
-                string extra = nav.FocusStatus == "denied" ? "（未授予浏览器自动化权限，已改为打开网页）"
-                    : nav.FocusStatus == "timeout" ? "（检测已开标签超时，已改为打开网页）"
-                    : nav.FocusStatus == "error" ? "（检测已开标签出错，已改为打开网页）"
-                    : "（未检测到已打开的 Takoma 标签，已用浏览器打开）";
-                hint = "已复制图片并打开 Takoma" + extra + "，请在页面加载后按 ⌘V 粘贴导入";
-                reason = "已打开 Takoma 网页，请按 ⌘V 粘贴";
+                if (!accessibilityGranted)
+                {
+                    TryShowMacTakomaHud("已复制图片，按 ⌘V 即可导入 Takoma（开启辅助功能可自动粘贴）");
+                    string fallbackNote = nav.Opened && nav.FocusStatus == "denied" ? "（未授予浏览器自动化权限）"
+                        : nav.Opened && nav.FocusStatus == "timeout" ? "（检测已开标签超时）"
+                        : "";
+                    hint = "已复制图片并" + (nav.Focused ? "切到 " : "打开 ") + targetLabel + fallbackNote + "，请按 ⌘V 粘贴导入（开启「辅助功能」权限后可自动导入）";
+                    reason = "未授予辅助功能权限，请按 ⌘V 粘贴";
+                }
+                else
+                {
+                    TryShowMacTakomaHud("已复制图片，请在 Takoma 页面准备好后按 ⌘V 导入");
+                    hint = pasteReason == "page_not_ready" ? "Takoma 页面还在加载或尚未登录，请在进入生图页后按 ⌘V 粘贴导入"
+                        : pasteReason == "focus_lost" ? "窗口焦点已切离 Takoma，请切回后按 ⌘V 粘贴导入"
+                        : "已复制图片，请在 Takoma 中按 ⌘V 粘贴导入";
+                    reason = hint;
+                }
             }
             else
             {
@@ -913,14 +1059,17 @@ internal static partial class Program
 
             string error = (nav.Focused || nav.Opened) ? "" : nav.OpenError;
             LogInfo("导入到 Takoma（macOS）：" + rec.name + " copied=true focused=" + nav.Focused + " opened=" + nav.Opened +
-                    " intact=" + clipboardIntact + " status=" + nav.FocusStatus + "（" + sw.ElapsedMilliseconds + "ms）");
+                    " pasted=" + pasted + " trusted=" + accessibilityGranted + " intact=" + clipboardIntact +
+                    " status=" + nav.FocusStatus + (string.IsNullOrEmpty(pasteReason) ? "" : " reason=" + pasteReason) +
+                    "（" + sw.ElapsedMilliseconds + "ms）");
             return new Dictionary<string, object>
             {
                 { "ok", true },
                 { "copied", true },
                 { "focused", nav.Focused },
                 { "opened", nav.Opened },
-                { "pasted", false },
+                { "pasted", pasted },
+                { "accessibility_granted", accessibilityGranted },
                 { "clipboard_intact", clipboardIntact },
                 { "hint", hint },
                 { "reason", reason },

@@ -16,6 +16,7 @@
 | `BUG-22` | SQLite 升级 | `v1.44` 升级后已有旧缓存库缺 `ph_ver`/`prm_state` 列导致查库 500 空白 | ✅ 已解决 | 把 `EnsureSchemaV2PlaceholderColumnsLocked` 移出早退分支并补旧库升级回归测试 |
 | `BUG-23` | 右侧栏信息排版 | `#sideMeta` 右侧定位按钮继承绝对定位且输出文字名，与「目录：Thumb 缩略图」重影 | ✅ 已解决 | 左列补「文件」标签、正文 `.meta-body` 独立块换行、右侧改紧凑文件夹图标（Chrome 几何回归防重） |
 | `BUG-24` | macOS 导入到 Takoma | AppleScript 在 Chrome `tell` 块误把 `tab` 解析为类名，且缺少浏览器 PWA 应用优先切换 | ✅ 已解决 | 改 `"focused\|"` + 补充 `NSAppleEventsUsageDescription`，新增运行/已装 PWA（Chromium XML 与 Safari bplist）优先直切与按生图 URL 精准过滤 |
+| `BUG-25` | macOS 自动粘贴与元数据 | macOS 点导入只切窗口不自动按 `⌘V`、提示条被盖住，且 JPG/WebP 转剪贴板丢 AI 参数 | ✅ 已解决 | 新增 `DesktopBridge` 实时前台核验、`⌘V` 自动粘贴、顶部无焦点浮层兜底与辅助功能设置直达，复用 `BuildMetadataPng` 保留非 PNG 参数 |
 | `ENV-01` | macOS 系统 / 存储 | 重签掉 TCC 权限；外置稀疏镜像随机 I/O 拖慢扫图与拷贝 | ⚠️ TCC 机制 / ✅ 已迁原生 APFS | 需重开关 TCC；已迁移至 `disk7s2` 原生 APFS（`182k` 遍历 `3.34 s` / 读 `686.1 MB/s` / 启动对账 `2.3 s`） |
 | `ENV-02` | NapCat 运行时 | 原版 `napcat.mjs` 注册登录监听过晚导致卡死无快速登录 | ✅ 本机已热修 | 升级外部 QCE 包时需复查 `.bak-pre-racefix` |
 | `ENV-03` | QQ 服务端 | 含大量撤回空洞的 20–40 万级大群需逐页向腾讯补拉，网络往返受限 | ⚠️ QQ 底层限制 | 提至 `500`/页约快 2 倍，极端大群仍需分批 |
@@ -80,6 +81,15 @@ Parallels Windows 11 实机通过 build.ps1 -BuildOnly -NoPause 编译主程序�
   - 将 AppleScript 返回分隔符改为 `"focused|" & "<AppName>"`、新增 `takomaUrlTier` 分级（`/image` 优先于根路径、前台窗口与当前激活标签加权、排除管理端或无关站点）并对每窗/每标签逐级容错且输出显式 `error|...` 日志。
   - 新增 `FindBestTakomaPwaMac` 扫描并按「运行中 > 已安装、`/image` > 根路径、`staging` 优先」排序浏览器应用（支持 Chromium XML/binary plist 的 `CrAppModeShortcutURL` 与 Safari Web App 的 `com.apple.Safari.WebApp.*` + `Manifest.start_url`），通过无 URL 参数 `open -a <bundle>` 直切或拉起应用、失败时自动回退浏览器标签搜索，并在测试模式受 `KOKOMI_TEST_TAKOMA_APP_DIRS` 隔离。
   - 在 `scripts/build-macos.sh` `Info.plist` 写入 `NSAppleEventsUsageDescription` 并在 `tests/app.py` 校验，在 `tests/v2_adapters_qce.py` 补全 `osacompile`、真实 `tell application "Google Chrome"` 字符串拼接及多场景 PWA 合成回归。
+
+### `BUG-25` — macOS 「导入到 Takoma」未自动执行粘贴、提示条易被遮挡且非 PNG 图片剪贴板丢参数（✅ 已解决）
+- **原因**：
+  1. 原 macOS 适配只把图片写入剪贴板并切换焦点到 Takoma，页内 Toast 提示刚弹出就被切到前台的 Takoma 窗口盖住，用户误以为没有执行导入。
+  2. 带 AI 参数的 JPEG/WebP 等非 PNG 图片走 `ConvertImageToPng` 直接重编码像素为剪贴板 PNG，丢失了原图 EXIF/XMP/UserComment 里的生成参数。
+- **方案**：
+  - 在 `platform/macos/DesktopBridge.swift` 新增 `accessibility-status`、`paste-to-app` 与顶部无焦点提示条 `hud`：通过系统级 `AXUIElementCreateSystemWide()` + `RunLoop` 步进轮询确认真实前台窗口已切到目标 PWA/浏览器及页面标题就绪（新开窗口等待标题含 `Takoma`/`Image Generation` 并留出挂载缓冲），再次核对剪贴板 `changeCount` 未被篡改后用 `.privateState` 发送 `⌘V`。
+  - 当系统未授予辅助功能权限时：每轮会话最多由系统官方弹窗引导一次，之后弹出不抢焦点的顶部悬浮提示条并在检索器 Toast 提供「打开辅助功能设置」（`POST /api/open_accessibility_settings`）直达系统设置。
+  - 在 `platform/macos/DesktopIntegration.cs` 复用 `BuildMetadataPng` 为带参数的非 PNG 图片生成含完整 `tEXt` 元数据的 PNG 写入剪贴板（导入到 Takoma 时同步写出临时 `*_with_meta.png` 作 `.fileURL`；常规复制保留原 `.jpg`/`.webp` 文件路径）。并在 `tests/v2_adapters_qce.py` 与 `tests/contracts.py` 补全实机二进制辅助功能状态检查、各粘贴分支及 JPEG EXIF 参数往返回归。
 
 ## 一、QCE 桥接、重洗与双号实机验收闭环（2026-12-07）
 

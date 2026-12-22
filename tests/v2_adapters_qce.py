@@ -264,6 +264,26 @@ elif action in ("focus_app", "open_app"):
         sys.exit(1)
     print(json.dumps({{"ok": True, "action": action, "bundle": target_url}}))
     sys.exit(0)
+elif action == "paste":
+    paste_mode = cfg.get("paste_mode", "denied")
+    t_kind = sys.argv[2] if len(sys.argv) > 2 else ""
+    t_match = sys.argv[3] if len(sys.argv) > 3 else ""
+    fresh_open = sys.argv[4] if len(sys.argv) > 4 else "0"
+    exp_cc = sys.argv[5] if len(sys.argv) > 5 else "-1"
+    if cfg.get("log_paste"):
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({{"action": action, "target_kind": t_kind, "target_match": t_match, "fresh_open": fresh_open, "expected_cc": exp_cc}}) + "\\n")
+    if paste_mode == "pasted":
+        print(json.dumps({{"ok": True, "trusted": True, "pasted": True, "clipboard_intact": True, "reason": ""}}))
+    elif paste_mode == "overwrite":
+        pb_name = os.environ.get("KOKOMI_TEST_PASTEBOARD") or os.environ.get("KOKOMI_PASTEBOARD_NAME") or ""
+        subprocess.run([{str(mutator_bin)!r}, pb_name, "hijacked-during-paste"], check=True)
+        print(json.dumps({{"ok": True, "trusted": True, "pasted": False, "clipboard_intact": False, "reason": "clipboard_changed"}}))
+    elif paste_mode in ("focus_lost", "page_not_ready", "not_frontmost"):
+        print(json.dumps({{"ok": True, "trusted": True, "pasted": False, "clipboard_intact": True, "reason": paste_mode}}))
+    else:
+        print(json.dumps({{"ok": True, "trusted": False, "pasted": False, "clipboard_intact": True, "reason": "accessibility_denied"}}))
+    sys.exit(0)
 sys.exit(2)
 """,
         encoding="utf-8",
@@ -554,12 +574,29 @@ end if
             "KOKOMI_TEST_TAKOMA_OPENER": str(opener_script),
             "KOKOMI_TEST_TAKOMA_APP_DIRS": str(pwa_dir),
             "KOKOMI_DESKTOP_BACKGROUND": "1",
+            "KOKOMI_VERIFY_ACCESSIBILITY_SETTINGS": "1",
         }
         running_loader = None
         try:
-            with backend(binary, home, root / "state", env=env) as (_, url, runtime):
+            with backend(binary, home, root / "state", env=env, args=("--dev",)) as (_, url, runtime):
+                # Add a real NovelAI-EXIF JPEG fixture (distinct pixels) to verify metadata preservation on clipboard copy / Takoma import
+                from PIL import ImageDraw
+                jpg_path = lib / "nai_exif.jpg"
+                jpg_im = picture()
+                ImageDraw.Draw(jpg_im).rectangle((10, 10, 180, 180), fill=(220, 40, 90))
+                jpg_exif = jpg_im.getexif()
+                exif_ifd = jpg_exif.get_ifd(0x8769)
+                exif_comment = json.dumps({"prompt": "1girl, golden hair, jpeg_takoma_marker", "steps": 28, "seed": 7777})
+                exif_ifd[0x9286] = b"ASCII\x00\x00\x00" + exif_comment.encode("utf-8")
+                jpg_exif[0x0131] = "NovelAI"
+                jpg_exif[0x010E] = "1girl, golden hair, jpeg_takoma_marker"
+                jpg_im.save(jpg_path, format="JPEG", quality=92, exif=jpg_exif.tobytes())
+
                 records = scan(url, lib)
                 rec_id = records["pwa_test.png"]["id"]
+                jpg_rec = records["nai_exif.jpg"]
+                assert jpg_rec["source"] == "novelai", jpg_rec
+                jpg_id = jpg_rec["id"]
 
                 # Case A: Admin-only PWA ignored -> browser tab focus
                 imp_admin = request(url, "/api/takoma_import", {"id": rec_id}, timeout=10)
@@ -585,7 +622,7 @@ end if
                 logs = [json.loads(ln) for ln in opener_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
                 assert logs and logs[-1]["action"] == "open_app" and Path(logs[-1]["bundle"]).resolve() == chrome_pwa.resolve(), logs
 
-                # Case C: Running PWA prioritized even if another installed Safari PWA exists
+                # Case C: Running PWA prioritized + auto-paste outcomes (pasted / denied / focus_lost / overwrite)
                 safari_pwa = pwa_dir / "Takoma Safari.app"
                 _compile_sleeping_binary(safari_pwa / "Contents" / "MacOS" / "WebApp")
                 (safari_pwa / "Contents" / "Info.plist").write_bytes(plistlib.dumps({
@@ -601,12 +638,55 @@ end if
                 assert running_loader.poll() is None
 
                 opener_log.write_text("", encoding="utf-8")
+                opener_state.write_text(json.dumps({"mode": "focused", "browser": "Google Chrome", "paste_mode": "pasted", "log_paste": True}), encoding="utf-8")
                 imp_run = request(url, "/api/takoma_import", {"id": rec_id}, timeout=10)
                 assert imp_run.get("ok") and imp_run.get("focused") is True and imp_run.get("opened") is False, imp_run
+                assert imp_run.get("pasted") is True and imp_run.get("accessibility_granted") is True, imp_run
                 assert imp_run.get("focus_status") == "focused_pwa" and imp_run.get("browser") == "Image Generation - Takoma", imp_run
                 assert imp_run.get("clipboard_intact") is True, imp_run
                 logs_run = [json.loads(ln) for ln in opener_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
-                assert logs_run and logs_run[-1]["action"] == "focus_app" and Path(logs_run[-1]["bundle"]).resolve() == chrome_pwa.resolve(), logs_run
+                assert len(logs_run) == 2 and logs_run[0]["action"] == "focus_app" and Path(logs_run[0]["bundle"]).resolve() == chrome_pwa.resolve(), logs_run
+                assert logs_run[1]["action"] == "paste" and logs_run[1]["target_kind"] == "pwa" and Path(logs_run[1]["target_match"]).resolve() == chrome_pwa.resolve(), logs_run
+
+                for pmode, want_trusted, want_intact in [("focus_lost", True, True), ("page_not_ready", True, True), ("overwrite", True, False), ("denied", False, True)]:
+                    opener_state.write_text(json.dumps({"mode": "focused", "browser": "Google Chrome", "paste_mode": pmode}), encoding="utf-8")
+                    res_p = request(url, "/api/takoma_import", {"id": rec_id}, timeout=10)
+                    assert res_p.get("ok") is True and res_p.get("pasted") is False, (pmode, res_p)
+                    assert res_p.get("accessibility_granted") is want_trusted, (pmode, res_p)
+                    assert res_p.get("clipboard_intact") is want_intact, (pmode, res_p)
+
+                # Verify JPEG with EXIF metadata preserves AI prompt in BOTH pasteboard PNG and fileURL during /api/takoma_import,
+                # and in pasteboard PNG during /api/copy_image while keeping original .jpg fileURL.
+                opener_state.write_text(json.dumps({"mode": "focused", "browser": "Google Chrome", "paste_mode": "pasted"}), encoding="utf-8")
+                imp_jpg = request(url, "/api/takoma_import", {"id": jpg_id}, timeout=10)
+                assert imp_jpg.get("ok") is True and imp_jpg.get("pasted") is True and imp_jpg.get("clipboard_intact") is True, imp_jpg
+                pb_jpg_imp = root / "pb_jpg_imp.png"
+                pb_jpg_imp_info = json.loads(subprocess.check_output([str(readback), board, str(pb_jpg_imp)], timeout=5))
+                assert pb_jpg_imp_info["path"].endswith("_with_meta.png"), pb_jpg_imp_info
+                re_imp_png = drop(url, pb_jpg_imp)
+                re_imp_file = drop(url, Path(pb_jpg_imp_info["path"]))
+                assert re_imp_png.get("source") == "novelai" and "jpeg_takoma_marker" in (re_imp_png.get("prompt") or ""), re_imp_png
+                assert re_imp_file.get("source") == "novelai" and "jpeg_takoma_marker" in (re_imp_file.get("prompt") or ""), re_imp_file
+
+                cp_jpg = request(url, "/api/copy_image", {"id": jpg_id}, timeout=10)
+                assert cp_jpg.get("ok") is True and cp_jpg.get("with_bitmap") is True, cp_jpg
+                pb_jpg_cp = root / "pb_jpg_cp.png"
+                pb_jpg_cp_info = json.loads(subprocess.check_output([str(readback), board, str(pb_jpg_cp)], timeout=5))
+                assert Path(pb_jpg_cp_info["path"]).resolve() == jpg_path.resolve(), pb_jpg_cp_info
+                re_cp_png = drop(url, pb_jpg_cp)
+                assert re_cp_png.get("source") == "novelai" and "jpeg_takoma_marker" in (re_cp_png.get("prompt") or ""), re_cp_png
+
+                # Verify real compiled Kokomi.DesktopBridge accessibility-status + /api/open_accessibility_settings
+                bridge_bin = Path(binary).parent / "Kokomi.DesktopBridge"
+                if bridge_bin.is_file():
+                    ax_out = json.loads(subprocess.check_output([str(bridge_bin), "accessibility-status"], text=True, timeout=5))
+                    assert isinstance(ax_out.get("trusted"), bool), ax_out
+                ax_res = request(url, "/api/open_accessibility_settings", {}, timeout=10)
+                assert ax_res.get("ok") is True, ax_res
+                ax_written = (Path(runtime) / "verify-accessibility-settings.txt").read_text(encoding="utf-8-sig").strip()
+                assert ax_written == "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility", ax_written
+
+                opener_state.write_text(json.dumps({"mode": "focused", "browser": "Google Chrome"}), encoding="utf-8")
 
                 running_loader.terminate()
                 running_loader.wait(timeout=5)

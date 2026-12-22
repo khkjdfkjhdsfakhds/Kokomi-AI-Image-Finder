@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import UniformTypeIdentifiers
 
 struct BridgeError: LocalizedError {
@@ -157,6 +158,290 @@ func openViewerGroup(_ app: String, manifest: String) async throws {
     try writeJSON(["pid": running.processIdentifier, "bundle": running.bundleIdentifier ?? ""] as [String: Any])
 }
 
+func accessibilityStatus() throws {
+    try writeJSON(["trusted": AXIsProcessTrusted()])
+}
+
+func clipboardMatchesExpected(_ expectedChangeCount: Int) -> Bool {
+    guard expectedChangeCount >= 0 else { return true }
+    return resolvePasteboard().changeCount == expectedChangeCount
+}
+
+func matchesFrontmostTarget(_ app: NSRunningApplication?, kind: String, match: String) -> Bool {
+    guard let app, let bundleURL = app.bundleURL else { return false }
+    let path = bundleURL.resolvingSymlinksInPath().path
+    switch kind {
+    case "pwa":
+        let resolvedMatch = URL(fileURLWithPath: match).resolvingSymlinksInPath().path
+        if path.caseInsensitiveCompare(match) == .orderedSame ||
+            path.caseInsensitiveCompare(resolvedMatch) == .orderedSame {
+            return true
+        }
+        if let targetId = Bundle(url: URL(fileURLWithPath: resolvedMatch))?.bundleIdentifier,
+           !targetId.isEmpty, app.bundleIdentifier == targetId {
+            return true
+        }
+        return false
+    case "browser":
+        guard !match.isEmpty else { return false }
+        return (path + "/").range(of: match, options: .caseInsensitive) != nil
+    case "any_browser":
+        let markers = [
+            "/Google Chrome.app/", "/Google Chrome Beta.app/", "/Google Chrome Canary.app/",
+            "/Chromium.app/", "/Microsoft Edge.app/", "/Microsoft Edge Beta.app/",
+            "/Safari.app/", "/Arc.app/", "/Brave Browser.app/", "/Vivaldi.app/"
+        ]
+        let padded = path + "/"
+        return markers.contains { padded.range(of: $0, options: .caseInsensitive) != nil }
+    default:
+        return false
+    }
+}
+
+func frontWindowTitleForPid(_ pid: pid_t) -> String {
+    let appEl = AXUIElementCreateApplication(pid)
+    var winRef: CFTypeRef?
+    var err = AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef)
+    if err != .success || winRef == nil {
+        err = AXUIElementCopyAttributeValue(appEl, kAXMainWindowAttribute as CFString, &winRef)
+    }
+    guard err == .success, let win = winRef, CFGetTypeID(win) == AXUIElementGetTypeID() else {
+        return ""
+    }
+    let winEl = win as! AXUIElement
+    var titleRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(winEl, kAXTitleAttribute as CFString, &titleRef) == .success,
+          let title = titleRef as? String else {
+        return ""
+    }
+    return title
+}
+
+func liveFrontmostApplication() -> NSRunningApplication? {
+    let systemWide = AXUIElementCreateSystemWide()
+    var focusedRef: CFTypeRef?
+    if AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute as CFString, &focusedRef) == .success,
+       let focused = focusedRef, CFGetTypeID(focused) == AXUIElementGetTypeID() {
+        var pid: pid_t = 0
+        if AXUIElementGetPid(focused as! AXUIElement, &pid) == .success, pid > 0,
+           let running = NSRunningApplication(processIdentifier: pid) {
+            return running
+        }
+    }
+    return NSWorkspace.shared.frontmostApplication
+}
+
+@MainActor
+func waitStep(_ seconds: TimeInterval) {
+    RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(seconds))
+}
+
+@MainActor
+func pasteToApp(targetKind: String, targetMatch: String, freshOpen: Bool, expectedChangeCount: Int, promptTrust: Bool) throws {
+    if !AXIsProcessTrusted() {
+        if promptTrust {
+            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(options)
+        }
+        try writeJSON([
+            "ok": true,
+            "trusted": false,
+            "pasted": false,
+            "clipboard_intact": clipboardMatchesExpected(expectedChangeCount),
+            "reason": "accessibility_denied"
+        ] as [String: Any])
+        return
+    }
+
+    let focusDeadline = Date().addingTimeInterval(freshOpen ? 6.0 : 2.0)
+    var matchedApp: NSRunningApplication?
+    while Date() < focusDeadline {
+        if let front = liveFrontmostApplication(),
+           matchesFrontmostTarget(front, kind: targetKind, match: targetMatch) {
+            matchedApp = front
+            break
+        }
+        waitStep(0.05)
+    }
+
+    guard matchedApp != nil else {
+        try writeJSON([
+            "ok": true,
+            "trusted": true,
+            "pasted": false,
+            "clipboard_intact": clipboardMatchesExpected(expectedChangeCount),
+            "reason": "not_frontmost"
+        ] as [String: Any])
+        return
+    }
+
+    if freshOpen {
+        let readyDeadline = Date().addingTimeInterval(7.0)
+        var pageReady = false
+        while Date() < readyDeadline {
+            guard let front = liveFrontmostApplication(),
+                  matchesFrontmostTarget(front, kind: targetKind, match: targetMatch) else {
+                try writeJSON([
+                    "ok": true,
+                    "trusted": true,
+                    "pasted": false,
+                    "clipboard_intact": clipboardMatchesExpected(expectedChangeCount),
+                    "reason": "focus_lost"
+                ] as [String: Any])
+                return
+            }
+            let title = frontWindowTitleForPid(front.processIdentifier)
+            if title.range(of: "Takoma", options: .caseInsensitive) != nil ||
+                title.range(of: "Image Generation", options: .caseInsensitive) != nil {
+                for _ in 0..<10 {
+                    waitStep(0.10)
+                    guard let current = liveFrontmostApplication(),
+                          matchesFrontmostTarget(current, kind: targetKind, match: targetMatch) else {
+                        try writeJSON([
+                            "ok": true,
+                            "trusted": true,
+                            "pasted": false,
+                            "clipboard_intact": clipboardMatchesExpected(expectedChangeCount),
+                            "reason": "focus_lost"
+                        ] as [String: Any])
+                        return
+                    }
+                }
+                pageReady = true
+                break
+            }
+            waitStep(0.15)
+        }
+        if !pageReady {
+            try writeJSON([
+                "ok": true,
+                "trusted": true,
+                "pasted": false,
+                "clipboard_intact": clipboardMatchesExpected(expectedChangeCount),
+                "reason": "page_not_ready"
+            ] as [String: Any])
+            return
+        }
+    } else {
+        for _ in 0..<2 {
+            waitStep(0.10)
+            guard let front = liveFrontmostApplication(),
+                  matchesFrontmostTarget(front, kind: targetKind, match: targetMatch) else {
+                try writeJSON([
+                    "ok": true,
+                    "trusted": true,
+                    "pasted": false,
+                    "clipboard_intact": clipboardMatchesExpected(expectedChangeCount),
+                    "reason": "focus_lost"
+                ] as [String: Any])
+                return
+            }
+        }
+    }
+
+    guard let finalFront = liveFrontmostApplication(),
+          matchesFrontmostTarget(finalFront, kind: targetKind, match: targetMatch) else {
+        try writeJSON([
+            "ok": true,
+            "trusted": true,
+            "pasted": false,
+            "clipboard_intact": clipboardMatchesExpected(expectedChangeCount),
+            "reason": "focus_lost"
+        ] as [String: Any])
+        return
+    }
+
+    guard clipboardMatchesExpected(expectedChangeCount) else {
+        try writeJSON([
+            "ok": true,
+            "trusted": true,
+            "pasted": false,
+            "clipboard_intact": false,
+            "reason": "clipboard_changed"
+        ] as [String: Any])
+        return
+    }
+
+    let source = CGEventSource(stateID: .privateState)
+    guard let vDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true),
+          let vUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false) else {
+        throw BridgeError("无法创建粘贴按键事件")
+    }
+    vDown.flags = .maskCommand
+    vUp.flags = .maskCommand
+    vDown.post(tap: .cghidEventTap)
+    usleep(35_000)
+    vUp.post(tap: .cghidEventTap)
+
+    try writeJSON([
+        "ok": true,
+        "trusted": true,
+        "pasted": true,
+        "clipboard_intact": true,
+        "reason": ""
+    ] as [String: Any])
+}
+
+@MainActor
+func showHud(_ message: String) {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+
+    let label = NSTextField(labelWithString: message)
+    label.font = NSFont.systemFont(ofSize: 13.5, weight: .medium)
+    label.textColor = .white
+    label.lineBreakMode = .byTruncatingTail
+    label.maximumNumberOfLines = 2
+    label.alignment = .center
+
+    let fit = label.sizeThatFits(NSSize(width: 560, height: 80))
+    let width = max(260, min(620, ceil(fit.width) + 40))
+    let height = max(40, ceil(fit.height) + 22)
+
+    let frame = NSScreen.main?.visibleFrame ?? NSScreen.screens.first?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+    let panelRect = NSRect(
+        x: frame.midX - width / 2,
+        y: frame.maxY - height - 48,
+        width: width,
+        height: height
+    )
+
+    let panel = NSPanel(
+        contentRect: panelRect,
+        styleMask: [.borderless, .nonactivatingPanel],
+        backing: .buffered,
+        defer: false
+    )
+    panel.level = .statusBar
+    panel.ignoresMouseEvents = true
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+    panel.hasShadow = true
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+
+    let box = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+    box.wantsLayer = true
+    box.layer?.backgroundColor = NSColor(calibratedWhite: 0.10, alpha: 0.90).cgColor
+    box.layer?.cornerRadius = 12
+    box.layer?.borderWidth = 1
+    box.layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.14).cgColor
+
+    label.frame = NSRect(x: 20, y: (height - ceil(fit.height)) / 2, width: width - 40, height: ceil(fit.height))
+    box.addSubview(label)
+    panel.contentView = box
+    panel.orderFrontRegardless()
+
+    let holdUntil = Date().addingTimeInterval(2.9)
+    while Date() < holdUntil {
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+    }
+    for step in 1...5 {
+        panel.alphaValue = CGFloat(5 - step) / 5.0
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+    }
+    panel.close()
+}
+
 @main
 enum DesktopBridge {
     @MainActor
@@ -178,6 +463,18 @@ enum DesktopBridge {
                 try revealFile(args[2])
             case "open-group" where args.count == 4:
                 try await openViewerGroup(args[2], manifest: args[3])
+            case "accessibility-status" where args.count == 2:
+                try accessibilityStatus()
+            case "paste-to-app" where args.count == 7:
+                try pasteToApp(
+                    targetKind: args[2],
+                    targetMatch: args[3],
+                    freshOpen: args[4] == "1",
+                    expectedChangeCount: Int(args[5]) ?? -1,
+                    promptTrust: args[6] == "1"
+                )
+            case "hud" where args.count == 3:
+                showHud(args[2])
             default:
                 throw BridgeError("未知的 macOS 集成命令")
             }

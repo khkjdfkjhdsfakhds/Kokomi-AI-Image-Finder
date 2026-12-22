@@ -552,6 +552,7 @@ namespace TiefseeFilterApp
                 if (path == "/api/tiefsee_set") { SendJson(ns, SetTiefseePath(GetBodyStr(body, "path", ""))); return; }
 #if MACOS
                 if (path == "/api/qq_open_full_disk_access") { SendJson(ns, OpenMacFullDiskAccessSettings()); return; }
+                if (path == "/api/open_accessibility_settings") { SendJson(ns, OpenMacAccessibilitySettings()); return; }
 #endif
                 if (path == "/api/qq_pick_root")
                 {
