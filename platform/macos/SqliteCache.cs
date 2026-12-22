@@ -1634,6 +1634,24 @@ internal static partial class Program
             SqliteNative.BindInt64(staleAnalysisStmt, 3, size);
             SqliteNative.StepDoneOrThrow(db, staleAnalysisStmt);
         }
+        if (cacheVer >= CacheVerNoStealth + MetaAlgoStep)
+        {
+            int recMode = IsStealthExtension(path) ? NoneMode(cacheVer) : CacheVerNoStealth;
+            using var rcStmt = new SqliteStmtScope(db, @"
+                INSERT INTO file_analysis(file_id, mtime, size, recheck_algo_ver, recheck_mode)
+                VALUES (?1, ?2, ?3, ?4, ?5)
+                ON CONFLICT(file_id) DO UPDATE SET
+                    mtime = excluded.mtime,
+                    size = excluded.size,
+                    recheck_algo_ver = excluded.recheck_algo_ver,
+                    recheck_mode = excluded.recheck_mode;");
+            SqliteNative.BindInt64(rcStmt.Stmt, 1, fileId);
+            SqliteNative.BindInt64(rcStmt.Stmt, 2, mtime);
+            SqliteNative.BindInt64(rcStmt.Stmt, 3, size);
+            SqliteNative.BindInt(rcStmt.Stmt, 4, MetaRecheckVer);
+            SqliteNative.BindInt(rcStmt.Stmt, 5, recMode);
+            SqliteNative.StepDoneOrThrow(db, rcStmt.Stmt);
+        }
         return fileId;
     }
 
@@ -2352,7 +2370,7 @@ internal static partial class Program
                         while (SqliteNative.Step(stealthStmt.Stmt) == SqliteNative.Row)
                         {
                             string fPath = SqliteNative.ColText(stealthStmt.Stmt, 0);
-                            if (!IsPngExtension(fPath)) continue;
+                            if (!IsStealthExtension(fPath)) continue;
                             int cachedVer = SqliteNative.ColumnInt(stealthStmt.Stmt, 1);
                             if (NoneMode(cachedVer) >= targetCacheVer) continue;
                             localStatCount++;

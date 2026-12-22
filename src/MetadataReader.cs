@@ -22,94 +22,136 @@ namespace TiefseeFilterApp
         // === 元数据与模型名解析（按文件头魔数分流） ===
         private static MetaResult ClassifyMetadata(string filePath, bool enableStealth, bool fastAlphaOnly, bool ignoreStealthSizeMin = false)
         {
-            var res = new MetaResult();
-            bool isRealPng = false, isOther = false;
-            int w = 0, h = 0; byte colorType = 0; long fileSize = 0;
-            var blobSb = new StringBuilder();
-            Dictionary<string, string> exifChunks = null;
             try
             {
                 using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536, FileOptions.SequentialScan))
                 {
-                    fileSize = fs.Length;
-                    byte[] head = new byte[12];
-                    int n = ReadExact(fs, head, 0, 12);
-                    if (n < 4) return res;
-                    if (head[0] == 0x89 && head[1] == 0x50 && head[2] == 0x4E && head[3] == 0x47)
-                    {
-                        isRealPng = true; fs.Seek(8, SeekOrigin.Begin);
-                        res.Chunks = ReadPngTextChunksFromStream(fs, out w, out h, out colorType);
-                    }
-                    else if (n >= 12 && head[0] == 0x52 && head[1] == 0x49 && head[2] == 0x46 && head[3] == 0x46 && head[8] == 0x57 && head[9] == 0x45 && head[10] == 0x42 && head[11] == 0x50)
-                    {
-                        isOther = true; fs.Seek(12, SeekOrigin.Begin); exifChunks = ReadWebpMetadataChunks(fs, blobSb);
-                    }
-                    else if (head[0] == 0xFF && head[1] == 0xD8)
-                    {
-                        isOther = true; fs.Seek(2, SeekOrigin.Begin); exifChunks = ReadJpegMetadataChunks(fs, blobSb);
-                    }
+                    return ClassifyMetadataFromStream(fs, filePath, enableStealth, fastAlphaOnly);
                 }
             }
             catch (Exception ex)
             {
                 // 读不了文件（被 QQ 占用 / 正在写入 / 权限）：标记失败，调用方不缓存，下次再读（审查 D9）
-                res.ReadFailed = true;
+                var res = new MetaResult { ReadFailed = true };
                 if (ex is UnauthorizedAccessException) res.AccessDenied = true;
                 if (!(ex is IOException) && !(ex is UnauthorizedAccessException)) LogWarn("读取元数据异常 " + filePath + "：" + ex.GetType().Name + " " + ex.Message);
                 return res;
             }
-
-            if (isRealPng)
-            {
-                ClassifyPngChunks(res.Chunks, res);
-                if (res.Source == "none" && enableStealth && ShouldScanStealth(w, h, colorType, fileSize, fastAlphaOnly, ignoreStealthSizeMin))
-                {
-                    var stealth = ReadStealthPng(filePath, fastAlphaOnly);
-                    if (stealth.Count > 0) { foreach (var kv in stealth) res.Chunks[kv.Key] = kv.Value; ClassifyPngChunks(res.Chunks, res); }
-                }
-                return res;
-            }
-
-            if (!isOther) return res;
-            // JPEG / WebP（审查 S2/S4）：EXIF / XMP / COM 先整理成与 PNG 文本块同名的字典，走同一套识别
-            if (exifChunks != null && exifChunks.Count > 0)
-            {
-                res.Chunks = exifChunks;
-                ClassifyPngChunks(exifChunks, res);
-                if (res.Source != "none") return res;
-            }
-            // 兜底：整理不出来时按原始文本粗判。先 ComfyUI / A1111，最后才看 novelai 字样（避免工作流里提到 novelai 就被判成 NAI）
-            string blob = blobSb.ToString();
-            if (blob.Length == 0) return res;
-            string low = blob.ToLowerInvariant();
-            if (blob.IndexOf("class_type", StringComparison.Ordinal) >= 0 || (blob.IndexOf("\"nodes\"", StringComparison.Ordinal) >= 0 && low.IndexOf("workflow", StringComparison.Ordinal) >= 0))
-            {
-                var tmp = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                MergeBlobJsonIntoChunks(blob, tmp);
-                res.Source = "comfyui";
-                string model, prompt;
-                AnalyzeComfy(GetDict(tmp, "prompt"), GetDict(tmp, "workflow"), "", out model, out prompt);
-                res.Model = model;
-                res.Prompt = CapPrompt(prompt.Length > 0 ? prompt : CleanBinaryNoise(blob));
-            }
-            else if (low.IndexOf("steps:", StringComparison.Ordinal) >= 0 && low.IndexOf("sampler:", StringComparison.Ordinal) >= 0)
-            {
-                string clean = CtrlCharsRe.Replace(blob, " ").Trim();
-                res.Source = "other_ai"; res.Model = ExtractOtherAiModel(clean); res.Prompt = CleanBinaryNoise(blob);
-            }
-            else if (low.IndexOf("novelai", StringComparison.Ordinal) >= 0)
-            {
-                res.Source = "novelai"; res.Prompt = CleanBinaryNoise(blob);
-                Match nm = null;
-                try { nm = NaiSourceBlobRe.Match(blob); } catch (RegexMatchTimeoutException) { }
-                res.Model = nm != null && nm.Success ? Regex.Replace(nm.Groups[1].Value, @"\s+", " ").Trim() : "NovelAI";
-            }
-            return res;
         }
 
-        private static bool ShouldScanStealth(int w, int h, byte colorType, long fileSize, bool fastAlphaOnly, bool ignoreSizeMin = false)
+        /// <summary>从已经打开的流（如 O_NOFOLLOW + fstat 校验过的 fd）解析元数据，绝不按路径重新打开文件。</summary>
+        private static MetaResult ClassifyMetadataFromStream(Stream fs, string displayPath, bool enableStealth, bool fastAlphaOnly)
         {
-            if ((!ignoreSizeMin && fileSize < MinStealthPngBytes) || w < MinStealthDimension || h < MinStealthDimension || (long)w * h > 4096L * 4096L) return false;
+            var res = new MetaResult();
+            bool isRealPng = false, isOther = false, losslessWebp = false, truncated = false;
+            int w = 0, h = 0; byte colorType = 0;
+            var blobSb = new StringBuilder();
+            Dictionary<string, string> exifChunks = null;
+            try
+            {
+                if (fs == null) { res.ReadFailed = true; return res; }
+                long fileSize = fs.Length;
+                if (fileSize == 0) { res.ReadFailed = true; return res; } // 0 字节文件（正在创建/写入）：不记成已验证无数据
+                fs.Seek(0, SeekOrigin.Begin);
+                byte[] head = new byte[12];
+                int n = ReadExact(fs, head, 0, 12);
+                if (n < 4) return res;
+                if (head[0] == 0x89 && head[1] == 0x50 && head[2] == 0x4E && head[3] == 0x47)
+                {
+                    isRealPng = true; fs.Seek(8, SeekOrigin.Begin);
+                    res.Chunks = ReadPngTextChunksFromStream(fs, out w, out h, out colorType, out truncated);
+                }
+                else if (n >= 12 && head[0] == 0x52 && head[1] == 0x49 && head[2] == 0x46 && head[3] == 0x46 && head[8] == 0x57 && head[9] == 0x45 && head[10] == 0x42 && head[11] == 0x50)
+                {
+                    isOther = true;
+                    uint riffLen = BitConverter.ToUInt32(head, 4);
+                    if ((long)riffLen + 8 > fileSize) truncated = true;
+                    fs.Seek(12, SeekOrigin.Begin);
+                    bool webpTrunc;
+                    exifChunks = ReadWebpMetadataChunks(fs, blobSb, out losslessWebp, out webpTrunc);
+                    if (webpTrunc) truncated = true;
+                }
+                else if (head[0] == 0xFF && head[1] == 0xD8)
+                {
+                    isOther = true; fs.Seek(2, SeekOrigin.Begin);
+                    exifChunks = ReadJpegMetadataChunks(fs, blobSb, out truncated);
+                }
+                else if (IsAvifHead(head, n))
+                {
+                    isOther = true; int aw, ah;
+                    exifChunks = ReadAvifMetadataChunks(fs, out aw, out ah, out truncated);
+                }
+
+                if (isRealPng)
+                {
+                    ClassifyPngChunks(res.Chunks, res);
+                    if (res.Source == "none" && enableStealth && ShouldScanStealth(w, h, colorType, fastAlphaOnly))
+                    {
+                        var stealth = ReadStealthPng(fs, fastAlphaOnly);
+                        if (stealth.Count > 0) { foreach (var kv in stealth) res.Chunks[kv.Key] = kv.Value; ClassifyPngChunks(res.Chunks, res); }
+                    }
+                    if (res.Source == "none" && truncated) res.ReadFailed = true;
+                    return res;
+                }
+
+                if (!isOther) return res;
+                // JPEG / WebP / AVIF（审查 S2/S4）：EXIF / XMP / COM 先整理成与 PNG 文本块同名的字典，走同一套识别
+                if (exifChunks != null && exifChunks.Count > 0)
+                {
+                    res.Chunks = exifChunks;
+                    ClassifyPngChunks(exifChunks, res);
+                    if (res.Source != "none") return res;
+                }
+                if (losslessWebp && enableStealth && !truncated) // 无损 WebP 的像素和 PNG 一样原样保留，也可能藏着同一份信息
+                {
+                    var stealth = ReadStealthWebp(fs, fastAlphaOnly);
+                    if (stealth.Count > 0) { res.Chunks = stealth; ClassifyPngChunks(stealth, res); if (res.Source != "none") return res; }
+                }
+                // 兜底：整理不出来时按原始文本粗判。先 ComfyUI / A1111，最后才看 novelai 字样（避免工作流里提到 novelai 就被判成 NAI）
+                string blob = blobSb.ToString();
+                if (blob.Length > 0)
+                {
+                    string low = blob.ToLowerInvariant();
+                    if (blob.IndexOf("class_type", StringComparison.Ordinal) >= 0 || (blob.IndexOf("\"nodes\"", StringComparison.Ordinal) >= 0 && low.IndexOf("workflow", StringComparison.Ordinal) >= 0))
+                    {
+                        var tmp = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        MergeBlobJsonIntoChunks(blob, tmp);
+                        res.Source = "comfyui";
+                        string model, prompt;
+                        AnalyzeComfy(GetDict(tmp, "prompt"), GetDict(tmp, "workflow"), "", out model, out prompt);
+                        res.Model = model;
+                        res.Prompt = CapPrompt(prompt.Length > 0 ? prompt : CleanBinaryNoise(blob));
+                    }
+                    else if (low.IndexOf("steps:", StringComparison.Ordinal) >= 0 && low.IndexOf("sampler:", StringComparison.Ordinal) >= 0)
+                    {
+                        string clean = CtrlCharsRe.Replace(blob, " ").Trim();
+                        res.Source = "other_ai"; res.Model = ExtractOtherAiModel(clean); res.Prompt = CleanBinaryNoise(blob);
+                    }
+                    else if (low.IndexOf("novelai", StringComparison.Ordinal) >= 0)
+                    {
+                        res.Source = "novelai"; res.Prompt = CleanBinaryNoise(blob);
+                        Match nm = null;
+                        try { nm = NaiSourceBlobRe.Match(blob); } catch (RegexMatchTimeoutException) { }
+                        res.Model = nm != null && nm.Success ? Regex.Replace(nm.Groups[1].Value, @"\s+", " ").Trim() : "NovelAI";
+                    }
+                }
+                if (res.Source == "none" && truncated) res.ReadFailed = true;
+                return res;
+            }
+            catch (Exception ex)
+            {
+                res.ReadFailed = true;
+                if (ex is UnauthorizedAccessException) res.AccessDenied = true;
+                if (!(ex is IOException) && !(ex is UnauthorizedAccessException)) LogWarn("读取元数据异常 " + displayPath + "：" + ex.GetType().Name + " " + ex.Message);
+                return res;
+            }
+        }
+
+        // 以前小于 100KB、边长不到 512、大于 4096×4096 的图直接跳过；
+        // 现在先只读开头几十行，没有标记就不往下读，所以不再按大小跳过（v1.47）
+        private static bool ShouldScanStealth(int w, int h, byte colorType, bool fastAlphaOnly)
+        {
+            if ((long)w * h < 160) return false;
             return fastAlphaOnly ? (colorType == 6) : (colorType == 6 || colorType == 2);
         }
 
@@ -205,19 +247,31 @@ namespace TiefseeFilterApp
 
         private static Dictionary<string, string> ReadPngTextChunksFromStream(Stream fs, out int w, out int h, out byte colorType)
         {
-            w = 0; h = 0; colorType = 0;
+            bool truncated;
+            return ReadPngTextChunksFromStream(fs, out w, out h, out colorType, out truncated);
+        }
+
+        private static Dictionary<string, string> ReadPngTextChunksFromStream(Stream fs, out int w, out int h, out byte colorType, out bool truncated)
+        {
+            w = 0; h = 0; colorType = 0; truncated = false;
             var chunks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var exifBlocks = new List<byte[]>(); // PNG 里的 EXIF（eXIf 块）
+            bool sawIend = false;
             try
             {
                 byte[] buf = _pngScanBuf;
                 if (buf == null) _pngScanBuf = buf = new byte[PngSeqReadBufBytes];
                 var reader = new PngSeqReader(fs, buf, fs.Length);
                 byte[] hdr = new byte[8];
-                while (reader.ReadExact(hdr, 0, 8) == 8)
+                while (true)
                 {
+                    int hr = reader.ReadExact(hdr, 0, 8);
+                    if (hr == 0) break;
+                    if (hr < 8) { truncated = true; break; }
                     uint len = ((uint)hdr[0] << 24) | ((uint)hdr[1] << 16) | ((uint)hdr[2] << 8) | hdr[3];
                     string ctype = Encoding.ASCII.GetString(hdr, 4, 4);
-                    if (ctype == "IEND" || len > reader.Remaining) break;
+                    if (ctype == "IEND") { sawIend = true; break; }
+                    if (len > reader.Remaining) { truncated = true; break; }
                     if (ctype == "IHDR" && len == 13)
                     {
                         byte[] ihdr = new byte[13];
@@ -227,22 +281,34 @@ namespace TiefseeFilterApp
                             h = (ihdr[4] << 24) | (ihdr[5] << 16) | (ihdr[6] << 8) | ihdr[7];
                             colorType = ihdr[9];
                         }
-                        if (reader.Remaining >= 4 && !reader.Skip(4)) break;
+                        else { truncated = true; break; }
+                        if (reader.Remaining < 4 || !reader.Skip(4)) { truncated = true; break; }
                     }
                     else if ((ctype == "tEXt" || ctype == "iTXt" || ctype == "zTXt") && len < 8 * 1024 * 1024)
                     {
                         byte[] data = new byte[len];
                         if (reader.ReadExact(data, 0, (int)len) == (int)len) ParsePngChunk(ctype, data, chunks);
-                        if (reader.Remaining >= 4 && !reader.Skip(4)) break;
+                        else { truncated = true; break; }
+                        if (reader.Remaining < 4 || !reader.Skip(4)) { truncated = true; break; }
+                    }
+                    else if (ctype == "eXIf" && len < 8 * 1024 * 1024)
+                    {
+                        byte[] data = new byte[len];
+                        if (reader.ReadExact(data, 0, (int)len) == (int)len) exifBlocks.Add(data);
+                        else { truncated = true; break; }
+                        if (reader.Remaining < 4 || !reader.Skip(4)) { truncated = true; break; }
                     }
                     else
                     {
                         long skip = (long)len + 4;
-                        if (!reader.Skip(skip)) break;
+                        if (!reader.Skip(skip)) { truncated = true; break; }
                     }
                 }
             }
-            catch { }
+            catch { truncated = true; }
+            if (!sawIend) truncated = true;
+            try { MergePngExifXmp(exifBlocks, chunks); } catch { }
+            UnescapeChunkTexts(chunks);
             return chunks;
         }
 
@@ -254,18 +320,29 @@ namespace TiefseeFilterApp
 
         private const int MaxMetaSegmentBytes = 16 * 1024 * 1024;
 
-        private static Dictionary<string, string> ReadWebpMetadataChunks(FileStream fs, StringBuilder blob)
+        private static Dictionary<string, string> ReadWebpMetadataChunks(Stream fs, StringBuilder blob, out bool lossless)
         {
+            bool truncated;
+            return ReadWebpMetadataChunks(fs, blob, out lossless, out truncated);
+        }
+
+        private static Dictionary<string, string> ReadWebpMetadataChunks(Stream fs, StringBuilder blob, out bool lossless, out bool truncated)
+        {
+            lossless = false; truncated = false;
             var exifBlocks = new List<byte[]>();
             var texts = new List<string>();
             try
             {
                 byte[] hdr = new byte[8];
-                while (ReadExact(fs, hdr, 0, 8) == 8)
+                while (true)
                 {
+                    int hr = ReadExact(fs, hdr, 0, 8);
+                    if (hr == 0) break;
+                    if (hr < 8) { truncated = true; break; }
                     string fourcc = Encoding.ASCII.GetString(hdr, 0, 4);
                     uint sz = BitConverter.ToUInt32(hdr, 4);
-                    if (sz > fs.Length - fs.Position) break;
+                    if (fourcc == "VP8L") lossless = true;
+                    if (sz > fs.Length - fs.Position) { truncated = true; break; }
                     if ((fourcc == "EXIF" || fourcc == "XMP ") && sz < MaxMetaSegmentBytes)
                     {
                         byte[] data = new byte[sz];
@@ -274,19 +351,28 @@ namespace TiefseeFilterApp
                             blob.AppendLine(DecodeMetadataBlob(data));
                             if (fourcc == "EXIF") exifBlocks.Add(data); else texts.AddRange(ExtractXmpTexts(DecodeText(data, 0, data.Length)));
                         }
+                        else { truncated = true; break; }
                         if ((sz & 1) == 1 && fs.Position < fs.Length) fs.Seek(1, SeekOrigin.Current);
                     }
-                    else { long skip = (long)sz + (sz & 1); if (fs.Position + skip > fs.Length) break; fs.Seek(skip, SeekOrigin.Current); }
+                    else { long skip = (long)sz + (sz & 1); if (fs.Position + skip > fs.Length) { truncated = true; break; } fs.Seek(skip, SeekOrigin.Current); }
                 }
             }
-            catch { }
+            catch { truncated = true; }
             return BuildChunksFromImageMeta(exifBlocks, texts);
         }
 
-        private static Dictionary<string, string> ReadJpegMetadataChunks(FileStream fs, StringBuilder blob)
+        private static Dictionary<string, string> ReadJpegMetadataChunks(Stream fs, StringBuilder blob)
         {
+            bool truncated;
+            return ReadJpegMetadataChunks(fs, blob, out truncated);
+        }
+
+        private static Dictionary<string, string> ReadJpegMetadataChunks(Stream fs, StringBuilder blob, out bool truncated)
+        {
+            truncated = false;
             var exifBlocks = new List<byte[]>();
             var texts = new List<string>();
+            var extXmp = new Dictionary<string, byte[]>(StringComparer.Ordinal); // 超过 64KB 的 XMP 会拆成好几段：按编号拼回来
             try
             {
                 byte[] lenBuf = new byte[2];
@@ -294,13 +380,14 @@ namespace TiefseeFilterApp
                 {
                     int c = fs.ReadByte(); if (c < 0) break; if (c != 0xFF) continue;
                     int marker; do { marker = fs.ReadByte(); } while (marker == 0xFF);
-                    if (marker < 0 || marker == 0xDA || marker == 0xD9 || marker == 0x00) break;
+                    if (marker < 0) { truncated = true; break; }
+                    if (marker == 0xDA || marker == 0xD9 || marker == 0x00) break;
                     if ((marker >= 0xD0 && marker <= 0xD7) || marker == 0x01) continue;
-                    if (ReadExact(fs, lenBuf, 0, 2) < 2) break;
+                    if (ReadExact(fs, lenBuf, 0, 2) < 2) { truncated = true; break; }
                     int segLen = (lenBuf[0] << 8) | lenBuf[1];
                     if (segLen < 2) break;
                     int payloadLen = segLen - 2;
-                    if (payloadLen > fs.Length - fs.Position) break;
+                    if (payloadLen > fs.Length - fs.Position) { truncated = true; break; }
                     if (((marker >= 0xE0 && marker <= 0xEF) || marker == 0xFE) && payloadLen > 0)
                     {
                         byte[] data = new byte[payloadLen];
@@ -311,13 +398,16 @@ namespace TiefseeFilterApp
                                 blob.AppendLine(text);
                             if (marker == 0xE1 && payloadLen > 6 && data[0] == 'E' && data[1] == 'x' && data[2] == 'i' && data[3] == 'f' && data[4] == 0) exifBlocks.Add(data);
                             else if (marker == 0xE1 && StartsWithAscii(data, "http://ns.adobe.com/xap/1.0/")) texts.AddRange(ExtractXmpTexts(DecodeText(data, 0, data.Length)));
+                            else if (marker == 0xE1 && data.Length > 75 && StartsWithAscii(data, "http://ns.adobe.com/xmp/extension/")) AddExtendedXmp(data, extXmp);
                             else if (marker == 0xFE) texts.Add(DecodeText(data, 0, data.Length).TrimEnd('\0'));
                         }
+                        else { truncated = true; break; }
                     }
                     else fs.Seek(payloadLen, SeekOrigin.Current);
                 }
             }
-            catch { }
+            catch { truncated = true; }
+            foreach (byte[] whole in extXmp.Values) texts.AddRange(ExtractXmpTexts(DecodeText(whole, 0, whole.Length)));
             return BuildChunksFromImageMeta(exifBlocks, texts);
         }
 
@@ -332,6 +422,7 @@ namespace TiefseeFilterApp
 
         private static readonly Regex XmpLiRe = new Regex(@"<rdf:li[^>]*>([\s\S]*?)</rdf:li>", RegexOptions.Compiled, TimeSpan.FromMilliseconds(500));
         private static readonly Regex XmpAttrRe = new Regex(@"(?:UserComment|description|ImageDescription|parameters|prompt|workflow)=""([^""]*)""", RegexOptions.Compiled | RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(500));
+        private static readonly Regex XmpElemRe = new Regex(@"<(?:\w+:)?(UserComment|description|ImageDescription|parameters|prompt|workflow)\b[^>]*>([\s\S]*?)</", RegexOptions.Compiled | RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(500));
 
         /// <summary>XMP 里 rdf:li 元素内容与常见属性值（已反转义）。</summary>
         private static List<string> ExtractXmpTexts(string xmp)
@@ -341,6 +432,7 @@ namespace TiefseeFilterApp
             {
                 foreach (Match m in XmpLiRe.Matches(xmp)) res.Add(WebUtility.HtmlDecode(m.Groups[1].Value));
                 foreach (Match m in XmpAttrRe.Matches(xmp)) res.Add(WebUtility.HtmlDecode(m.Groups[1].Value));
+                foreach (Match m in XmpElemRe.Matches(xmp)) if (m.Groups[2].Value.IndexOf('<') < 0) res.Add(WebUtility.HtmlDecode(m.Groups[2].Value)); // <exif:UserComment>正文</exif:UserComment>
             }
             catch (RegexMatchTimeoutException) { }
             return res;
@@ -368,6 +460,7 @@ namespace TiefseeFilterApp
             if (tags.TryGetValue(0x010D, out title) && !chunks.ContainsKey("Title") && title.Trim().Length > 0 && title.Length < 300) chunks["Title"] = title.Trim();
             bool naiLike = (GetDict(chunks, "Software") + " " + GetDict(chunks, "Source")).IndexOf("NovelAI", StringComparison.OrdinalIgnoreCase) >= 0;
             if (naiLike && !descUsed && tags.TryGetValue(0x010E, out desc) && !chunks.ContainsKey("Description") && desc.Trim().Length > 0 && !desc.TrimStart().StartsWith("{")) chunks["Description"] = desc.Trim();
+            UnescapeChunkTexts(chunks);
             return chunks;
         }
 
@@ -424,6 +517,9 @@ namespace TiefseeFilterApp
                 }
                 return true;
             }
+            // 其它生图工具写的 JSON（SwarmUI、Fooocus、InvokeAI、Draw Things……）：整理成 WebUI 的写法
+            string foreignModel, foreign = ForeignJsonToA1111(obj, out foreignModel);
+            if (foreign != null) { if (!chunks.ContainsKey("parameters")) chunks["parameters"] = foreign; return true; }
             // NAI Comment 本体（JPEG 的 COM 段）
             if (obj.ContainsKey("uc") || obj.ContainsKey("v4_prompt") || (obj.ContainsKey("prompt") && (obj.ContainsKey("steps") || obj.ContainsKey("sampler") || obj.ContainsKey("scale"))))
             {
@@ -625,10 +721,12 @@ namespace TiefseeFilterApp
                 // GIF（QQ 常把动图存成 .jpg）、BMP：拖出 / 另存 / 复制时据此把扩展名改回来
                 if (bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8') return "image/gif";
                 if (bytes[0] == 'B' && bytes[1] == 'M') return "image/bmp";
+                if (IsAvifHead(bytes, bytes.Length)) return "image/avif";
             }
             string ext = (Path.GetExtension(filePath) ?? "").ToLowerInvariant();
             if (ext == ".gif") return "image/gif";
             if (ext == ".bmp") return "image/bmp";
+            if (ext == ".avif") return "image/avif";
             return ext == ".png" ? "image/png" : (ext == ".webp" ? "image/webp" : "image/jpeg");
         }
     }

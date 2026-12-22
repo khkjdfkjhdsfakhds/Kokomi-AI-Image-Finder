@@ -318,8 +318,8 @@ def test_sqlite_cache_and_instant_startup(binary):
         rows = [
             json.dumps({"p": str(plain_path), "t": fixed_ticks, "s": len(swap_bytes), "v": 12}, ensure_ascii=False),
             json.dumps({"p": str(ai_path), "t": fixed_ticks, "s": len(ai_bytes), "v": 10, "mv": 2, "src": "novelai", "mdl": "old-model", "pr": "old stale prompt", "qq": ""}, ensure_ascii=False),
-            "\ufeff" + json.dumps({"p": str(ai_path), "t": fixed_ticks, "s": len(ai_bytes), "v": 12, "mv": 3, "src": "novelai", "mdl": "NovelAI Diffusion V5 0ADF9AB7", "pr": "new migrated prompt", "qq": "912345001"}, ensure_ascii=False),
-            json.dumps({"p": str(kept_ai_path), "t": fixed_ticks, "s": kept_ai_path.stat().st_size, "v": 12, "mv": 3, "src": "novelai", "mdl": "NovelAI Diffusion V5 0ADF9AB7", "pr": "kept starlight", "qq": ""}, ensure_ascii=False),
+            "\ufeff" + json.dumps({"p": str(ai_path), "t": fixed_ticks, "s": len(ai_bytes), "v": 12, "mv": 5, "src": "novelai", "mdl": "NovelAI Diffusion V5 0ADF9AB7", "pr": "new migrated prompt", "qq": "912345001"}, ensure_ascii=False),
+            json.dumps({"p": str(kept_ai_path), "t": fixed_ticks, "s": kept_ai_path.stat().st_size, "v": 12, "mv": 5, "src": "novelai", "mdl": "NovelAI Diffusion V5 0ADF9AB7", "pr": "kept starlight", "qq": ""}, ensure_ascii=False),
             json.dumps({"p": str(comfy_path), "t": fixed_ticks, "s": comfy_path.stat().st_size, "v": 12, "mv": 3, "src": "comfyui", "mdl": "dream", "pr": "blue sky\n[UC] fog", "qq": ""}, ensure_ascii=False),
         ]
         jsonl_bytes = ("\ufeff" + "\n".join(rows) + "\n").encode("utf-8")
@@ -353,7 +353,7 @@ def test_sqlite_cache_and_instant_startup(binary):
             )}
         assert len(db_rows) == 4, db_rows
         assert db_rows[str(plain_path)][4] == "none"
-        assert db_rows[str(ai_path)] == (fixed_ticks, len(ai_bytes), 12, 3, "novelai", "NovelAI Diffusion V5 0ADF9AB7", "new migrated prompt", "912345001")
+        assert db_rows[str(ai_path)] == (fixed_ticks, len(ai_bytes), 12, 5, "novelai", "NovelAI Diffusion V5 0ADF9AB7", "new migrated prompt", "912345001")
         assert db_rows[str(comfy_path)][4:7] == ("comfyui", "dream", "blue sky\n[UC] fog")
         print("PASS non-destructive BOM-tolerant JSONL -> SQLite migration preserving all cache fields and 'none' rows")
 
@@ -790,7 +790,7 @@ def test_sqlite_v2_migration_and_stable_logical_ids(binary):
                 (plain_other, "none", "", "", "", ""),
             ]:
                 conn.execute(
-                    "INSERT INTO cache_entries(path, mtime, size, cache_ver, model_ver, source, model, prompt, sender_qq, md5) VALUES (?, ?, ?, 12, 3, ?, ?, ?, ?, ?)",
+                    "INSERT INTO cache_entries(path, mtime, size, cache_ver, model_ver, source, model, prompt, sender_qq, md5) VALUES (?, ?, ?, 12, 5, ?, ?, ?, ?, ?)",
                     (str(p), fixed_ticks, p.stat().st_size, src, mdl, pr, qq, m),
                 )
             conn.commit()

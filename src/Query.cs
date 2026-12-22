@@ -315,8 +315,14 @@ namespace TiefseeFilterApp
                 if (normSrc == "filtered") { }
                 else if (normSrc == "anim") { if (!IsAnimRecord(r)) continue; }       // 动图（GIF / WebP，按文件内容识别）
                 else if (normSrc == "ai") { if (r.source == "none" && !IsTomatoRecord(r) && !IsAnimRecord(r)) continue; }
-                else if (normSrc == "tomato") { if (!(r.source == "none" && IsTomatoRecord(r))) continue; }
+                else if (normSrc == "tomato") { if (!IsTomatoRecord(r)) continue; }
                 else if (normSrc == "meta") { if (r.source == "none") continue; }      // 有元数据 = 除「无数据」以外的全部（v2.1）
+                else if (GenCodeOf(normSrc) != '\0')
+                {
+                    if (r.source != "novelai") continue;
+                    string gc = NaiGenOf(r);
+                    if (string.IsNullOrEmpty(gc) || gc.IndexOf(GenCodeOf(normSrc)) < 0) continue;
+                }
                 else if (normSrc != "all" && r.source != normSrc) continue;
                 if (origin == "ori" && r.origin_tag != "ori") continue;
                 if (origin == "thumb" && r.origin_tag != "thumb") continue;
@@ -558,8 +564,9 @@ namespace TiefseeFilterApp
         private static Dictionary<string, object> ItemJsonLocked(ImageRecord r, HashSet<string> starSnap, Dictionary<string, string> acctLabels = null)
         {
             var d = ItemJsonCoreLocked(r, starSnap, acctLabels);
-            if (r.source == "none" && IsTomatoRecord(r)) d["tomato"] = true; // 小番茄混淆图（显示还原后的样子）
+            if (IsTomatoRecord(r)) d["tomato"] = true; // 小番茄混淆图（显示还原后的样子）
             if (IsAnimRecord(r)) d["anim"] = r.anim == 'w' ? "webp" : "gif"; // 动图：卡片上标「动图」
+            if (r.source == "novelai") { string gc = NaiGenOf(r); if (gc != null) d["gen"] = gc; }
             string ph = PhRuleOf(r);
             if (ph != null) d["ph"] = ph;                       // 命中的过滤规则（右栏提示「命中过滤规则」）
             else if (r.phExcRule != null) d["ph_exc"] = r.phExcRule; // 本来会命中，用户标了「不是占位图」

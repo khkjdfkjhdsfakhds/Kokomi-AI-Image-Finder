@@ -354,6 +354,8 @@ namespace TiefseeFilterApp
         private static int _prmToken;
         private static volatile bool _prmRunning;
         private static int _prmDone, _prmTotal;
+        private static int _genVer;
+        private static int _prmStatVer;
 
         private static Dictionary<string, object> PhParamsStatus()
         {
@@ -374,7 +376,7 @@ namespace TiefseeFilterApp
                     {
                         var f = line.Split('\t');
                         if (f.Length < 10 || f[0].Length == 0) continue;
-                        var p = new PhParams { Seed = f[7], Sampler = f[8], Software = f[9] };
+                        var p = new PhParams { Seed = f[7], Sampler = f[8], Software = f[9], Gen = PrmGenFrom(f), GenOld = PrmGenIsOld(f) };
                         int n; double x;
                         if (int.TryParse(f[1], out n)) p.W = n;
                         if (int.TryParse(f[2], out n)) p.H = n;
@@ -396,7 +398,7 @@ namespace TiefseeFilterApp
                 EnsurePrmIndexLoadedLocked();
                 _prmIndex[key] = p;
                 _prmPendingLines.Add(string.Join("\t", new[] { key, p.W >= 0 ? p.W.ToString() : "", p.H >= 0 ? p.H.ToString() : "", p.AW >= 0 ? p.AW.ToString() : "", p.AH >= 0 ? p.AH.ToString() : "",
-                    PrmNum(p.Steps), PrmNum(p.Cfg), PrmField(p.Seed), PrmField(p.Sampler), PrmField(p.Software) }));
+                    PrmNum(p.Steps), PrmNum(p.Cfg), PrmField(p.Seed), PrmField(p.Sampler), PrmField(p.Software), PrmGenText(p.Gen) }));
                 if (_prmPendingLines.Count >= 300) FlushPrmLinesLocked();
             }
         }
@@ -414,6 +416,8 @@ namespace TiefseeFilterApp
         /// <summary>扫描完 / 切回图库 / 收录新图后调用：等 delayMs 再在后台读还没读过参数的带元数据的图。</summary>
         private static void SchedulePrmIndex(int delayMs)
         {
+            int envMs;
+            if (int.TryParse(Environment.GetEnvironmentVariable("KOKOMI_TEST_PRM_DELAY_MS"), out envMs) && envMs >= 0) delayMs = envMs;
             int my = Interlocked.Increment(ref _prmToken);
             var th = new Thread(delegate ()
             {
@@ -421,6 +425,18 @@ namespace TiefseeFilterApp
                 catch (Exception ex) { LogError("读取图片参数", ex); _prmRunning = false; }
             }) { IsBackground = true, Priority = ThreadPriority.Lowest, Name = "PhParams" };
             th.Start();
+        }
+
+        /// <summary>生成方式的代号；null = 还没读到，空 = 普通文生图 / 不是 NAI。</summary>
+        private static string NaiGenOf(ImageRecord m)
+        {
+            if (m == null || m.source != "novelai") return "";
+#if MACOS
+            if (m._prmGen != null) return m._prmGen;
+#endif
+            var p = m.prm;
+            if (p != null && p.Gen != null) return p.Gen;
+            return null;
         }
 
         private static void RunPrmIndex(int my)
@@ -472,7 +488,7 @@ namespace TiefseeFilterApp
                             var det = BuildPromptDetail(r);
                             int aw, ah;
                             if (!TryReadImageDims(r.path, out aw, out ah)) { aw = -1; ah = -1; }
-                            p = PhParamsFromDetail(det.ContainsKey("params") ? det["params"] as IEnumerable<object[]> : null, aw, ah);
+                            p = PhParamsFromDet(det, aw, ah);
                         }
                         catch (Exception) { continue; } // 被占用 / 没了：下次再读
                         r.prm = p;

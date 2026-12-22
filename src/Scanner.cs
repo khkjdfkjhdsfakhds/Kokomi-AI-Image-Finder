@@ -59,7 +59,7 @@ namespace TiefseeFilterApp
 #if MACOS
             ScanStartSnapshot scanSnap = null;
 #endif
-            CancelSimIndex(); CancelAnimIndex(); CancelPrmIndex(); // 先让后台的相似图索引 / 动图识别 / 读参数停下，扫完再接着做
+            CancelSimIndex(); CancelAnimIndex(); CancelMetaRecheck(); CancelPrmIndex(); // 先让后台的相似图索引 / 动图识别 / 无数据重查 / 读参数停下，扫完再接着做
             _animCount = 0; _animDone = 0; _animTotal = 0; Interlocked.Increment(ref _animVersion); // 换图库：动图张数等识别完再显示
             _prmDone = 0; _prmTotal = 0; Interlocked.Increment(ref _phVer);
 #if MACOS
@@ -192,7 +192,7 @@ namespace TiefseeFilterApp
             {
                 LogInfo("切回 10 分钟内看过的图库，直接显示 " + restore.Records.Count + " 张，后台核对文件夹：" + folder);
                 ScheduleSimIndex(15000);
-                ScheduleAnimIndex(3000);
+                ScheduleAnimIndex(3000); ScheduleMetaRecheck(8000);
                 SchedulePrmIndex(6000);
 #if MACOS
                 ThreadPool.QueueUserWorkItem(delegate { VerifyRestoredLibraryMac(scanSnap, folder, effectiveRoots, effectiveAccounts, recursive, enableStealth, fastAlphaOnly, dedupeOriThumb, aiOnly); });
@@ -533,7 +533,8 @@ namespace TiefseeFilterApp
                 || ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase)
                 || ext.Equals(".webp", StringComparison.OrdinalIgnoreCase)
                 || ext.Equals(".jfif", StringComparison.OrdinalIgnoreCase)
-                || ext.Equals(".gif", StringComparison.OrdinalIgnoreCase);
+                || ext.Equals(".gif", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".avif", StringComparison.OrdinalIgnoreCase);
         }
 
         private static string NormalizeTrimmedDirMac(string path)
@@ -1137,11 +1138,16 @@ namespace TiefseeFilterApp
             return !string.IsNullOrEmpty(path) && path.EndsWith(".png", StringComparison.OrdinalIgnoreCase);
         }
 
+        private static bool IsStealthExtension(string path)
+        {
+            return !string.IsNullOrEmpty(path) && (path.EndsWith(".png", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".webp", StringComparison.OrdinalIgnoreCase));
+        }
+
         private static bool IsCacheHitValues(string path, long cachedTicks, long cachedSize, int cachedVer, int cachedModelVer, string cachedSrc, long ticks, long size, int targetCacheVer)
         {
             if (cachedTicks != ticks || cachedSize != size) return false;
             if (!string.Equals(cachedSrc, "none", StringComparison.Ordinal)) return cachedModelVer >= RequiredModelVerForSource(cachedSrc);
-            int effectiveTarget = IsPngExtension(path) ? targetCacheVer : CacheVerNoStealth;
+            int effectiveTarget = IsStealthExtension(path) ? targetCacheVer : CacheVerNoStealth;
             return NoneMode(cachedVer) >= effectiveTarget;
         }
 
@@ -1524,7 +1530,7 @@ namespace TiefseeFilterApp
                         var ce = new CacheEntry
                         {
                             p = df.FullPath, t = df.Ticks, s = df.Size,
-                            v = targetCacheVer, mv = CurrentModelVer, src = meta.Source, mdl = meta.Model, pr = meta.Prompt, qq = qq,
+                            v = targetCacheVer + MetaAlgoStep, mv = CurrentModelVer, src = meta.Source, mdl = meta.Model, pr = meta.Prompt, qq = qq,
                             stDev = df.StDev, stIno = df.StIno
                         };
                         List<CacheEntry> toFlush = null;
@@ -1795,6 +1801,7 @@ namespace TiefseeFilterApp
                     firstQMsLog, statCount, filesOpened, noneFilesOpened, fullReprojectCount, totalMs, liveMb));
                 ScheduleAnimIndex(isInitialScan ? 500 : 300);
                 ScheduleTomatoScan(isInitialScan ? 1000 : 500);
+                ScheduleMetaRecheck(8000);
                 SchedulePrmIndex(isInitialScan ? 8000 : 3000);
                 ScheduleSimIndex(15000);
             }
@@ -1915,7 +1922,7 @@ namespace TiefseeFilterApp
                         var ce = new CacheEntry
                         {
                             p = fi.FullName, t = fi.LastWriteTimeUtc.Ticks, s = fi.Length,
-                            v = targetCacheVer, mv = CurrentModelVer, src = meta.Source, mdl = meta.Model, pr = meta.Prompt, qq = qq
+                            v = targetCacheVer + MetaAlgoStep, mv = CurrentModelVer, src = meta.Source, mdl = meta.Model, pr = meta.Prompt, qq = qq
                         };
                         allNewEntries.Add(ce);
 

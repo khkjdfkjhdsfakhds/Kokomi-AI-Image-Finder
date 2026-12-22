@@ -280,11 +280,12 @@ namespace TiefseeFilterApp
                 if (stem.Length > 80) stem = stem.Substring(0, 80);
                 outFile = Path.Combine(directory, (stem.Length == 0 ? "image" : stem) + "_混淆.png");
 #if MACOS
-                png = EncodeArgbPng(outPx, w, h, hasAlpha);
+                png = CopyPngTextChunks(rec.path, EncodeArgbPng(outPx, w, h, hasAlpha));
                 WriteImageAtomic(outFile, png);
 #else
                 SaveArgbPng(outPx, w, h, hasAlpha, outFile);
-                png = File.ReadAllBytes(outFile);
+                png = CopyPngTextChunks(rec.path, File.ReadAllBytes(outFile));
+                File.WriteAllBytes(outFile, png);
 #endif
             }
             catch (Exception ex) { LogWarn("生成混淆图失败：" + ex.Message); return new Dictionary<string, object> { { "error", "生成混淆图失败：" + ex.Message } }; }

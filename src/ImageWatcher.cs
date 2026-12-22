@@ -1008,7 +1008,7 @@ namespace TiefseeFilterApp
                     nr = NewRecordFromCache(fi, item.OldCache, q);
 #if MACOS
                     if (!string.Equals(q, item.OldCache.qq ?? "", StringComparison.Ordinal))
-                        newCache.Add(new CacheEntry { p = fi.FullName, t = fi.LastWriteTimeUtc.Ticks, s = fi.Length, v = cacheVer, mv = CurrentModelVer, src = item.OldCache.src, mdl = item.OldCache.mdl, pr = item.OldCache.pr, qq = q, stDev = item.StDev, stIno = item.StIno });
+                        newCache.Add(new CacheEntry { p = fi.FullName, t = fi.LastWriteTimeUtc.Ticks, s = fi.Length, v = item.OldCache.v, mv = item.OldCache.mv, src = item.OldCache.src, mdl = item.OldCache.mdl, pr = item.OldCache.pr, qq = q, stDev = item.StDev, stIno = item.StIno });
 #endif
                 }
                 else
@@ -1018,9 +1018,9 @@ namespace TiefseeFilterApp
                     nr = NewRecordFromMeta(fi, meta, qq);
                     if (!meta.ReadFailed)
 #if MACOS
-                        newCache.Add(new CacheEntry { p = fi.FullName, t = fi.LastWriteTimeUtc.Ticks, s = fi.Length, v = cacheVer, mv = CurrentModelVer, src = meta.Source, mdl = meta.Model, pr = meta.Prompt, qq = qq, stDev = item.StDev, stIno = item.StIno });
+                        newCache.Add(new CacheEntry { p = fi.FullName, t = fi.LastWriteTimeUtc.Ticks, s = fi.Length, v = cacheVer + MetaAlgoStep, mv = CurrentModelVer, src = meta.Source, mdl = meta.Model, pr = meta.Prompt, qq = qq, stDev = item.StDev, stIno = item.StIno });
 #else
-                        newCache.Add(new CacheEntry { p = fi.FullName, t = fi.LastWriteTimeUtc.Ticks, s = fi.Length, v = cacheVer, mv = CurrentModelVer, src = meta.Source, mdl = meta.Model, pr = meta.Prompt, qq = qq });
+                        newCache.Add(new CacheEntry { p = fi.FullName, t = fi.LastWriteTimeUtc.Ticks, s = fi.Length, v = cacheVer + MetaAlgoStep, mv = CurrentModelVer, src = meta.Source, mdl = meta.Model, pr = meta.Prompt, qq = qq });
 #endif
                 }
                 InitRecordAccount(nr, accounts);
@@ -1402,7 +1402,7 @@ namespace TiefseeFilterApp
                     p = item.Df.FullPath,
                     t = item.Df.Ticks,
                     s = item.Df.Size,
-                    v = cacheVer,
+                    v = cacheVer + MetaAlgoStep,
                     mv = CurrentModelVer,
                     src = item.Meta.Source,
                     mdl = item.Meta.Model,
