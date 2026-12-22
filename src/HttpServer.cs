@@ -215,6 +215,7 @@ namespace TiefseeFilterApp
                 // 禁止被其它网页嵌入（点击劫持，审查 H4）
                 if (path == "/") { SendBytes(ns, 200, "text/html; charset=utf-8", GetIndexHtmlBytes(), "Cache-Control: no-store, no-cache\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\n"); return; }
                 if (path == "/api/move_undo_info") { SendJson(ns, GetMoveUndoInfo()); return; }
+                if (path == "/api/autostart") { SendJson(ns, AutoStartStatus(null)); return; }
                 if (path == "/api/sync_health") { SendJson(ns, GetSyncHealth()); return; }
                 if (path == "/api/tiefsee_icon") { byte[] tico = GetTiefseeIconPng(); if (tico == null) { SendStatus(ns, 404, "Not Found"); return; } SendBytes(ns, 200, "image/png", tico, "Cache-Control: max-age=86400\r\n"); return; }
                 if (path == "/favicon.ico")
@@ -246,6 +247,7 @@ namespace TiefseeFilterApp
                         { "fast_alpha_only", _config.fast_alpha_only }, { "dedupe_ori_thumb", _config.dedupe_ori_thumb }, { "ai_only", _config.ai_only },
                         { "fav_qqs", favSnap }, { "fav_counts", GetFavCounts() },
                         { "thumb_cache_limit_mb", _config.thumb_cache_limit_mb },
+                        { "autostart", IsAutoStartOn() },
                         { "folder_favs", FolderFavsSnapshot() }, { "first_run", IsFirstRun() }
                     });
                     return;
@@ -254,18 +256,21 @@ namespace TiefseeFilterApp
                 if (path == "/api/month_folders") { SendJson(ns, GetMonthFolders()); return; }
                 if (path == "/api/qq_detect") { SendJson(ns, DetectQqData()); return; }
                 if (path == "/api/update_status") { SendJson(ns, GetUpdateStatus()); return; }
-                if (path == "/api/tiefsee_detect") { SendJson(ns, DetectTiefseeForUi()); return; }
+                if (path == "/api/tiefsee_detect") { SendJson(ns, DetectTiefseeForUi(ParseQueryInt(query, "quick", 0) == 1)); return; }
+                if (path == "/api/tiefsee_env") { SendJson(ns, TiefseeEnvForUi()); return; }
                 if (path == "/api/qce/find") { SendJson(ns, FindQceForUi()); return; }
                 if (path == "/api/qce/status") { SendJson(ns, GetQceStatus(ParseQueryStr(query, "account_uin", ""))); return; }
-#if MACOS
                 if (path == "/api/qce/qr")
                 {
+#if MACOS
                     byte[] qrPng = TryReadMacQceQrPng();
+#else
+                    byte[] qrPng = TryReadQceQrPng();
+#endif
                     if (qrPng == null) { SendStatus(ns, 404, "Not Found"); return; }
                     SendBytes(ns, 200, "image/png", qrPng, "Cache-Control: no-store\r\n");
                     return;
                 }
-#endif
                 if (path == "/api/qce/groups") { SendJson(ns, GetQceGroupsForUi(ParseQueryInt(query, "include_friends", 0) == 1, ParseQueryStr(query, "account_uin", ""))); return; }
                 if (path == "/api/image_sources") { SendJson(ns, GetImageSources(GetRecordById(ParseQueryInt(query, "id", -1)))); return; }
                 if (path == "/api/export_meta_png")
@@ -453,6 +458,7 @@ namespace TiefseeFilterApp
                     SendJson(ns, new Dictionary<string, object> { { "path", p } });
                     return;
                 }
+                if (path == "/api/autostart") { SendJson(ns, SetAutoStartAndStatus(GetBodyBool(body, "enabled", false))); return; }
                 if (path == "/api/update_check") { CheckUpdateNow(); SendJson(ns, GetUpdateStatus()); return; }
                 if (path == "/api/update_install") { SendJson(ns, StartUpdateInstall()); return; }
                 if (path == "/api/update_settings") { SendJson(ns, SaveUpdateSettings(body)); return; }
@@ -460,6 +466,7 @@ namespace TiefseeFilterApp
                 if (path == "/api/ph_preview") { SendJson(ns, PreviewPhRule(body)); return; }
                 if (path == "/api/ph_exception") { SendJson(ns, SetPhException(body)); return; }
                 if (path == "/api/ph_reset") { SendJson(ns, ResetPhRules()); return; }
+                if (path == "/api/tiefsee_store") { SendJson(ns, OpenTiefseeStorePage()); return; }
                 if (path == "/api/tiefsee_set") { SendJson(ns, SetTiefseePath(GetBodyStr(body, "path", ""))); return; }
 #if MACOS
                 if (path == "/api/qq_open_full_disk_access") { SendJson(ns, OpenMacFullDiskAccessSettings()); return; }
@@ -675,6 +682,8 @@ namespace TiefseeFilterApp
                     SendJson(ns, CopyTomatoToClipboard(crec));
                     return;
                 }
+                if (path == "/api/takoma_focus") { SendJson(ns, FocusTakoma()); return; }
+                if (path == "/api/takoma_import") { SendJson(ns, ImportToTakoma(GetRecordById(GetBodyInt(body, "id", -1)))); return; }
                 if (path == "/api/tomato_flags") { SendJson(ns, GetTomatoFlags(GetBodyIntList(body, "ids"))); return; }
                 if (path == "/api/tomato_mark") { SendJson(ns, MarkTomato(GetRecordById(GetBodyInt(body, "id", -1)), GetBodyBool(body, "tomato", false))); return; }
                 if (path == "/api/drop_untomato") { SendJson(ns, ForceUntomatoDrop(GetRecordById(GetBodyInt(body, "id", -1)))); return; } // 拖入的图手动解混淆
@@ -743,6 +752,7 @@ namespace TiefseeFilterApp
                 {
                     var rec = GetRecordById(GetBodyInt(body, "id", -1));
                     if (rec == null || !File.Exists(rec.path)) { SendJson(ns, new Dictionary<string, object> { { "error", "未找到该图片文件，请点刷新重新同步" } }); return; }
+                    if (NeedInstallTiefsee(body)) { SendJson(ns, new Dictionary<string, object> { { "need_tiefsee", true } }); return; }
                     string viewPath = rec.path;
                     if (IsTomatoRecord(rec)) { try { viewPath = WriteTomatoRestoredFile(rec) ?? rec.path; } catch { } } // 混淆图：打开还原后的图
                     try { bool used = LaunchViewer(viewPath, GetBodyBool(body, "use_tiefsee", _config.use_tiefsee)); SendJson(ns, new Dictionary<string, object> { { "ok", true }, { "used_tiefsee", used }, { "tiefsee_exe", _config.tiefsee_exe ?? "" } }); }
@@ -751,6 +761,7 @@ namespace TiefseeFilterApp
                 }
                 if (path == "/api/open_filtered_tiefsee")
                 {
+                    if (NeedInstallTiefsee(body)) { SendJson(ns, new Dictionary<string, object> { { "need_tiefsee", true } }); return; }
                     var vspec = ParseFilterSpec(body);
                     var vids = GetBodyIntList(body, "ids");
                     var targets = ResolveTargetRecords(vspec, vids);
@@ -794,13 +805,8 @@ namespace TiefseeFilterApp
                     SendJson(ns, new Dictionary<string, object> { { "count", cl.Count }, { "count_one", OnePerSame(cl).Count } });
                     return;
                 }
-#if MACOS
-                if (path == "/api/open_folder") { SendJson(ns, OpenMacPath(GetBodyStr(body, "dir", ""), false)); return; }
-                if (path == "/api/reveal") { SendJson(ns, OpenMacPath(GetRecordById(GetBodyInt(body, "id", -1))?.path, true)); return; }
-#else
-                if (path == "/api/open_folder") { string dir = GetBodyStr(body, "dir", ""); if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir)) try { Process.Start("explorer.exe", "\"" + dir + "\""); } catch { } SendJson(ns, new Dictionary<string, object> { { "ok", true } }); return; }
-                if (path == "/api/reveal") { var rec = GetRecordById(GetBodyInt(body, "id", -1)); if (rec != null && File.Exists(rec.path)) try { Process.Start("explorer.exe", "/select,\"" + rec.path + "\""); } catch { } SendJson(ns, new Dictionary<string, object> { { "ok", true } }); return; }
-#endif
+                if (path == "/api/open_folder") { SendJson(ns, OpenFolderInExplorer(GetBodyStr(body, "dir", ""))); return; }
+                if (path == "/api/reveal") { var rec = GetRecordById(GetBodyInt(body, "id", -1)); SendJson(ns, RevealInExplorer(rec == null ? "" : rec.path)); return; }
                 if (path == "/api/shutdown") { SendJson(ns, new Dictionary<string, object> { { "ok", true } }); ThreadPool.QueueUserWorkItem(delegate { Thread.Sleep(120); ShutdownApp(); }); return; }
             }
             SendStatus(ns, 404, "Not Found");

@@ -142,19 +142,22 @@ namespace TiefseeFilterApp
         /// <summary>统一剪贴板复制入口（供 /api/copy_image 与 T8 ImportToTakoma 复用）：先走 ResolveOutputFileForExport，若选中记录为混淆图则强制还原并保留元数据。</summary>
         internal static Dictionary<string, object> CopyExportImageToClipboard(ImageRecord rec)
         {
+#if MACOS
+            return CopyResolvedRecordToClipboardMac(rec);
+#else
             var chosen = ResolveOutputFileForExport(rec);
             if (chosen == null || !File.Exists(chosen.path))
                 return new Dictionary<string, object> { { "error", "未找到该图片文件，请刷新后重试" } };
             if (IsTomatoRecord(chosen))
             {
                 string rf = WriteTomatoRestoredFile(chosen);
-                if (rf != null)
-                {
-                    var rrec = new ImageRecord { id = chosen.id, path = rf, name = Path.GetFileName(rf) };
-                    return CopyImageToClipboard(rrec);
-                }
+                if (rf == null)
+                    return new Dictionary<string, object> { { "error", "还原小番茄混淆图失败，请刷新后重试" } };
+                var rrec = new ImageRecord { id = chosen.id, path = rf, name = Path.GetFileName(rf) };
+                return CopyImageToClipboard(rrec);
             }
             return CopyImageToClipboard(chosen);
+#endif
         }
 
         // ---------- 索引文件（严格存放在 DataDir） ----------

@@ -1,9 +1,13 @@
 """Exercise the remaining read/configuration contracts and native cancellation paths."""
+import contextlib
 import json
+import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import tempfile
+import uuid
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -127,8 +131,49 @@ def test(binary):
         a.mkdir(parents=True)
         b.mkdir()
         picture().save(a / "fixture.png")
-        env = {"KOKOMI_VERIFY_PICKER_CANCEL": "1", "KOKOMI_DESKTOP_BACKGROUND": "1"}
-        with backend(binary, home, home / "state", env=env) as (_, url, runtime):
+        launch_agents = home / "LaunchAgents"
+        launch_agents.mkdir()
+        fake_app = home / "Kokomi-Contract.app"
+        (fake_app / "Contents/MacOS").mkdir(parents=True)
+        (fake_app / "Contents/Info.plist").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>io.github.khkjdfkjhdsfakhds.kokomi-contract</string></dict></plist>\n',
+            encoding="utf-8",
+        )
+        fake_menu = fake_app / "Contents/MacOS/KokomiMenu"
+        fake_menu.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_menu.chmod(0o755)
+        takoma_opener = home / "takoma-opener.sh"
+        takoma_opener.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = "focus" ]; then\n'
+            '  printf \'{"focused":true,"browser":"Google Chrome","status":"focused"}\'\n'
+            'else\n'
+            '  printf \'{"opened":true}\'\n'
+            'fi\n',
+            encoding="utf-8",
+        )
+        takoma_opener.chmod(0o755)
+        pb_name = f"kokomi-contracts-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        la_label = f"io.github.khkjdfkjhdsfakhds.kokomi-contracts-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        env = {
+            "KOKOMI_VERIFY_PICKER_CANCEL": "1",
+            "KOKOMI_DESKTOP_BACKGROUND": "1",
+            "KOKOMI_TEST_LAUNCHAGENTS_DIR": str(launch_agents),
+            "KOKOMI_TEST_LAUNCHAGENT_LABEL": la_label,
+            "KOKOMI_TEST_APP_BUNDLE_PATH": str(fake_app),
+            "KOKOMI_TEST_TAKOMA_OPENER": str(takoma_opener),
+            "KOKOMI_TEST_PASTEBOARD": pb_name,
+        }
+        with contextlib.ExitStack() as stack:
+            stack.callback(
+                lambda: subprocess.run(
+                    ["swift", "-e", "import AppKit; NSPasteboard(name: .init(CommandLine.arguments[1])).releaseGlobally()", pb_name],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=15,
+                )
+            )
+            _, url, runtime = stack.enter_context(backend(binary, home, home / "state", env=env))
             record = scan(url, a)["fixture.png"]
             item_id = record["id"]
             assert request(url, "/api/count", {"ids": [item_id]})["count"] == 1
@@ -170,6 +215,27 @@ def test(binary):
             assert request(url, "/api/trash/purge", {"ids": [trash_items2[0]["id"]], "run_id": run_id})["ok"]
             assert not trash_copy.exists()
             print("PASS thumbnail-cache removal, Tomato manual override, and Temporary Trash contracts")
+
+            # Exercise macOS LaunchAgent AutoStart, Takoma focus/import, and viewer env/store contracts
+            as_init = request(url, "/api/autostart")
+            assert as_init.get("ok") is True and as_init.get("enabled") is False and as_init.get("plist_exists") is False, as_init
+            as_on = request(url, "/api/autostart", {"enabled": True})
+            assert as_on.get("ok") is True and as_on.get("enabled") is True and as_on.get("plist_exists") is True and as_on.get("target_valid") is True, as_on
+            as_off = request(url, "/api/autostart", {"enabled": False})
+            assert as_off.get("ok") is True and as_off.get("enabled") is False and as_off.get("plist_exists") is False, as_off
+
+            td_quick = request(url, "/api/tiefsee_detect?quick=1")
+            assert td_quick.get("ok") is True and td_quick.get("platform") == "macos" and td_quick.get("quick") is True, td_quick
+            te = request(url, "/api/tiefsee_env")
+            assert te.get("ok") is True and te.get("platform") == "macos" and te.get("store_supported") is False and te.get("needs_install_wizard") is False, te
+            ts = request(url, "/api/tiefsee_store", {})
+            assert ts.get("ok") is True and ts.get("platform") == "macos" and ts.get("supported") is False and ts.get("opened") is False, ts
+
+            tf = request(url, "/api/takoma_focus", {})
+            assert tf.get("ok") is True and tf.get("focused") is True and tf.get("browser") == "Google Chrome", tf
+            ti = request(url, "/api/takoma_import", {"id": item_id})
+            assert ti.get("ok") is True and ti.get("copied") is True and ti.get("focused") is True and ti.get("clipboard_intact") is True and "⌘V" in ti.get("hint", ""), ti
+            print("PASS LaunchAgent autostart, Takoma focus/import, and macOS viewer env/store contracts")
 
             exports = home / "exports"
             exports.mkdir()

@@ -665,6 +665,12 @@ internal static partial class Program
             !liCols.Contains("prompt_key") || !liCols.Contains("has_tomato_meta"))
             return false;
 
+        if (!HasTableLocked(db, "source_sighting"))
+            return false;
+        var ssCols = GetTableColumnsLocked(db, "source_sighting");
+        if (!ssCols.Contains("msg_id") || !ssCols.Contains("self_uin") || !ssCols.Contains("elem_path"))
+            return false;
+
         return true;
     }
 

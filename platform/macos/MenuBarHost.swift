@@ -3,12 +3,21 @@ import Darwin
 import WebKit
 
 @MainActor
-final class MenuBarHost: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class MenuBarHost: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     private let backend = Process()
     private let stdout = Pipe()
     private let statusMenu = NSMenu()
     private var statusItem: NSStatusItem?
     private var webItem: NSMenuItem?
+    private var autoStartItem: NSMenuItem?
+    private var autoStartBusy = false
+    private lazy var loopbackSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        config.timeoutIntervalForRequest = 5
+        config.timeoutIntervalForResource = 5
+        return URLSession(configuration: config)
+    }()
     private var signals: [DispatchSourceSignal] = []
     private var output = ""
     private var webURL: URL?
@@ -27,7 +36,10 @@ final class MenuBarHost: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let arguments = CommandLine.arguments.dropFirst().map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        openOnReady = !arguments.contains { $0.lowercased() == "--no-browser" }
+        openOnReady = !arguments.contains {
+            let arg = $0.lowercased()
+            return arg == "--no-browser" || arg == "--autostart"
+        }
         let override = arguments.last { $0.lowercased().hasPrefix("--data-dir=") && $0.count > 11 }
             .map { String($0.dropFirst(11)) }
         let home = ProcessInfo.processInfo.environment["HOME"].map { URL(fileURLWithPath: $0, isDirectory: true) }
@@ -137,12 +149,16 @@ final class MenuBarHost: NSObject, NSApplicationDelegate, NSWindowDelegate {
         item.button?.image = NSImage(systemSymbolName: "photo.on.rectangle", accessibilityDescription: "扣扣米原图检索器")
         item.button?.toolTip = "扣扣米原图检索器 · 正在启动"
         statusMenu.autoenablesItems = false
+        statusMenu.delegate = self
         item.menu = statusMenu
         statusItem = item
         addMenuItem("显示主窗口 / Show Main Window", action: #selector(showWindow), to: statusMenu)
         webItem = addMenuItem("在浏览器中打开 / Open in Browser", action: #selector(openWeb), to: statusMenu)
         webItem?.isEnabled = false
         addMenuItem("打开数据目录 / Open Data Folder", action: #selector(openData), to: statusMenu)
+        statusMenu.addItem(.separator())
+        autoStartItem = addMenuItem("开机自动启动 / Launch at Login", action: #selector(toggleAutoStart), to: statusMenu)
+        autoStartItem?.isEnabled = false
         statusMenu.addItem(.separator())
         addMenuItem("退出程序 / Quit", action: #selector(quit), to: statusMenu)
     }
@@ -261,6 +277,8 @@ final class MenuBarHost: NSObject, NSApplicationDelegate, NSWindowDelegate {
             webURL = url
             transfers?.origin = url
             webItem?.isEnabled = true
+            autoStartItem?.isEnabled = true
+            refreshAutoStartState()
             statusItem?.button?.toolTip = "扣扣米原图检索器 · 运行中"
             webView?.load(URLRequest(url: url))
             return
@@ -286,6 +304,61 @@ final class MenuBarHost: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func openData() {
         guard let folder = dataFolder, FileManager.default.fileExists(atPath: folder.path) else { return }
         openInWorkspace(folder)
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        if menu === statusMenu { refreshAutoStartState() }
+    }
+
+    private func refreshAutoStartState() {
+        guard let base = webURL else { return }
+        let endpoint = base.appendingPathComponent("api/autostart")
+        let task = loopbackSession.dataTask(with: endpoint) { [weak self] data, _, _ in
+            guard let data,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let enabled = obj["enabled"] as? Bool else { return }
+            DispatchQueue.main.async {
+                self?.autoStartItem?.state = enabled ? .on : .off
+            }
+        }
+        task.resume()
+    }
+
+    @objc private func toggleAutoStart() {
+        guard let base = webURL, !autoStartBusy else { return }
+        let want = autoStartItem?.state != .on
+        autoStartBusy = true
+        autoStartItem?.isEnabled = false
+        var req = URLRequest(url: base.appendingPathComponent("api/autostart"))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["enabled": want])
+        let task = loopbackSession.dataTask(with: req) { [weak self] data, _, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.autoStartBusy = false
+                self.autoStartItem?.isEnabled = true
+                if let error {
+                    NSLog("Kokomi 开机自动启动切换失败: %@", error.localizedDescription)
+                    return
+                }
+                guard let data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+                if let enabled = obj["enabled"] as? Bool {
+                    self.autoStartItem?.state = enabled ? .on : .off
+                }
+                if let errMsg = obj["error"] as? String, !errMsg.isEmpty {
+                    NSLog("Kokomi 开机自动启动提示: %@", errMsg)
+                    if !self.background {
+                        let alert = NSAlert()
+                        alert.messageText = "无法修改开机自动启动"
+                        alert.informativeText = errMsg
+                        alert.runModal()
+                    }
+                }
+            }
+        }
+        task.resume()
     }
 
     private func openInWorkspace(_ url: URL) {

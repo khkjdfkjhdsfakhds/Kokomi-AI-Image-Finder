@@ -48,6 +48,8 @@ internal static partial class Program
             try
             {
                 LoadConfig();
+                try { FixAutoStartPath(); } catch { }
+                if (_startedByAutoStart) LogInfo("这次是开机自动启动的");
                 InitializeCacheDbOnStartupMac();
                 InitializeTrashOnStartupMac();
                 CleanupDropDir();

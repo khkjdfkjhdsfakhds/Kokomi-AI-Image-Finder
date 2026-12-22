@@ -89,6 +89,10 @@ namespace TiefseeFilterApp
         public int ph_rules_ver = 0;            // 已补过哪一版的内置默认规则（PlaceholderFilter.cs PhDefaultsVer）
         public List<string> ph_exceptions = new List<string>();
         public string skip_update_version = "";
+        // 导入到 Takoma（v1.45）：上次在哪个浏览器里找到 Takoma 生图页；没开着 Takoma 时优先用它新开
+        public string takoma_browser = "";
+        // 开机自动启动期望状态（macOS LaunchAgent 分离期望状态、plist 存在与目标有效性；null = 未显式设置）
+        public bool? autostart_enabled = null;
         // 2026-12-02：启动时就在后台载入上次的图库（打开网页即可用），需要记住上次扫描的两个选项
         public bool last_recursive = true;
         public bool last_stealth = true;

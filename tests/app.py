@@ -182,7 +182,7 @@ def packaged(app, home, data, plist, **launch):
 
 def check_native_menus(state):
     assert [item.split(" / ")[-1] for item in state["statusMenu"]] == [
-        "Show Main Window", "Open in Browser", "Open Data Folder", "Quit",
+        "Show Main Window", "Open in Browser", "Open Data Folder", "Launch at Login", "Quit",
     ]
     assert [menu["title"] for menu in state["mainMenu"]] == ["扣扣米原图检索器", "编辑", "显示", "窗口"]
     actions = {item["key"]: item["action"] for menu in state["mainMenu"] for item in menu["shortcuts"]}

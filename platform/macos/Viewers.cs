@@ -22,17 +22,41 @@ internal static partial class Program
         return IsViewerApp(path) ? path : null;
     }
 
-    private static Dictionary<string, object> DetectTiefseeForUi()
+    private static Dictionary<string, object> DetectTiefseeForUi(bool quick = false)
     {
         object candidates = Array.Empty<object>();
         try { candidates = NewJson().DeserializeObject(RunDesktopBridge(10000, "viewers")); }
         catch (Exception ex) { LogError("查找 macOS 看图应用失败", ex); }
         return new()
         {
-            { "ok", true }, { "current", _config.tiefsee_exe ?? "" },
+            { "ok", true }, { "platform", "macos" }, { "quick", quick },
+            { "current", _config.tiefsee_exe ?? "" },
             { "current_ok", BoundViewer() != null }, { "candidates", candidates }
         };
     }
+
+    // macOS falls back to built-in Preview.app / bound macOS viewer; never trigger the Windows Tiefsee Store wizard.
+    private static bool NeedInstallTiefsee(Dictionary<string, object> body) => false;
+
+    private static Dictionary<string, object> TiefseeEnvForUi() => new()
+    {
+        { "ok", true },
+        { "platform", "macos" },
+        { "store_supported", false },
+        { "needs_install_wizard", false },
+        { "dotnet10", "" },
+        { "webview2", "" },
+        { "win64", false }
+    };
+
+    private static Dictionary<string, object> OpenTiefseeStorePage() => new()
+    {
+        { "ok", true },
+        { "platform", "macos" },
+        { "supported", false },
+        { "opened", false },
+        { "message", "macOS 不使用 Windows 微软商店，请直接绑定「预览」或 Pixea 等本地看图应用。" }
+    };
 
     private static Dictionary<string, object> SetTiefseePath(string path)
     {
