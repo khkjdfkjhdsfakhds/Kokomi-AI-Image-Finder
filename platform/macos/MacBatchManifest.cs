@@ -814,7 +814,7 @@ internal static partial class Program
     }
 
     // ---------- Test-Only Deterministic Fault Injection Hooks (100% no-op when env vars unset) ----------
-    private static void MaybeRunBatchTestHookMac(string envVarName, string matchPath = null, int chunkIndex = -1)
+    private static void MaybeRunBatchTestHookMac(string envVarName, string matchPath = null, int chunkIndex = -1, string stagingPath = null)
     {
         string hookPath = Environment.GetEnvironmentVariable(envVarName);
         if (string.IsNullOrEmpty(hookPath)) return;
@@ -896,6 +896,11 @@ internal static partial class Program
                         PosixFs.TryFutimens(fs.SafeFileHandle, nextTicks, out _);
                     }
                 }
+            }
+            else if (op == "occupy_original_touch_stage" && stagingPath != null)
+            {
+                File.SetLastWriteTimeUtc(stagingPath, DateTime.UtcNow.AddSeconds(5));
+                File.WriteAllBytes(targetPath, Convert.FromHexString(GetBodyStr(cfg, "bytes_hex", "")));
             }
             else if (op == "delete_file")
             {
@@ -1160,32 +1165,31 @@ internal static partial class Program
             if (string.IsNullOrEmpty(targetDir))
                 return new Dictionary<string, object> { { "cancelled", true } };
         }
-        try { Directory.CreateDirectory(targetDir); }
-        catch (Exception ex) { return new Dictionary<string, object> { { "error", "无法创建目标文件夹：" + ex.Message } }; }
-
         lock (_moveLock)
         {
-            string normTarget = NormDir(targetDir);
-            if (!PosixFs.TryOpenDirNoFollow(normTarget, out var destDirFd, out int dErr))
-                return new Dictionary<string, object> { { "error", $"无法安全打开目标文件夹（errno={dErr}）" } };
-
-            using (destDirFd)
+            bool directCarry = effectiveTargets.Count <= BatchDirectCarryMaxFiles;
+            if (!TryPreflightAllTargetsMac(effectiveTargets, verifyTwin: true, carryHandles: directCarry,
+                out var carried, out string failReason, out string driftedPath))
             {
-                bool directCarry = effectiveTargets.Count <= BatchDirectCarryMaxFiles;
-                if (!TryPreflightAllTargetsMac(effectiveTargets, verifyTwin: true, carryHandles: directCarry,
-                    out var carried, out string failReason, out string driftedPath))
-                {
-                    statusCode = 409;
-                    return BatchConflict(failReason, "目标文件在确认后已变化或不可读，已取消本次批量复制（未做任何改动）。", driftedPath);
-                }
+                statusCode = 409;
+                return BatchConflict(failReason, "目标文件在确认后已变化或不可读，已取消本次批量复制（未做任何改动）。", driftedPath);
+            }
 
-                var succeeded = new List<Dictionary<string, object>>();
-                var skippedDrifted = new List<Dictionary<string, object>>();
-                var failed = new List<Dictionary<string, object>>();
-                int skipSameDir = 0;
+            try
+            {
+                try { Directory.CreateDirectory(targetDir); }
+                catch (Exception ex) { return new Dictionary<string, object> { { "error", "无法创建目标文件夹：" + ex.Message } }; }
+                string normTarget = NormDir(targetDir);
+                if (!PosixFs.TryOpenDirNoFollow(normTarget, out var destDirFd, out int dErr))
+                    return new Dictionary<string, object> { { "error", $"无法安全打开目标文件夹（errno={dErr}）" } };
 
-                try
+                using (destDirFd)
                 {
+                    var succeeded = new List<Dictionary<string, object>>();
+                    var skippedDrifted = new List<Dictionary<string, object>>();
+                    var failed = new List<Dictionary<string, object>>();
+                    int skipSameDir = 0;
+
                     if (directCarry)
                     {
                         MaybeRunBatchTestHookMac("KOKOMI_TEST_BATCH_AFTER_PREFLIGHT_HOOK");
@@ -1242,31 +1246,29 @@ internal static partial class Program
                             chunkIndex++;
                         }
                     }
-                }
-                finally
-                {
-                    DisposeHandlesList(carried);
-                }
 
-                return new Dictionary<string, object>
-                {
-                    { "ok", true },
-                    { "mode", "copy" },
-                    { "ok_count", succeeded.Count },
-                    { "copied", succeeded.Count },
-                    { "skip_count", skipSameDir + skippedDrifted.Count },
-                    { "skipped", skipSameDir + skippedDrifted.Count },
-                    { "drifted_count", skippedDrifted.Count },
-                    { "fail_count", failed.Count },
-                    { "errors", failed.Count },
-                    { "target_dir", normTarget },
-                    { "can_undo", false },
-                    { "manifest_id", manifest.ManifestId },
-                    { "succeeded", succeeded },
-                    { "skipped_drifted", skippedDrifted },
-                    { "failed", failed }
-                };
+
+                    return new Dictionary<string, object>
+                    {
+                        { "ok", true },
+                        { "mode", "copy" },
+                        { "ok_count", succeeded.Count },
+                        { "copied", succeeded.Count },
+                        { "skip_count", skipSameDir + skippedDrifted.Count },
+                        { "skipped", skipSameDir + skippedDrifted.Count },
+                        { "drifted_count", skippedDrifted.Count },
+                        { "fail_count", failed.Count },
+                        { "errors", failed.Count },
+                        { "target_dir", normTarget },
+                        { "can_undo", false },
+                        { "manifest_id", manifest.ManifestId },
+                        { "succeeded", succeeded },
+                        { "skipped_drifted", skippedDrifted },
+                        { "failed", failed }
+                    };
+                }
             }
+            finally { DisposeHandlesList(carried); }
         }
     }
 
@@ -1361,7 +1363,9 @@ internal static partial class Program
 
         string stageDirName = TrashStageDirName;
         string uniqueStageName = $"m_{Guid.NewGuid():N}_{t.RecId}";
+        string stagingPath = Path.Combine(t.ParentDir, stageDirName, uniqueStageName);
         bool inStage = false;
+        bool rollbackAttempted = false;
         try
         {
             using (stageDirFd)
@@ -1377,12 +1381,19 @@ internal static partial class Program
                     return BatchItemExecStatus.Failed;
                 }
                 inStage = true;
+                MaybeRunBatchTestHookMac("KOKOMI_TEST_BATCH_AFTER_STAGE_HOOK", stagingPath: Path.Combine(t.ParentDir, stageDirName, uniqueStageName));
 
                 // Open staged entry with O_NOFOLLOW and verify full 4-tuple (st_dev, st_ino, mtime, size)!
                 if (!PosixFs.TryOpenAtNoFollow(stageDirFd, uniqueStageName, out var stagedFd, out int openErr))
                 {
-                    PosixFs.TryRenameAtExcl(stageDirFd, uniqueStageName, h.ParentDirFd, t.FileName, out _);
-                    inStage = false;
+                    rollbackAttempted = true;
+                    bool rolledBack = PosixFs.TryRenameAtExcl(stageDirFd, uniqueStageName, h.ParentDirFd, t.FileName, out _);
+                    if (rolledBack) inStage = false;
+                    else
+                    {
+                        detailReason = "rollback_failed:" + stagingPath;
+                        return BatchItemExecStatus.Failed;
+                    }
                     detailReason = openErr == PosixFs.ELOOP ? "staged_symlink_detected" : $"staged_open_failed_errno_{openErr}";
                     return BatchItemExecStatus.SkippedDrifted;
                 }
@@ -1396,8 +1407,14 @@ internal static partial class Program
                 if (!statOk || !stagedId.MatchesFull4Tuple(in t.Physical))
                 {
                     // Concurrent path swap OR in-place content rewrite -> roll back via RENAME_EXCL!
-                    PosixFs.TryRenameAtExcl(stageDirFd, uniqueStageName, h.ParentDirFd, t.FileName, out _);
-                    inStage = false;
+                    rollbackAttempted = true;
+                    bool rolledBack = PosixFs.TryRenameAtExcl(stageDirFd, uniqueStageName, h.ParentDirFd, t.FileName, out _);
+                    if (rolledBack) inStage = false;
+                    else
+                    {
+                        detailReason = "rollback_failed:" + stagingPath;
+                        return BatchItemExecStatus.Failed;
+                    }
                     detailReason = "staged_identity_mismatch";
                     return BatchItemExecStatus.SkippedDrifted;
                 }
@@ -1405,8 +1422,14 @@ internal static partial class Program
                 // Atomically move from private 0700 stage dir to destination via RENAME_EXCL!
                 if (!TryAtomicUniqueRenameIntoDirMac(stageDirFd, uniqueStageName, destDirFd, destDir, t.FileName, out finalDstPath, out _, out int finErr))
                 {
-                    PosixFs.TryRenameAtExcl(stageDirFd, uniqueStageName, h.ParentDirFd, t.FileName, out _);
-                    inStage = false;
+                    rollbackAttempted = true;
+                    bool rolledBack = PosixFs.TryRenameAtExcl(stageDirFd, uniqueStageName, h.ParentDirFd, t.FileName, out _);
+                    if (rolledBack) inStage = false;
+                    else
+                    {
+                        detailReason = "rollback_failed:" + stagingPath;
+                        return BatchItemExecStatus.Failed;
+                    }
                     if (finErr == PosixFs.EXDEV)
                     {
                         fallbackCrossVol = true;
@@ -1420,19 +1443,29 @@ internal static partial class Program
                 return BatchItemExecStatus.Succeeded;
             }
         }
+        catch (Exception ex)
+        {
+            detailReason = ex.Message;
+            return BatchItemExecStatus.Failed;
+        }
         finally
         {
-            if (inStage)
+            if (inStage && !rollbackAttempted)
             {
                 try
                 {
                     if (PosixFs.TryOpenDirAtNoFollow(h.ParentDirFd, stageDirName, out var sfd, out _))
                     {
-                        using (sfd) PosixFs.TryRenameAtExcl(sfd, uniqueStageName, h.ParentDirFd, t.FileName, out _);
+                        using (sfd)
+                        {
+                            bool rolledBack = PosixFs.TryRenameAtExcl(sfd, uniqueStageName, h.ParentDirFd, t.FileName, out _);
+                            if (rolledBack) inStage = false;
+                        }
                     }
                 }
                 catch { }
             }
+            if (inStage) detailReason = "rollback_failed:" + stagingPath;
             TryCleanupEmptyStageDirBestEffort(h.ParentDirFd, stageDirName);
         }
     }
@@ -1523,13 +1556,14 @@ internal static partial class Program
                         return stRenErr == PosixFs.ENOENT ? BatchItemExecStatus.SkippedDrifted : BatchItemExecStatus.Failed;
                     }
 
+                    MaybeRunBatchTestHookMac("KOKOMI_TEST_BATCH_AFTER_STAGE_HOOK", stagingPath: Path.Combine(t.ParentDir, stageDirName, uniqueStageName));
                     if (!PosixFs.TryOpenAtNoFollow(stageDirFd, uniqueStageName, out var stagedFd, out int openErr))
                     {
-                        PosixFs.TryRenameAtExcl(stageDirFd, uniqueStageName, h.ParentDirFd, t.FileName, out _);
+                        bool rolledBack = PosixFs.TryRenameAtExcl(stageDirFd, uniqueStageName, h.ParentDirFd, t.FileName, out _);
                         PosixFs.TryUnlinkAt(destDirFd, finalName, removeDir: false, out _);
                         destFinalized = false;
-                        detailReason = openErr == PosixFs.ELOOP ? "staged_symlink_detected" : $"staged_open_errno_{openErr}";
-                        return BatchItemExecStatus.SkippedDrifted;
+                        detailReason = rolledBack ? (openErr == PosixFs.ELOOP ? "staged_symlink_detected" : $"staged_open_errno_{openErr}") : "rollback_failed:" + Path.Combine(t.ParentDir, stageDirName, uniqueStageName);
+                        return rolledBack ? BatchItemExecStatus.SkippedDrifted : BatchItemExecStatus.Failed;
                     }
 
                     PosixFileIdentity stagedId;
@@ -1537,19 +1571,19 @@ internal static partial class Program
                     using (stagedFd) { statOk = PosixFs.TryFStat(stagedFd, out stagedId, out _); }
                     if (!statOk || !stagedId.MatchesFull4Tuple(in t.Physical))
                     {
-                        PosixFs.TryRenameAtExcl(stageDirFd, uniqueStageName, h.ParentDirFd, t.FileName, out _);
+                        bool rolledBack = PosixFs.TryRenameAtExcl(stageDirFd, uniqueStageName, h.ParentDirFd, t.FileName, out _);
                         PosixFs.TryUnlinkAt(destDirFd, finalName, removeDir: false, out _);
                         destFinalized = false;
-                        detailReason = "staged_identity_mismatch";
-                        return BatchItemExecStatus.SkippedDrifted;
+                        detailReason = rolledBack ? "staged_identity_mismatch" : "rollback_failed:" + Path.Combine(t.ParentDir, stageDirName, uniqueStageName);
+                        return rolledBack ? BatchItemExecStatus.SkippedDrifted : BatchItemExecStatus.Failed;
                     }
 
                     if (!PosixFs.TryUnlinkAt(stageDirFd, uniqueStageName, removeDir: false, out int ulErr) && ulErr != PosixFs.ENOENT)
                     {
-                        PosixFs.TryRenameAtExcl(stageDirFd, uniqueStageName, h.ParentDirFd, t.FileName, out _);
+                        bool rolledBack = PosixFs.TryRenameAtExcl(stageDirFd, uniqueStageName, h.ParentDirFd, t.FileName, out _);
                         PosixFs.TryUnlinkAt(destDirFd, finalName, removeDir: false, out _);
                         destFinalized = false;
-                        detailReason = $"unlink_failed_errno_{ulErr}";
+                        detailReason = rolledBack ? $"unlink_failed_errno_{ulErr}" : "rollback_failed:" + Path.Combine(t.ParentDir, stageDirName, uniqueStageName);
                         return BatchItemExecStatus.Failed;
                     }
                 }
@@ -1591,39 +1625,38 @@ internal static partial class Program
             if (string.IsNullOrEmpty(targetDir))
                 return new Dictionary<string, object> { { "cancelled", true } };
         }
-        try { Directory.CreateDirectory(targetDir); }
-        catch (Exception ex) { return new Dictionary<string, object> { { "error", "无法创建目标文件夹：" + ex.Message } }; }
-
         lock (_moveLock)
         {
-            string normTarget = NormDir(targetDir);
-            if (!PosixFs.TryOpenDirNoFollow(normTarget, out var destDirFd, out int dErr))
-                return new Dictionary<string, object> { { "error", $"无法安全打开目标文件夹（errno={dErr}）" } };
-
-            using (destDirFd)
+            // STRICT TWIN BOUNDARY: verifyTwin = false ALWAYS for Move!
+            bool directCarry = effectiveTargets.Count <= BatchDirectCarryMaxFiles;
+            if (!TryPreflightAllTargetsMac(effectiveTargets, verifyTwin: false, carryHandles: directCarry,
+                out var carried, out string failReason, out string driftedPath))
             {
-                if (!PosixFs.TryFStatFs(destDirFd, out var destVol, out int sfErr, normTarget)
-                    || !PosixFs.TryFStat(destDirFd, out var destDirStat, out sfErr))
-                    return new Dictionary<string, object> { { "error", $"无法校验目标文件夹属性（errno={sfErr}）" } };
+                statusCode = 409;
+                return BatchConflict(failReason, "目标文件在确认后已变化或不可读，已取消本次批量移动（未做任何改动）。", driftedPath);
+            }
 
-                // STRICT TWIN BOUNDARY: verifyTwin = false ALWAYS for Move!
-                bool directCarry = effectiveTargets.Count <= BatchDirectCarryMaxFiles;
-                if (!TryPreflightAllTargetsMac(effectiveTargets, verifyTwin: false, carryHandles: directCarry,
-                    out var carried, out string failReason, out string driftedPath))
+            try
+            {
+                try { Directory.CreateDirectory(targetDir); }
+                catch (Exception ex) { return new Dictionary<string, object> { { "error", "无法创建目标文件夹：" + ex.Message } }; }
+                string normTarget = NormDir(targetDir);
+                if (!PosixFs.TryOpenDirNoFollow(normTarget, out var destDirFd, out int dErr))
+                    return new Dictionary<string, object> { { "error", $"无法安全打开目标文件夹（errno={dErr}）" } };
+
+                using (destDirFd)
                 {
-                    statusCode = 409;
-                    return BatchConflict(failReason, "目标文件在确认后已变化或不可读，已取消本次批量移动（未做任何改动）。", driftedPath);
-                }
+                    if (!PosixFs.TryFStatFs(destDirFd, out var destVol, out int sfErr, normTarget)
+                        || !PosixFs.TryFStat(destDirFd, out var destDirStat, out sfErr))
+                        return new Dictionary<string, object> { { "error", $"无法校验目标文件夹属性（errno={sfErr}）" } };
 
-                var succeeded = new List<Dictionary<string, object>>();
-                var skippedDrifted = new List<Dictionary<string, object>>();
-                var failed = new List<Dictionary<string, object>>();
-                var moves = new List<KeyValuePair<ImageRecord, string>>();
-                var undoEntries = new List<MoveUndoEntry>();
-                int skipSameDir = 0;
+                    var succeeded = new List<Dictionary<string, object>>();
+                    var skippedDrifted = new List<Dictionary<string, object>>();
+                    var failed = new List<Dictionary<string, object>>();
+                    var moves = new List<KeyValuePair<ImageRecord, string>>();
+                    var undoEntries = new List<MoveUndoEntry>();
+                    int skipSameDir = 0;
 
-                try
-                {
                     void HandleMoveResult(MacBatchManifestTarget t, BatchItemExecStatus outcome, string dstPath, string reason)
                     {
                         if (outcome == BatchItemExecStatus.Succeeded)
@@ -1661,7 +1694,8 @@ internal static partial class Program
                         {
                             failed.Add(new Dictionary<string, object>
                             {
-                                { "id", t.RecId }, { "path", t.Path }, { "reason", reason }
+                                { "id", t.RecId }, { "path", t.Path }, { "reason", reason },
+                                { "recovery_path", reason.StartsWith("rollback_failed:", StringComparison.Ordinal) ? reason.Substring("rollback_failed:".Length) : "" }
                             });
                         }
                     }
@@ -1722,46 +1756,44 @@ internal static partial class Program
                             chunkIndex++;
                         }
                     }
-                }
-                finally
-                {
-                    DisposeHandlesList(carried);
-                }
 
-                bool canUndo = false;
-                if (moves.Count > 0)
-                {
-                    var log = new MoveUndoLog
+
+                    bool canUndo = false;
+                    if (moves.Count > 0)
                     {
-                        target_dir = normTarget,
-                        time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
-                        items = undoEntries
-                    };
-                    ApplyMovedRecords(moves);
-                    try { WriteTextAtomic(MoveUndoPath, NewJson().Serialize(log), false); canUndo = true; }
-                    catch (Exception ex) { LogError("保存移动记录失败（无法撤销这次移动）", ex); }
-                    LogInfo("批量移动 " + moves.Count + " 张到 " + normTarget);
-                }
+                        var log = new MoveUndoLog
+                        {
+                            target_dir = normTarget,
+                            time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                            items = undoEntries
+                        };
+                        ApplyMovedRecords(moves);
+                        try { WriteTextAtomic(MoveUndoPath, NewJson().Serialize(log), false); canUndo = true; }
+                        catch (Exception ex) { LogError("保存移动记录失败（无法撤销这次移动）", ex); }
+                        LogInfo("批量移动 " + moves.Count + " 张到 " + normTarget);
+                    }
 
-                return new Dictionary<string, object>
-                {
-                    { "ok", true },
-                    { "mode", "move" },
-                    { "ok_count", succeeded.Count },
-                    { "moved", succeeded.Count },
-                    { "skip_count", skipSameDir + skippedDrifted.Count },
-                    { "skipped", skipSameDir + skippedDrifted.Count },
-                    { "drifted_count", skippedDrifted.Count },
-                    { "fail_count", failed.Count },
-                    { "errors", failed.Count },
-                    { "target_dir", normTarget },
-                    { "can_undo", canUndo },
-                    { "manifest_id", manifest.ManifestId },
-                    { "succeeded", succeeded },
-                    { "skipped_drifted", skippedDrifted },
-                    { "failed", failed }
-                };
+                    return new Dictionary<string, object>
+                    {
+                        { "ok", true },
+                        { "mode", "move" },
+                        { "ok_count", succeeded.Count },
+                        { "moved", succeeded.Count },
+                        { "skip_count", skipSameDir + skippedDrifted.Count },
+                        { "skipped", skipSameDir + skippedDrifted.Count },
+                        { "drifted_count", skippedDrifted.Count },
+                        { "fail_count", failed.Count },
+                        { "errors", failed.Count },
+                        { "target_dir", normTarget },
+                        { "can_undo", canUndo },
+                        { "manifest_id", manifest.ManifestId },
+                        { "succeeded", succeeded },
+                        { "skipped_drifted", skippedDrifted },
+                        { "failed", failed }
+                    };
+                }
             }
+            finally { DisposeHandlesList(carried); }
         }
     }
 
@@ -1977,6 +2009,7 @@ internal static partial class Program
         }
 
         List<ImageRecord> targets;
+        List<MacBatchManifestTarget> viewerTargets;
         if (!string.IsNullOrEmpty(manifestId))
         {
             var manifest = TryGetBatchManifestMac(manifestId);
@@ -1985,23 +2018,20 @@ internal static partial class Program
                 statusCode = 400;
                 return new Dictionary<string, object> { { "error", "回收站里的图片不支持外部翻看，请先还原。" }, { "trash_blocked_action", true } };
             }
-            if (!ValidateManifestForExecutionMac(manifest, "viewer", sameOne: false, sameOneExplicit: false, expectedCount, out var effectiveTargets, out var conflictResp))
+            if (!ValidateManifestForExecutionMac(manifest, "viewer", sameOne: false, sameOneExplicit: false, expectedCount, out viewerTargets, out var conflictResp))
             {
                 statusCode = 409;
                 return conflictResp;
             }
-            if (!TryPreflightAllTargetsMac(effectiveTargets, verifyTwin: false, carryHandles: false, out _, out string failReason, out string driftedPath))
-            {
-                statusCode = 409;
-                return BatchConflict(failReason, "目标文件在确认后已变化或不可读，已取消外部翻看。", driftedPath);
-            }
-            targets = effectiveTargets.Select(t => t.SourceRecord).Where(r => r != null).ToList();
+            targets = viewerTargets.Select(t => t.SourceRecord).Where(r => r != null).ToList();
             vspec = manifest.Spec ?? vspec;
             vids = manifest.ExplicitIds;
         }
         else
         {
-            targets = ResolveTargetRecordsMac(vspec, vids);
+            var snapshot = BuildBatchManifestMac(vspec, vids, "viewer", sameOne: false, storeInCache: false);
+            viewerTargets = snapshot.OrderedTargets;
+            targets = viewerTargets.Select(t => t.SourceRecord).Where(r => r != null).ToList();
             if (expectedCount >= 0 && expectedCount != targets.Count)
             {
                 statusCode = 409;
@@ -2030,12 +2060,25 @@ internal static partial class Program
             targets = StackRecords(targets, vspec.open_stacks, out _, out _);
         }
 
-        return OpenFilteredInViewer(
-            targets,
-            GetBodyInt(body, "selected_id", -1),
-            GetBodyStr(body, "selected_path", ""),
-            GetBodyInt(body, "fallback_id", -1),
-            GetBodyBool(body, "use_tiefsee", _config.use_tiefsee));
+        var selectedIds = new HashSet<int>(targets.Select(r => r.id));
+        viewerTargets = viewerTargets.Where(t => selectedIds.Contains(t.RecId)).ToList();
+        bool directCarry = viewerTargets.Count <= BatchDirectCarryMaxFiles;
+        if (!TryPreflightAllTargetsMac(viewerTargets, verifyTwin: false, carryHandles: directCarry,
+            out var carried, out string failReason, out string driftedPath))
+        {
+            statusCode = 409;
+            return BatchConflict(failReason, "目标文件在确认后已变化或不可读，已取消外部翻看。", driftedPath);
+        }
+        try
+        {
+            return OpenFilteredInViewer(
+                targets,
+                GetBodyInt(body, "selected_id", -1),
+                GetBodyStr(body, "selected_path", ""),
+                GetBodyInt(body, "fallback_id", -1),
+                GetBodyBool(body, "use_tiefsee", _config.use_tiefsee), viewerTargets, carried);
+        }
+        finally { DisposeHandlesList(carried); }
     }
 
     private static Dictionary<string, object> HandleMacDeleteImages(Dictionary<string, object> body, out int statusCode)

@@ -2105,6 +2105,21 @@ internal static partial class Program
         }
     }
 
+    private static readonly Dictionary<string, (string Version, bool HasNonAscii)> NonAsciiModelLibraries = new(StringComparer.Ordinal);
+
+    private static bool HasNonAsciiModelInLibraryLocked(IntPtr db, string libKey)
+    {
+        string version = GetMetaTextLocked(db, "proj_gen") + ":" + GetMetaTextLocked(db, "proj_file_ver");
+        if (NonAsciiModelLibraries.TryGetValue(libKey, out var cached) && cached.Version == version)
+            return cached.HasNonAscii;
+        using var stmt = new SqliteStmtScope(db,
+            "SELECT 1 FROM library_image WHERE library_key = ?1 AND length(CAST(model AS BLOB)) != length(model) LIMIT 1;");
+        SqliteNative.BindText(stmt.Stmt, 1, libKey);
+        bool found = SqliteNative.Step(stmt.Stmt) == SqliteNative.Row;
+        NonAsciiModelLibraries[libKey] = (version, found);
+        return found;
+    }
+
     private static string BuildWhereClause(PreparedQueryContext ctx, List<SqlBindParam> parms, out bool impossible)
     {
         impossible = false;
@@ -2287,13 +2302,19 @@ internal static partial class Program
             else
                 clauses.Add($"(fp.prompt_lower != '' OR li.model != ''{extraOr})");
 
+            bool nonAsciiModels = false;
+            if (ctx.ModelCounts)
+            {
+                lock (_cacheFileLock)
+                    nonAsciiModels = HasNonAsciiModelInLibraryLocked(EnsureCacheDbOpenedLocked(), ctx.LibraryKey);
+            }
             foreach (var t in ctx.Terms)
             {
                 if (t.Not || string.IsNullOrEmpty(t.Anchor)) continue;
                 parms.Add(SqlBindParam.Str(t.Anchor)); int pi = parms.Count;
                 if (!ctx.ModelCounts)
                     clauses.Add($"(instr(fp.prompt_lower, ?{pi}) > 0{extraOr})");
-                else if (HasNonAscii(t.Anchor))
+                else if (nonAsciiModels || HasNonAscii(t.Anchor))
                     clauses.Add($"(instr(fp.prompt_lower, ?{pi}) > 0 OR li.model != ''{extraOr})");
                 else
                     clauses.Add($"(instr(fp.prompt_lower, ?{pi}) > 0 OR instr(lower(li.model), ?{pi}) > 0{extraOr})");

@@ -5,6 +5,24 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { withChrome } from './chrome.mjs';
 
 const [url, home] = process.argv.slice(2);
+if (process.argv[4] === '--tomato') {
+  await withChrome(join(home, 'chrome-tomato'), async ({ send, evaluate, wait, navigate }) => {
+    await send('Page.addScriptToEvaluateOnNewDocument', { source: "localStorage.setItem('tf_tip_lan_v1', '1')" });
+    await navigate(url);
+    await wait('!isScanning && !firstLoadPending && document.querySelector("#sourceFilter")', 'Tomato library ready');
+    await evaluate(`(() => {
+      const source = document.querySelector('#sourceFilter');
+      source.value = 'tomato';
+      source.dispatchEvent(new Event('change'));
+    })()`);
+    await wait("facetCache.get('tomato')?.families?.some(f => f.family === 'NAI V4.5 Curated')", 'recovered model facets');
+    assert.equal(await evaluate("document.querySelector('#modelFilter').disabled"), false);
+    assert.ok(await evaluate("Array.from(document.querySelector('#modelFilter').options).some(o => o.value === 'NAI V4.5 Curated')"));
+    assert.ok(await evaluate("currentItems.some(i => i.name === 'recovered.png' && i.source === 'novelai')"));
+  });
+  console.log('PASS A8 selecting Tomato enables recovered Layer 2 model options');
+  process.exit(0);
+}
 const config = await (await fetch(url + '/api/config')).json();
 const ai = config.folder_favs.find(f => f.path === join(home, 'ai'));
 const seed = {

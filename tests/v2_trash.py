@@ -1109,8 +1109,67 @@ def test_bom_legacy_trash_json_one_time_import(binary):
     print("PASS T2 Slice 3f: BOM-prefixed legacy image_trash.json one-time read-only import")
 
 
+
+def test_audit_inaccessible_staging(binary):
+    for phase in ("purging", "staged"):
+        for denied in ("file", "directory"):
+            with tempfile.TemporaryDirectory(prefix="kokomi-audit-a3-", dir="/tmp") as tmp:
+                home = Path(tmp).resolve()
+                data, lib = home / "state", home / "lib"
+                img = lib / "denied.png"
+                _save_png(img, {"Software": "NovelAI", "Description": "staging permissions"})
+                original = img.read_bytes()
+                _trigger_crash_purge(binary, home, data, lib, img, "after_staged_commit")
+                db = data / "tiefsee_filter_cache.sqlite"
+                with sqlite3.connect(db) as conn:
+                    staging = Path(conn.execute("SELECT staging_path FROM trash_file").fetchone()[0])
+                    conn.execute("UPDATE trash_file SET state = ?", (phase,))
+                protected = staging if denied == "file" else staging.parent
+                mode = protected.stat().st_mode & 0o777
+                protected.chmod(0)
+                try:
+                    with backend(binary, home, data) as (_, url, _):
+                        _wait_idle(url)
+                        with sqlite3.connect(db) as conn:
+                            row = conn.execute("SELECT state, staging_path, last_error FROM trash_file").fetchone()
+                        assert row and row[0] == phase and row[1] == str(staging) and row[2], row
+                        assert not img.exists()
+                finally:
+                    protected.chmod(mode)
+                assert staging.read_bytes() == original
+                with backend(binary, home, data) as (_, url, _):
+                    _wait_idle(url)
+                    assert request(url, "/api/scan_status")["trash_count"] == 0
+                    assert not staging.exists()
+                    _assert_zero_log_errors(data)
+    print("PASS A3: inaccessible purging/staged entries preserve recovery state and retry cleanly")
+
+
+def test_audit_durable_phase_sync(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-audit-a4-", dir="/tmp") as tmp:
+        home = Path(tmp).resolve()
+        img = home / "lib" / "durable.png"
+        _save_png(img, {"Software": "NovelAI", "Description": "durable transitions"})
+        trace = home / "sync.jsonl"
+        with backend(binary, home, home / "state", env={"KOKOMI_TEST_TRASH_SYNC_TRACE": str(trace)}) as (_, url, runtime):
+            _scan(url, img.parent)
+            item = _query_map(url)[0][img.name]
+            run_id = request(url, "/api/scan_status")["run_id"]
+            assert request(url, "/api/delete_images", {"ids": [item["id"]], "run_id": run_id})["ok"]
+            assert request(url, "/api/trash/purge", {"all": True, "run_id": run_id})["ok"]
+            rows = [json.loads(line) for line in trace.read_text().splitlines()]
+            assert [(r["phase"], r["sync"]) for r in rows] == [("purging", 2), ("normal", 1), ("staged", 2), ("normal", 1)], rows
+            _assert_zero_log_errors(runtime)
+    print("PASS A4: both durable transitions use FULL and restore NORMAL on same connection")
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
+    if len(sys.argv) > 2:
+        {"a3": test_audit_inaccessible_staging, "a4": test_audit_durable_phase_sync}[sys.argv[2]](binary)
+        sys.exit(0)
+    test_audit_inaccessible_staging(binary)
+    test_audit_durable_phase_sync(binary)
     test_plain_ori_not_grouped_and_rep_re_election(binary)
     test_case_sensitive_distinct_paths(binary)
     test_qq_paired_copies_and_overlapping_libraries(binary)

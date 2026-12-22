@@ -4576,7 +4576,7 @@ function renderSubdirOptions() {
 function renderModelOptions(keep) {
   const sel = document.getElementById('modelFilter');
   const cur = keep === undefined ? sel.value : keep;
-  const srcRaw = document.getElementById('sourceFilter').value, src = srcRaw === 'tomato' && isMac ? 'none' : srcRaw === 'meta' || srcRaw === 'ai' || SPECIAL_SRC.includes(srcRaw) ? 'all' : isGenSrc(srcRaw) ? 'novelai' : srcRaw; // 有元数据 / 动图 / 混淆图这几类：模型列表同全部来源
+  const srcRaw = document.getElementById('sourceFilter').value, src = srcRaw === 'meta' || srcRaw === 'ai' || SPECIAL_SRC.includes(srcRaw) ? 'all' : isGenSrc(srcRaw) ? 'novelai' : srcRaw; // 有元数据 / 动图 / 混淆图这几类：模型列表同全部来源
   const own = facetCache.get(srcRaw), list = ((own || facetCache.get('all') || facets || {}).families) || [];
   const num = n => own ? ` (${n})` : ''; // 这个来源的张数还没取回来（一瞬间）：先只列名字，不写错的数字
   let html = `<option value=''>全部模型</option>`;

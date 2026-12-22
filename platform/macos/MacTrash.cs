@@ -863,7 +863,7 @@ internal static partial class Program
             FinalizeTrashFilePurgedMac(tf);
             return FilePurgeOutcome.Purged;
         }
-        if (volRes == VolumeCheckResult.SymlinkMismatch || volRes == VolumeCheckResult.PermissionMismatch)
+        if (volRes == VolumeCheckResult.SymlinkMismatch)
         {
             MarkTrashFileMismatchMac(tf, $"暂存目录异常（errno={dirErr}），已中止恢复", clearStagingPath: false);
             return FilePurgeOutcome.Mismatch;
@@ -879,13 +879,13 @@ internal static partial class Program
             if (!PosixFs.TryFStat(stageDirFd, out var dirStat, out _) ||
                 !dirStat.IsDirectory || dirStat.Uid != PosixFs.GetUid() || dirStat.Permissions != PosixFs.ModeOwnerOnlyDir)
             {
-                MarkTrashFileMismatchMac(tf, "暂存目录属主或 0700 权限校验失败，已中止恢复", clearStagingPath: false);
-                return FilePurgeOutcome.Mismatch;
+                UpdateTrashFileErrorMac(tf, "暂存目录属主或 0700 权限校验失败，已保留恢复记录");
+                return FilePurgeOutcome.RetryableError;
             }
 
             if (!PosixFs.TryOpenAtNoFollow(stageDirFd, uniqueName, out var sfd, out int openErr))
             {
-                if (openErr == PosixFs.ENOENT)
+                if (openErr == PosixFs.ENOENT || openErr == PosixFs.ENOTDIR)
                 {
                     // Staged entry already unlinked before crash on verified f_fsid volume -> finalize directly!
                     if (PosixFs.TryOpenDirNoFollow(parentDir, out var pfd, out _))
@@ -895,7 +895,7 @@ internal static partial class Program
                     FinalizeTrashFilePurgedMac(tf);
                     return FilePurgeOutcome.Purged;
                 }
-                if (openErr == PosixFs.ELOOP || openErr == PosixFs.EACCES || openErr == PosixFs.EPERM)
+                if (openErr == PosixFs.ELOOP)
                 {
                     MarkTrashFileMismatchMac(tf, $"暂存条目异常（errno={openErr}），已中止删除", clearStagingPath: false);
                     return FilePurgeOutcome.Mismatch;
@@ -941,70 +941,70 @@ internal static partial class Program
         string parentDir = Path.GetDirectoryName(tf.Path);
         string fileName = Path.GetFileName(tf.Path);
 
-        // 1) Check if renameatx_np actually completed before crash (staging_path exists on verified f_fsid)
+        // Inspect the original path only after positive evidence that staging is absent.
         if (!string.IsNullOrEmpty(stagingPath))
         {
             string stageDir = Path.GetDirectoryName(stagingPath);
             string uniqueName = Path.GetFileName(stagingPath);
-            if (!string.IsNullOrEmpty(stageDir) && !string.IsNullOrEmpty(uniqueName))
+            if (string.IsNullOrEmpty(stageDir) || string.IsNullOrEmpty(uniqueName))
             {
-                var stVol = OpenAndVerifyVolumeForDir(stageDir, tf.MountRoot, tf.FsidLo, tf.FsidHi, out var stageDirFd, out int stDirErr);
-                if (stVol == VolumeCheckResult.Offline)
+                UpdateTrashFileErrorMac(tf, "暂存路径无效，已保留恢复记录");
+                return FilePurgeOutcome.RetryableError;
+            }
+            var stVol = OpenAndVerifyVolumeForDir(stageDir, tf.MountRoot, tf.FsidLo, tf.FsidHi, out var stageDirFd, out int stDirErr);
+            if (stVol == VolumeCheckResult.Offline)
+            {
+                MarkTrashFileOfflineMac(tf, "目标所在卷未挂载，已保留 purging 状态等待重挂后恢复");
+                return FilePurgeOutcome.Offline;
+            }
+            if (stVol == VolumeCheckResult.SymlinkMismatch)
+            {
+                MarkTrashFileMismatchMac(tf, "暂存目录为符号链接，已中止恢复", clearStagingPath: false);
+                return FilePurgeOutcome.Mismatch;
+            }
+            if (stVol != VolumeCheckResult.OnlineDirAbsent)
+            {
+                if (stVol != VolumeCheckResult.Online || stageDirFd == null)
                 {
-                    MarkTrashFileOfflineMac(tf, "目标所在卷未挂载，已保留 purging 状态等待重挂后恢复");
-                    return FilePurgeOutcome.Offline;
+                    stageDirFd?.Dispose();
+                    UpdateTrashFileErrorMac(tf, $"恢复时无法打开暂存目录（errno={stDirErr}）");
+                    return FilePurgeOutcome.RetryableError;
                 }
-                if (stVol == VolumeCheckResult.Online && stageDirFd != null)
+                using (stageDirFd)
                 {
-                    using (stageDirFd)
+                    if (!PosixFs.TryFStat(stageDirFd, out var dirStat, out _) || !dirStat.IsDirectory
+                        || dirStat.Uid != PosixFs.GetUid() || dirStat.Permissions != PosixFs.ModeOwnerOnlyDir)
                     {
-                        if (PosixFs.TryFStat(stageDirFd, out var dirStat, out _) &&
-                            dirStat.IsDirectory && dirStat.Uid == PosixFs.GetUid() && dirStat.Permissions == PosixFs.ModeOwnerOnlyDir)
+                        UpdateTrashFileErrorMac(tf, "暂存目录属主或 0700 权限校验失败，已保留恢复记录");
+                        return FilePurgeOutcome.RetryableError;
+                    }
+                    if (PosixFs.TryOpenAtNoFollow(stageDirFd, uniqueName, out var sfd, out int openErr))
+                    {
+                        PosixFileIdentity stagedId;
+                        bool statOk;
+                        using (sfd) { statOk = PosixFs.TryFStat(sfd, out stagedId, out _); }
+                        if (!statOk)
                         {
-                            if (PosixFs.TryOpenAtNoFollow(stageDirFd, uniqueName, out var sfd, out int openStErr))
-                            {
-                                PosixFileIdentity stagedId;
-                                bool stOk;
-                                using (sfd) { stOk = PosixFs.TryFStat(sfd, out stagedId, out _); }
-                                if (stOk && MatchesFull4Tuple(in stagedId, tf))
-                                {
-                                    // Staged file matches full 4-tuple -> advance to 'staged' -> unlink -> finalize!
-                                    CommitTrashFilePhaseMac(tf, "staged", stagingPath, isOffline: false, lastError: "");
-                                    if (!PosixFs.TryUnlinkAt(stageDirFd, uniqueName, removeDir: false, out int uErr) && uErr != PosixFs.ENOENT)
-                                    {
-                                        UpdateTrashFileErrorMac(tf, $"恢复时删除暂存文件失败（errno={uErr}）");
-                                        return FilePurgeOutcome.RetryableError;
-                                    }
-                                    unlinkedFile = uErr == 0;
-                                    if (PosixFs.TryOpenDirNoFollow(parentDir, out var pfd, out _))
-                                    {
-                                        using (pfd) TryCleanupEmptyStageDirBestEffort(pfd, Path.GetFileName(stageDir));
-                                    }
-                                    FinalizeTrashFilePurgedMac(tf);
-                                    return FilePurgeOutcome.Purged;
-                                }
-                                // Mismatched staged entry -> roll back if possible, mark mismatch, NEVER unlink!
-                                bool restored = false;
-                                if (PosixFs.TryOpenDirNoFollow(parentDir, out var pfd2, out _))
-                                {
-                                    using (pfd2)
-                                        restored = PosixFs.TryRenameAtExcl(stageDirFd, uniqueName, pfd2, fileName, out _);
-                                }
-                                MarkTrashFileMismatchMac(tf, "恢复 purging 时发现暂存文件身份不符，已中止删除", clearStagingPath: restored);
-                                return FilePurgeOutcome.Mismatch;
-                            }
-                            if (openStErr == PosixFs.ELOOP)
-                            {
-                                bool restored = false;
-                                if (PosixFs.TryOpenDirNoFollow(parentDir, out var pfd2, out _))
-                                {
-                                    using (pfd2)
-                                        restored = PosixFs.TryRenameAtExcl(stageDirFd, uniqueName, pfd2, fileName, out _);
-                                }
-                                MarkTrashFileMismatchMac(tf, "恢复 purging 时发现暂存条目为符号链接，已中止删除", clearStagingPath: restored);
-                                return FilePurgeOutcome.Mismatch;
-                            }
+                            UpdateTrashFileErrorMac(tf, "恢复时无法读取暂存文件状态");
+                            return FilePurgeOutcome.RetryableError;
                         }
+                        if (!MatchesFull4Tuple(in stagedId, tf))
+                        {
+                            MarkTrashFileMismatchMac(tf, "恢复时暂存文件身份不符，已中止删除", clearStagingPath: false);
+                            return FilePurgeOutcome.Mismatch;
+                        }
+                        CommitTrashFilePhaseMac(tf, "staged", stagingPath, isOffline: false, lastError: "");
+                        return ResumeStagedFileMac(tf, out unlinkedFile);
+                    }
+                    if (openErr == PosixFs.ELOOP)
+                    {
+                        MarkTrashFileMismatchMac(tf, "暂存文件为符号链接，已中止删除", clearStagingPath: false);
+                        return FilePurgeOutcome.Mismatch;
+                    }
+                    if (openErr != PosixFs.ENOENT && openErr != PosixFs.ENOTDIR)
+                    {
+                        UpdateTrashFileErrorMac(tf, $"恢复时无法打开暂存条目（errno={openErr}）");
+                        return FilePurgeOutcome.RetryableError;
                     }
                 }
             }
@@ -1080,15 +1080,31 @@ internal static partial class Program
     }
 
     // ---------- SQLite Durable State Transitions & Finalization ----------
+    private static void TraceTrashSyncForTestMac(IntPtr db, string phase)
+    {
+        string path = Environment.GetEnvironmentVariable("KOKOMI_TEST_TRASH_SYNC_TRACE");
+        if (string.IsNullOrEmpty(path)) return;
+        using (var stmt = new SqliteStmtScope(db, "PRAGMA synchronous;"))
+        {
+            if (SqliteNative.Step(stmt.Stmt) == SqliteNative.Row)
+                File.AppendAllText(path, NewJson().Serialize(new Dictionary<string, object> {
+                    { "phase", phase }, { "sync", SqliteNative.ColumnInt(stmt.Stmt, 0) } }) + "\n");
+        }
+    }
+
     private static void CommitTrashFilePhaseMac(MacTrashFileRow tf, string newState, string stagingPath, bool isOffline, string lastError)
     {
         lock (_cacheFileLock)
         {
             IntPtr db = EnsureCacheDbOpenedLocked();
-            SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+            SqliteNative.ExecOrThrow(db, "PRAGMA synchronous = FULL;");
             bool committed = false;
+            bool began = false;
             try
             {
+                SqliteNative.ExecOrThrow(db, "BEGIN IMMEDIATE;");
+                began = true;
+                TraceTrashSyncForTestMac(db, newState);
                 using (var stmt = new SqliteStmtScope(db, @"
                     UPDATE trash_file
                     SET state = ?1, staging_path = ?2, is_offline = ?3, last_error = ?4
@@ -1104,10 +1120,19 @@ internal static partial class Program
                 RecomputeTrashItemStatusLocked(db, tf.TrashId, removeIfAllPurged: false);
                 SqliteNative.ExecOrThrow(db, "COMMIT;");
                 committed = true;
+                // FULL commit has synced the WAL. Checkpoint is additional best-effort consolidation.
+                int busyTimeout = 1500;
+                using (var timeout = new SqliteStmtScope(db, "PRAGMA busy_timeout;"))
+                    if (SqliteNative.Step(timeout.Stmt) == SqliteNative.Row) busyTimeout = SqliteNative.ColumnInt(timeout.Stmt, 0);
+                SqliteNative.BusyTimeout(db, 0);
+                try { SqliteNative.WalCheckpointV2(db, IntPtr.Zero, 1, out _, out _); }
+                finally { SqliteNative.BusyTimeout(db, busyTimeout); }
             }
             finally
             {
-                if (!committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
+                if (began && !committed) { try { SqliteNative.ExecOrThrow(db, "ROLLBACK;"); } catch { } }
+                SqliteNative.ExecOrThrow(db, "PRAGMA synchronous = NORMAL;");
+                TraceTrashSyncForTestMac(db, "normal");
             }
         }
         tf.State = newState;

@@ -66,9 +66,9 @@ internal static partial class Program
     }
 
     // Test-only deterministic pre-commit barrier (strictly inactive unless KOKOMI_TEST_LAN_BEFORE_COMMIT_FILE is set).
-    private static void MaybePauseLanBeforeCommitForTestMac()
+    private static void MaybePauseLanBeforeCommitForTestMac(string envName = "KOKOMI_TEST_LAN_BEFORE_COMMIT_FILE")
     {
-        string hookPath = Environment.GetEnvironmentVariable("KOKOMI_TEST_LAN_BEFORE_COMMIT_FILE");
+        string hookPath = Environment.GetEnvironmentVariable(envName);
         if (string.IsNullOrEmpty(hookPath)) return;
         int waitMs = 5000;
         string rawMs = Environment.GetEnvironmentVariable("KOKOMI_TEST_LAN_BEFORE_COMMIT_MS");

@@ -240,6 +240,32 @@ namespace TiefseeFilterApp
 
         private static void RouteRequest(NetworkStream ns, string method, string path, string query, string bodyStr)
         {
+            bool lanMutation = _activeRequestIsLan && method == "POST" && LanMutationPaths.Contains(path);
+            if (!lanMutation)
+            {
+                RouteRequestCore(ns, method, path, query, bodyStr);
+                return;
+            }
+#if MACOS
+            MaybePauseLanBeforeCommitForTestMac();
+            MaybePauseLanBeforeCommitForTestMac("KOKOMI_TEST_LAN_AFTER_AUTH_FILE");
+#endif
+            _lanMutationGate.EnterReadLock();
+            try
+            {
+                string error;
+                if (!CheckLanMutationAuthorizedBeforeCommit(out error))
+                {
+                    SendJson(ns, LanRevokedError(error));
+                    return;
+                }
+                RouteRequestCore(ns, method, path, query, bodyStr);
+            }
+            finally { _lanMutationGate.ExitReadLock(); }
+        }
+
+        private static void RouteRequestCore(NetworkStream ns, string method, string path, string query, string bodyStr)
+        {
             if (method == "GET")
             {
                 // 禁止被其它网页嵌入（点击劫持，审查 H4）

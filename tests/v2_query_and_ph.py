@@ -1651,9 +1651,35 @@ def test_slice4_golden_corpus_differential_oracle(binary):
     print("PASS Slice 4: Golden-corpus differential oracle 100% parity across all 19 upstream source codes + ai, facets, stats, stacking & 3-way overlapping stars")
 
 
+
+def test_audit_unicode_model(binary):
+    with tempfile.TemporaryDirectory(prefix="kokomi-audit-a7-", dir="/tmp") as tmp:
+        home = Path(tmp).resolve()
+        lib = home / "lib"
+        lib.mkdir()
+        _save_a1111_png(lib / "kelvin.png", Image.new("RGB", (64, 64), "blue"),
+            "quiet ocean", uc="blur", model="\u212aModel")
+        with backend(binary, home, home / "state") as (_, url, runtime):
+            _scan(url, lib)
+        # Keep model metadata independent from the text payload, as in projected legacy rows.
+        with sqlite3.connect(home / "state" / "tiefsee_filter_cache.sqlite") as conn:
+            conn.execute("UPDATE library_image SET model = ?", ("\u212aModel",))
+            conn.execute("UPDATE file SET model = ?", ("\u212aModel",))
+            conn.execute("UPDATE file_payload SET prompt = 'quiet ocean', prompt_lower = 'quiet ocean', neg_start = -1")
+        with backend(binary, home, home / "state") as (_, url, runtime):
+            _wait_idle(url)
+            for prompt in ("k", "kmodel"):
+                result = request(url, "/api/query", {"source": "all", "prompt": prompt, "prompt_scope": "pos"})
+                assert [i["name"] for i in result["items"]] == ["kelvin.png"], (prompt, result)
+            _assert_zero_errors(runtime / "运行日志.log")
+    print("PASS A7: Kelvin-sign model matches ASCII k and kmodel")
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     only = sys.argv[2] if len(sys.argv) > 2 else ""
+    if not only or only == "a7":
+        test_audit_unicode_model(binary)
     if not only or only == "s1":
         test_slice1_comma_search_and_sound_sqlite_prefilter(binary)
     if not only or only == "s2":

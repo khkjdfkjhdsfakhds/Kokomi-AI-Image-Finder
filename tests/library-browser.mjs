@@ -460,9 +460,9 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click, nav
     await wait('document.querySelector("#sourceFilter").value === "all" && currentItems.some(x => x.name === "plain_card.png") && !isScanning', 'chkAiOnly off reveals non-AI with zero rescan');
     assert.equal(await evaluate('lastDataVersion'), verBefore, 'toggling chkAiOnly on macOS must not trigger rescan');
 
-    // Switch #sourceFilter directly to tomato -> shows only tomato_card.png and disables modelFilter.
+    // Tomato keeps recovered model filtering available.
     await evaluate(`(() => { const s = document.querySelector('#sourceFilter'); s.value = 'tomato'; s.dispatchEvent(new Event('change')); })()`);
-    await wait('currentItems.length === 1 && currentItems[0].name === "tomato_card.png" && document.querySelector("#modelFilter").disabled === true', 'source=tomato filter works directly');
+    await wait('currentItems.length === 1 && currentItems[0].name === "tomato_card.png" && document.querySelector("#modelFilter").disabled === false', 'source=tomato filter works directly');
 
     // Click tomato card -> toggle markNotTomato & toggleManualTomato -> _dims refreshes cleanly.
     await click('#grid .card[data-id]');

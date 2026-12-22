@@ -6,6 +6,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32.SafeHandles;
 
 namespace TiefseeFilterApp;
 
@@ -19,7 +20,8 @@ internal static partial class Program
     private static string MacQueueState => Path.Combine(DataDir, "viewer_queues.json");
 
     private static Dictionary<string, object> OpenFilteredInViewer(List<ImageRecord> matched, int selectedId,
-        string selectedPath, int fallbackId, bool useTiefsee)
+        string selectedPath, int fallbackId, bool useTiefsee,
+        List<MacBatchManifestTarget> viewerTargets, List<VerifiedTargetHandles> carried)
     {
         if (matched.Count == 0) return new() { { "error", "当前筛选结果为空，没有可打开的图片。" } };
         string folder;
@@ -30,49 +32,88 @@ internal static partial class Program
             string session = null;
             try
             {
-                string root;
-                try { root = !string.IsNullOrEmpty(folder) && Path.IsPathRooted(folder) ? CreateMacQueueRoot(ResolveDataDirectory(folder)) : CreateMacQueueRoot(DataDir); }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
-                { root = CreateMacQueueRoot(DataDir); }
+                string root = CreateMacQueueRoot(DataDir);
 
                 session = Path.Combine(root, "v_" + Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(session);
                 MacViewerQueues.Add(session);
                 SaveMacQueueState();
 
-                var paths = new string[matched.Count];
-                var fallback = new List<(int index, string path)>();
-                int linked = 0, copied = 0;
-                for (int i = 0; i < matched.Count; i++)
+                if (!PosixFs.TryOpenDirNoFollow(session, out var sessionDirFd, out int dirErr))
+                    throw new IOException($"无法打开翻看目录（errno={dirErr}）");
+                using var sessionDir = sessionDirFd;
+                string copyLimitError = $"翻看当前 {matched.Count} 张图时，超过 {MaxViewerCopies} 张无法创建硬链接。请缩小筛选范围或勾选少量图片后重试。";
+                if (viewerTargets.Count > MaxViewerCopies)
                 {
-                    if (!_running) throw new OperationCanceledException();
-                    ImageRecord record = matched[i];
-                    if (!File.Exists(record.path)) continue;
-                    string mime = ReadImageMimeQuick(record.path);
-                    string path = Path.Combine(session, $"{i + 1:D6}_{SanitizeFileName(DragFileName(record, mime))}");
-                    if (NativeMethods.CreateHardLink(path, record.path, IntPtr.Zero))
-                    {
-                        paths[i] = path;
-                        linked++;
-                    }
-                    else
-                    {
-                        fallback.Add((i, path));
-                        if (fallback.Count > MaxViewerCopies)
-                            return new() { { "error", $"翻看当前 {matched.Count} 张图时，超过 {MaxViewerCopies} 张无法创建硬链接。请缩小筛选范围或勾选少量图片后重试。" } };
-                    }
+                    if (!PosixFs.TryFStat(sessionDir, out var directoryIdentity, out _))
+                        throw new IOException("无法读取翻看目录身份");
+                    bool supportsHardlinks = ViewerQueueSupportsHardlinksMac(sessionDir, session);
+                    int requiredCopies = supportsHardlinks
+                        ? viewerTargets.Count(t => t.Physical.Dev != directoryIdentity.Dev)
+                        : viewerTargets.Count;
+                    if (requiredCopies > MaxViewerCopies) return new() { { "error", copyLimitError } };
                 }
-
-                foreach (var entry in fallback)
+                var paths = new string[matched.Count];
+                int linked = 0, copied = 0;
+                var indices = matched.Select((record, index) => (record.id, index)).ToDictionary(x => x.id, x => x.index);
+                void QueueOne(VerifiedTargetHandles h)
                 {
                     if (!_running) throw new OperationCanceledException();
-                    try
+                    int i = indices[h.Target.RecId];
+                    byte[] head = new byte[16];
+                    int read = RandomAccess.Read(h.SrcFd, head, 0);
+                    Array.Resize(ref head, read);
+                    string mime = DetectImageMime(head, h.Target.Path);
+                    string queueName = $"{i + 1:D6}_{SanitizeFileName(DragFileName(matched[i], mime))}";
+                    if (PosixFs.TryLinkAt(h.ParentDirFd, h.Target.FileName, sessionDir, queueName, out _))
                     {
-                        File.Copy(matched[entry.index].path, entry.path, false);
-                        paths[entry.index] = entry.path;
+                        bool valid = false;
+                        if (PosixFs.TryOpenAtNoFollow(sessionDir, queueName, out var queuedFd, out _))
+                        {
+                            using (queuedFd)
+                                valid = PosixFs.TryFStat(queuedFd, out var identity, out _) && identity.MatchesFull4Tuple(in h.Target.Physical);
+                        }
+                        if (valid)
+                        {
+                            paths[i] = Path.Combine(session, queueName);
+                            linked++;
+                            return;
+                        }
+                        if (!PosixFs.TryUnlinkAt(sessionDir, queueName, removeDir: false, out _))
+                            throw new IOException("清理已变化的翻看链接失败");
+                    }
+                    // A path replacement can invalidate linkat while the carried descriptor still identifies A.
+                    if (copied >= MaxViewerCopies)
+                        throw new IOException(copyLimitError);
+                    if (TryCopyViewerFromFdMac(h, sessionDir, session, queueName))
+                    {
+                        paths[i] = Path.Combine(session, queueName);
                         copied++;
                     }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                }
+                if (carried != null)
+                {
+                    MaybeRunBatchTestHookMac("KOKOMI_TEST_BATCH_AFTER_PREFLIGHT_HOOK");
+                    foreach (var h in carried) QueueOne(h);
+                }
+                else
+                {
+                    // Two descriptors per target, at most 56 descriptors retained per chunk.
+                    int chunkIndex = 0;
+                    for (int offset = 0; offset < viewerTargets.Count; offset += BatchChunkMaxOpenFds / 2)
+                    {
+                        MaybeRunBatchTestHookMac("KOKOMI_TEST_BATCH_BEFORE_CHUNK_HOOK", chunkIndex: chunkIndex);
+                        var chunk = new List<VerifiedTargetHandles>();
+                        try
+                        {
+                            foreach (var target in viewerTargets.Skip(offset).Take(BatchChunkMaxOpenFds / 2))
+                                if (TryOpenAndVerifyTargetMac(target, verifyTwin: false, out var h, out _)) chunk.Add(h);
+                            MaybeRunBatchTestHookMac("KOKOMI_TEST_BATCH_AFTER_PREFLIGHT_HOOK", chunkIndex: chunkIndex);
+                            foreach (var h in chunk) QueueOne(h);
+                        }
+                        finally { DisposeHandlesList(chunk); }
+                        chunkIndex++;
+                    }
                 }
                 var available = Enumerable.Range(0, paths.Length).Where(i => paths[i] != null).ToArray();
                 if (available.Length == 0)
@@ -108,6 +149,51 @@ internal static partial class Program
                 }
             }
         }
+    }
+
+    private static bool ViewerQueueSupportsHardlinksMac(SafeFileHandle sessionDir, string session)
+    {
+        string probe = ".link-probe-" + Guid.NewGuid().ToString("N");
+        string linkedProbe = probe + ".link";
+        try
+        {
+            using (new FileStream(Path.Combine(session, probe), FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+            return PosixFs.TryLinkAt(sessionDir, probe, sessionDir, linkedProbe, out _);
+        }
+        finally
+        {
+            PosixFs.TryUnlinkAt(sessionDir, linkedProbe, removeDir: false, out _);
+            PosixFs.TryUnlinkAt(sessionDir, probe, removeDir: false, out _);
+        }
+    }
+
+    private static bool TryCopyViewerFromFdMac(VerifiedTargetHandles h, SafeFileHandle sessionDir, string session, string queueName)
+    {
+        string temporaryName = ".kokomi-viewer-" + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var output = new FileStream(Path.Combine(session, temporaryName), FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                byte[] buffer = new byte[65536];
+                long offset = 0;
+                while (offset <= h.Target.Physical.Size)
+                {
+                    int read = RandomAccess.Read(h.SrcFd, buffer, offset);
+                    if (read == 0) break;
+                    output.Write(buffer, 0, read);
+                    offset += read;
+                }
+                MaybeRunBatchTestHookMac("KOKOMI_TEST_BATCH_AFTER_READ_HOOK", matchPath: h.Target.Path);
+                if (offset != h.Target.Physical.Size || !PosixFs.TryFStat(h.SrcFd, out var after, out _)
+                    || !after.MatchesFull4Tuple(in h.Target.Physical)) return false;
+                output.Flush(true);
+            }
+            if (!PosixFs.TryRenameAtExcl(sessionDir, temporaryName, sessionDir, queueName, out _)) return false;
+            PosixFs.FsyncHandle(sessionDir, out _);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+        finally { PosixFs.TryUnlinkAt(sessionDir, temporaryName, removeDir: false, out _); }
     }
 
     private static string CreateMacQueueRoot(string folder)

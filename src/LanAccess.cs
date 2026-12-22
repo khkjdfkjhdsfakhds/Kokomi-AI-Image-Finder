@@ -23,6 +23,13 @@ namespace TiefseeFilterApp
     {
         private static TcpListener _lanListener;
         private static CancellationTokenSource _lanAcceptCts;
+        // Lock order: mutation gate -> subsystem locks -> _lanLock. Revocation only takes gate -> _lanLock -> config.
+        private static readonly ReaderWriterLockSlim _lanMutationGate = new ReaderWriterLockSlim(LockRecursionPolicy.SupportsRecursion);
+        private static readonly HashSet<string> LanMutationPaths = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "/api/star", "/api/m/switch", "/api/tomato_mark", "/api/delete_images",
+            "/api/trash/restore", "/api/trash/purge", "/api/ph_switch", "/api/ph_exception"
+        };
         private static readonly object _lanLock = new object();
         private static string _lanError = "";
         private static string _lanCode = "", _lanKey = "";
@@ -392,9 +399,6 @@ namespace TiefseeFilterApp
         {
             error = null;
             if (!_activeRequestIsLan) return true;
-#if MACOS
-            if (runTestHook) MaybePauseLanBeforeCommitForTestMac();
-#endif
             bool ok;
             lock (_lanLock)
             {
@@ -657,11 +661,16 @@ namespace TiefseeFilterApp
 
         private static Dictionary<string, object> SetLanEnabled(bool on)
         {
-            lock (_lanLock)
+            _lanMutationGate.EnterWriteLock();
+            try
             {
-                _config.lan_enabled = on;
-                SaveConfig();
+                lock (_lanLock)
+                {
+                    _config.lan_enabled = on;
+                    SaveConfig();
+                }
             }
+            finally { _lanMutationGate.ExitWriteLock(); }
             if (on)
             {
                 if (StartLanListener())
@@ -692,15 +701,20 @@ namespace TiefseeFilterApp
         private static Dictionary<string, object> RemoveLanDevice(string id, bool all)
         {
             string removed = "";
-            lock (_lanLock)
+            _lanMutationGate.EnterWriteLock();
+            try
             {
-                var list = new List<LanDevice>(_config.lan_devices ?? new List<LanDevice>());
-                int before = list.Count;
-                if (all) list.Clear(); else list.RemoveAll(d => d != null && d.id == id);
-                removed = (before - list.Count).ToString();
-                _config.lan_devices = list;
-                SaveConfig();
+                lock (_lanLock)
+                {
+                    var list = new List<LanDevice>(_config.lan_devices ?? new List<LanDevice>());
+                    int before = list.Count;
+                    if (all) list.Clear(); else list.RemoveAll(d => d != null && d.id == id);
+                    removed = (before - list.Count).ToString();
+                    _config.lan_devices = list;
+                    SaveConfig();
+                }
             }
+            finally { _lanMutationGate.ExitWriteLock(); }
             LogInfo("手机访问：删除了 " + removed + " 台已配对的设备");
             return GetLanStatus();
         }

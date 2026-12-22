@@ -1074,9 +1074,108 @@ def test_slice6_collapsed_stacks_contract(binary):
     print("PASS Slice 6: collapsed stacks contract (Copy/Viewer dedup vs Move/Delete explicit expansion or confirmation)")
 
 
+
+def test_audit_destination_preflight(binary):
+    for mode in ("copy", "move"):
+        with tempfile.TemporaryDirectory(prefix="kokomi-audit-a9-", dir="/tmp") as tmp:
+            home = Path(tmp).resolve()
+            lib = home / "lib"
+            lib.mkdir()
+            src = lib / "a.png"
+            _save_nai_png(src, Image.new("RGB", (32, 32), "blue"), "audit source")
+            with backend(binary, home, home / "state") as (_, url, runtime):
+                item = _scan(url, lib)["a.png"]
+                manifest = request(url, "/api/count", {"ids": [item["id"]], "action": mode})
+                old = src.stat()
+                replacement = home / "replacement"
+                replacement.write_bytes(src.read_bytes())
+                os.utime(replacement, ns=(old.st_atime_ns, old.st_mtime_ns))
+                os.replace(replacement, src)
+                dest = home / "must_not_exist"
+                status, result = _request_raw(url, "/api/batch_export", {
+                    "mode": mode, "manifest_id": manifest["manifest_id"], "target_dir": str(dest)})
+                assert status == 409, (status, result)
+                assert not dest.exists(), (mode, "preflight created destination")
+                _assert_zero_errors(runtime / "运行日志.log")
+    print("PASS A9: drifted Copy/Move creates no destination")
+
+
+def test_audit_viewer_carried_fd(binary):
+    for count in (1, 70):
+        with tempfile.TemporaryDirectory(prefix="kokomi-audit-a5-", dir="/tmp") as tmp:
+            home = Path(tmp).resolve()
+            lib = home / "lib"
+            lib.mkdir()
+            for i in range(count):
+                _save_nai_png(lib / f"a{i:03d}.png", Image.new("RGB", (32, 32), "blue"), "viewer source")
+            src = lib / "a000.png"
+            original = src.read_bytes()
+            inode = src.stat().st_ino
+            other = home / "b.png"
+            other.write_bytes(original.replace(b"viewer source", b"viewer evil!!"))
+            assert other.stat().st_size == len(original)
+            hook = home / "hook.json"
+            env = {"KOKOMI_TEST_BATCH_AFTER_PREFLIGHT_HOOK": str(hook), "KOKOMI_TEST_SKIP_VIEWER_LAUNCH": "1"}
+            with backend(binary, home, home / "state", env=env) as (_, url, runtime):
+                _scan(url, lib)
+                manifest = request(url, "/api/count", {"source": "all", "action": "viewer"})
+                hook.write_text(json.dumps({"op": "swap_file", "target_path": str(src),
+                    "replacement_path": str(other), "preserve_stat": True, "once": True,
+                    **({"chunk_index": 2} if count > 64 else {})}))
+                result = request(url, "/api/open_filtered_tiefsee", {"manifest_id": manifest["manifest_id"]})
+                assert not hook.exists(), "Viewer must run final-preflight hook"
+                assert result.get("ok"), result
+                candidates = list(Path(result["queue_dir"]).glob("*a000*"))
+                assert candidates, (count, result, [p.name for p in Path(result["queue_dir"]).iterdir()])
+                queued = candidates[0]
+                assert queued.read_bytes() == original, "Viewer queued replacement B"
+                assert queued.stat().st_ino == inode or result["copied"] > 0
+                assert src.read_bytes() == other.read_bytes()
+                _assert_zero_errors(runtime / "运行日志.log")
+    print("PASS A5: direct and bounded-chunk viewer queues preserve A across same-stat path swap")
+
+
+def test_audit_move_failed_rollback(binary):
+    for cross_volume in (False, True):
+        with tempfile.TemporaryDirectory(prefix="kokomi-audit-a1-", dir="/tmp") as tmp:
+            home = Path(tmp).resolve()
+            lib = home / "lib"
+            lib.mkdir()
+            src = lib / "a.png"
+            _save_nai_png(src, Image.new("RGB", (32, 32), "blue"), "rollback source")
+            original = src.read_bytes()
+            hook = home / "stage_hook.json"
+            env = {"KOKOMI_TEST_BATCH_AFTER_STAGE_HOOK": str(hook)}
+            if cross_volume:
+                env["KOKOMI_TEST_BATCH_FORCE_CROSS_VOLUME"] = "1"
+            with backend(binary, home, home / "state", env=env) as (_, url, runtime):
+                item = _scan(url, lib)["a.png"]
+                manifest = request(url, "/api/count", {"ids": [item["id"]], "action": "move"})
+                hook.write_text(json.dumps({"op": "occupy_original_touch_stage", "target_path": str(src),
+                    "bytes_hex": b"untouched B".hex(), "once": True}))
+                result = request(url, "/api/batch_export", {"manifest_id": manifest["manifest_id"],
+                    "mode": "move", "target_dir": str(home / "out")})
+                assert not hook.exists(), "Stage hook must execute"
+                assert not result["skipped_drifted"] and len(result["failed"]) == 1, result
+                failed = result["failed"][0]
+                assert "rollback_failed" in failed["reason"], failed
+                recovery = Path(failed["recovery_path"])
+                assert str(recovery) in failed["reason"]
+                assert recovery.read_bytes() == original
+                assert src.read_bytes() == b"untouched B"
+                _assert_zero_errors(runtime / "运行日志.log")
+    print("PASS A1: failed rollback preserves staged A and original B with recovery path")
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     only = sys.argv[2] if len(sys.argv) > 2 else ""
+    if not only or only == "a9":
+        test_audit_destination_preflight(binary)
+    if not only or only == "a5":
+        test_audit_viewer_carried_fd(binary)
+    if not only or only == "a1":
+        test_audit_move_failed_rollback(binary)
     if not only or only == "1":
         test_slice1_current_view_targeting_and_trash_guard(binary)
     if not only or only == "2":

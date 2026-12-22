@@ -633,7 +633,7 @@ def test_slice4_mobile_delete_snapshot_binding_and_run_id_rotation(binary):
     print("PASS Slice 4: mobile delete physical snapshot binding, direct/ambiguous 409, and whole-run_id capacity rotation")
 
 
-def test_slice5_pre_commit_revocation_races(binary):
+def test_slice5_pre_commit_revocation_races(binary, after_auth=False):
     with tempfile.TemporaryDirectory(prefix="kokomi-t7-s5-") as temp:
         home = Path(temp)
         data = home / "state"
@@ -648,7 +648,7 @@ def test_slice5_pre_commit_revocation_races(binary):
         release = Path(str(hook_base) + ".release")
 
         env = {
-            "KOKOMI_TEST_LAN_BEFORE_COMMIT_FILE": str(hook_base),
+            ("KOKOMI_TEST_LAN_AFTER_AUTH_FILE" if after_auth else "KOKOMI_TEST_LAN_BEFORE_COMMIT_FILE"): str(hook_base),
             "KOKOMI_TEST_LAN_BEFORE_COMMIT_MS": "8000",
         }
         with backend(binary, home, data, env=env, args=("--lan-loopback", "--lan-port=0")) as (_, url, runtime):
@@ -671,11 +671,18 @@ def test_slice5_pre_commit_revocation_races(binary):
                 th.start()
                 wait_for(lambda: entered.exists(), seconds=6)
                 revoke_action()
+                persisted = {}
+                for name in ("image_stars.json", "tiefsee_filter_config.json"):
+                    p = runtime / name
+                    persisted[p] = (p.read_bytes(), p.stat().st_mtime_ns) if p.exists() else None
                 release.write_text("go")
                 th.join(timeout=10)
                 assert not th.is_alive(), f"In-flight mutation thread hung: {mut_path}"
                 status, _, body = holder["res"]
                 data_obj = json.loads(body)
+                for p, before in persisted.items():
+                    after = (p.read_bytes(), p.stat().st_mtime_ns) if p.exists() else None
+                    assert after == before, (mut_path, p.name, "write after removal")
                 assert status == 401 and data_obj.get("revoked") is True and data_obj.get("need_pair") is True, (mut_path, status, data_obj)
 
             # Case 1: In-flight /api/star + concurrent device removal
@@ -942,6 +949,7 @@ def main():
         test_slice3_authenticated_mobile_routes_and_virtual_library_switch(binary)
         test_slice4_mobile_delete_snapshot_binding_and_run_id_rotation(binary)
         test_slice5_pre_commit_revocation_races(binary)
+        test_slice5_pre_commit_revocation_races(binary, after_auth=True)
         test_slice6_headless_pair_ask_rate_limit_and_wait(binary)
 
     if args.app is not None or args.release_app is not None:
