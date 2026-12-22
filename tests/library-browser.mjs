@@ -9,6 +9,29 @@ const scrollLib = slice ? '' : scrollLibOrSlice;
 const singleFolderArg = slice === '--multi-account' ? newImageSrc : '';
 const libBArg = slice === '--per-library-filters' ? extraArg : '';
 await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) => {
+  // Fixtures that predate the v2 defaults supply the source they used to open with.
+  if (['', '--option-a-ui', '--placeholder-ui', '--t10-item17-18'].includes(slice)) {
+    const cfg = await (await fetch(url + '/api/config')).json();
+    const source = slice === '--option-a-ui' ? 'ai' : 'all';
+    const key = 'tf_library_state:' + cfg.last_folder;
+    const state = { folder: cfg.last_folder, source };
+    await send('Page.addScriptToEvaluateOnNewDocument', { source: `
+      if (!sessionStorage.seeded) {
+        localStorage.setItem(${JSON.stringify(key)}, ${JSON.stringify(JSON.stringify(state))});
+        if (${JSON.stringify(slice === '' && !!scrollLib)}) {
+          const folder = ${JSON.stringify(scrollLib)};
+          localStorage.setItem('tf_library_state:' + folder, JSON.stringify({ folder, source: 'all' }));
+        }
+        sessionStorage.seeded = '1';
+      }
+    ` });
+  }
+  const settlePageImages = async (label) => {
+    // Masonry offsets depend on every thumbnail above the anchor, including offscreen ones.
+    await evaluate("document.querySelectorAll('#grid .card img[loading=lazy]').forEach(img => { img.loading = 'eager'; })");
+    await wait("Array.from(document.querySelectorAll('#grid .card img')).every(img => img.complete && img.naturalWidth > 0)", label);
+    await evaluate('layoutMasonry()');
+  };
   await send('Page.navigate', { url });
   if (slice === '--return-position') {
     const oriDir = newImageSrc;
@@ -24,9 +47,8 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
     const scrollToTargetOnPage = async (pageNum, name, withSelect = true) => {
       await evaluate(`gotoPage(${pageNum})`);
       await wait(`currentPage === ${pageNum} && currentItems.some(x => x.name === ${JSON.stringify(name)}) && document.querySelectorAll("#grid .card").length === currentItems.length`, `page ${pageNum} rendered`);
-      await wait(`Array.from(document.querySelectorAll('#grid .card img')).every(img => img.complete)`, 'page images loaded');
+      await settlePageImages('page images loaded');
       const pos = await evaluate(`(() => {
-        layoutMasonry();
         const wrap = document.querySelector('.gallery-wrap');
         const idx = currentItems.findIndex(x => x.name === ${JSON.stringify(name)});
         if (idx < 0) return null;
@@ -47,8 +69,7 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
     };
     const assertRestored = async (expectedPage, pos, label) => {
       await wait(`currentPage === ${expectedPage} && selectedItem && selectedItem.id === ${pos.id} && document.querySelector('#grid .card.active[data-id="${pos.id}"]')`, `${label}: page & selection restored`);
-      await wait(`Array.from(document.querySelectorAll('#grid .card img')).every(img => img.complete)`, `${label}: images settled`);
-      await evaluate('layoutMasonry()');
+      await settlePageImages(`${label}: images settled`);
       const after = await evaluate(`(() => {
         const wrap = document.querySelector('.gallery-wrap');
         const el = document.querySelector('#grid .card[data-id="${pos.id}"]');
@@ -138,8 +159,7 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
     await wait('starOnly === true && currentPage === 1');
     await click('#btnStarOnly');
     await wait(`starOnly === false && currentPage === 2 && !selectedItem && document.querySelector('#grid .card[data-id="${pos.id}"]')`, 'no-selection star-only return');
-    await wait(`Array.from(document.querySelectorAll('#grid .card img')).every(img => img.complete)`);
-    await evaluate('layoutMasonry()');
+    await settlePageImages('no-selection star-only return: images settled');
     const noSelOff = await evaluate(`document.querySelector('#grid .card[data-id="${pos.id}"]').getBoundingClientRect().top - document.querySelector('.gallery-wrap').getBoundingClientRect().top`);
     assert.ok(Math.abs(noSelOff - pos.off) <= 4, `no-selection viewport offset expected=${pos.off}, actual=${noSelOff}`);
 
@@ -427,9 +447,9 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
     return;
   }
   if (slice === '--option-a-ui') {
-    await wait('currentItems.length === 3 && !isScanning && document.querySelectorAll("#grid .card").length === 3', 'Option A default ai sourceFilter grid loaded');
+    await wait('currentItems.length === 3 && !isScanning && document.querySelectorAll("#grid .card").length === 3', 'Option A legacy ai source filter grid loaded');
     assert.equal(await evaluate('document.querySelector("#chkAiOnly").checked'), true, 'chkAiOnly checked');
-    assert.equal(await evaluate('document.querySelector("#sourceFilter").value'), 'ai', 'sourceFilter defaults to ai when ai_only=true');
+    assert.equal(await evaluate('document.querySelector("#sourceFilter").value'), 'ai', 'stored ai source survives the upgrade');
     const animOpt = await evaluate('document.querySelector("#sourceFilter option[value=anim]")?.textContent || ""');
     assert.match(animOpt, /\(1\)/, `resumeOrScan must sync anim_count immediately, got: ${animOpt}`);
 
@@ -565,7 +585,10 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
     const cleanedId = await evaluate('currentItems.find(x => x.name === "cleaned_model.png").id');
     await click(`#grid .card[data-id="${cleanedId}"]`);
     await wait('document.querySelector("#sidePh").style.display === "block" && document.querySelector("#sidePh").textContent.includes("Cleaned 占位")', 'sidebar shows matched placeholder rule');
-    await click('#sidePh a[onclick*="phMarkException(true)"]');
+    await click('#sidePh button[onclick*="phMarkException(true)"]');
+    await wait('document.querySelector("#sidePh .armed")', 'placeholder exception confirmation');
+    await new Promise(resolve => setTimeout(resolve, 450));
+    await click('#sidePh button[onclick*="phMarkException(true)"]');
     await wait('lastSourceStats.filtered === 2 && lastSourceStats.all === 2 && currentItems.length === 2', 'marking not-placeholder updates filtered list and counts');
     await evaluate(`(() => { const s = document.querySelector('#sourceFilter'); s.value = 'all'; s.dispatchEvent(new Event('change')); })()`);
     await wait(`currentItems.length === 2 && currentItems.some(x => x.id === ${cleanedId})`, 'exception image visible in all');
@@ -599,7 +622,7 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
     const [qceStaged, exportsDir] = (arg7 || '').split('|');
 
     // 17a) Side panel full refresh on watcher/QCE update without re-clicking
-    await wait('!isScanning && currentItems.length >= 25', 'LibA initial scan loaded');
+    await wait('typeof isScanning !== "undefined" && !isScanning && currentItems.length >= 25', 'LibA initial scan loaded');
     const targetName = 'a1111111111111111111111111111701.png';
     await evaluate(`(() => {
       const idx = currentItems.findIndex(x => x.name === ${JSON.stringify(targetName)});
@@ -609,8 +632,10 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
     await wait('document.querySelector("#sideTitle")?.textContent === ' + JSON.stringify(targetName), 'target selected');
     await wait('document.querySelector("#sideSource")?.textContent?.includes("没有这张图的来源记录")', 'initial no-source shown');
     const beforeSrc = await evaluate('document.querySelector("#sideImg").src');
+    const beforeDragKey = await evaluate('dragKey(selectedItem)');
     await evaluate('fetchDragInfo(selectedItem)');
-    await wait('dragInfoCache.has(selectedItem.id)', 'dragInfo cached before update');
+    await wait(`dragInfoCache.has(${JSON.stringify(beforeDragKey)})`, 'dragInfo cached before update');
+    await evaluate(`dragInfoCache.get(${JSON.stringify(beforeDragKey)}).fixtureStale = true`);
 
     // Mutate file on disk (new NovelAI PNG + mtime/size) AND copy QCE JSON + sync
     copyFileSync(replacementSrc, imgTarget);
@@ -625,15 +650,15 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
 
     await wait(`(() => {
       if (typeof bgSyncCheck === 'function') bgSyncCheck();
-      return document.querySelector("#sideQqPill")?.textContent?.includes("910088") &&
-        document.querySelector("#sideModelPill")?.textContent?.includes("NAI") &&
+      return !!document.querySelector('#sideSource .src-person[data-qq="910088"]') &&
+        document.querySelector("#sideModelPill")?.textContent === "nai-diffusion-4-5-full" &&
         document.querySelector("#sideSource")?.textContent?.includes("首发") &&
         document.querySelector("#sideDetail")?.textContent?.includes("blue_sky") &&
         document.querySelector("#sideMeta")?.textContent?.includes("发送时间");
     })()`, '17a side panel full refresh (qq, model, source, detail, time_source) without re-clicking', 15000);
     const afterSrc = await evaluate('document.querySelector("#sideImg").src');
     assert.notEqual(afterSrc, beforeSrc, '17a #sideImg.src must refresh when mtime/size changes');
-    assert.equal(await evaluate('dragInfoCache.size === 0 || !dragInfoCache.has(selectedItem.id) || selectedItem.mtime > 0'), true);
+    assert.ok(await evaluate(`!dragInfoCache.get(${JSON.stringify(beforeDragKey)})?.fixtureStale`), 'stale drag information invalidated');
 
     // 18b) pendingDrillRestore preserved across superseding bgSyncCheck query
     await evaluate(`(() => {
@@ -648,7 +673,7 @@ await withChrome(join(home, 'chrome'), async ({ send, evaluate, wait, click }) =
     await wait('currentItems.length === 20', 'page size 20 loaded');
     await evaluate('gotoPage(2)');
     await wait('currentPage === 2 && currentItems.length === 12', 'moved to Page 2');
-    await wait('Array.from(document.querySelectorAll("#grid .card img")).every(i => i.complete)', 'Page 2 thumbs loaded');
+    await settlePageImages('Page 2 thumbs loaded');
     const drillTargetName = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbb1702.png';
     const pos = await evaluate(`(() => {
       layoutMasonry();

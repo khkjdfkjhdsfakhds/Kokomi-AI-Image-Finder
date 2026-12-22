@@ -440,7 +440,11 @@ async function api(path, body) {
   const opt = body === undefined ? { cache: 'no-store' } : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
   const r = await fetch(path, opt);
   if (r.status === 401) { location.href = '/pair'; throw new Error('需要先和电脑配对'); }
-  if (!r.ok) { let m = 'HTTP ' + r.status; try { const d = await r.json(); if (d.error) m = d.error; } catch (e) {} throw new Error(m); }
+  if (!r.ok) {
+    let message = 'HTTP ' + r.status;
+    try { const data = await r.json(); if (data.error) message = data.error; } catch (e) {}
+    const error = new Error(message); error.status = r.status; throw error;
+  }
   return await r.json();
 }
 function thumbUrl(it) { return `/api/thumb?id=${it.id}&r=${S.runId}&m=${it.mtime || 0}&s=${it.size || 0}` + (it.tomato ? '&tm=1' : ''); }
@@ -1734,10 +1738,21 @@ let delArm = null;
 function delClick(btn, ids, purge) {
   if (!ids.length) return;
   if (!isPc() && !purge) { deleteItems(ids, false); return; }   // 手机相册：系统会弹确认框
-  if (delArm && delArm.btn === btn && Date.now() - delArm.t > 400) { clearTimeout(delArm.timer); delArm = null; btn.classList.remove('arm'); deleteItems(ids, !!purge); return; }
+  if (delArm && delArm.btn === btn) {
+    if (Date.now() - delArm.t <= 400) return;
+    const confirmation = delArm;
+    disarmDel();
+    if (confirmation.runId !== S.runId || confirmation.purge !== !!purge ||
+        confirmation.ids.join(',') !== ids.join(',')) {
+      toast('列表已更新，请重新确认。', 'err');
+      return;
+    }
+    deleteItems(confirmation.ids, confirmation.purge);
+    return;
+  }
   if (delArm) disarmDel();
   const label = btn.querySelector('span:not(.n)') || btn;
-  delArm = { btn, t: Date.now(), old: label.textContent, label, timer: setTimeout(disarmDel, 4000) };
+  delArm = { btn, ids: ids.slice(), purge: !!purge, runId: S.runId, t: Date.now(), old: label.textContent, label, timer: setTimeout(disarmDel, 4000) };
   btn.classList.add('arm');
   label.textContent = purge ? '再点彻底删除' : ids.length > 1 ? `再点删 ${ids.length} 张` : '再点一次删除';
   toast(purge ? '彻底删除后找不回来，再点一次确认' : '删除后进检索器的回收站，一天后才真的删掉。再点一次确认', '');
@@ -1754,11 +1769,20 @@ async function deleteItems(ids, purge) {
   if (!isPc()) { native.galleryDelete(ids.join(',')); return; }   // 结果由 App 调 kk.deleted 告诉网页
   let r;
   try { r = await api(purge ? '/api/trash/purge' : '/api/delete_images', { ids, run_id: S.runId }); }
-  catch (e) { toast(e.message, 'err'); return; }
+  catch (e) {
+    toast(e.message, 'err');
+    if (e.status === 409) await checkStatus(true);
+    return;
+  }
   if (!r || r.error) { toast((r && r.error) || '删除失败', 'err'); return; }
-  const gone = purge ? ids : (r.deleted_ids || ids);
-  removeItems(gone);
-  toast(purge ? `已彻底删除 ${r.ok_count != null ? r.ok_count : gone.length} 张` : `已放进回收站 ${gone.length} 张（一天后才真的删掉）`, 'ok');
+  if (purge && (r.kept || r.mismatch || r.offline)) {
+    toast(`已彻底删除 ${r.ok_count || 0} 张。部分文件离线或已变化，请查看回收站。`, 'err');
+    resetAndLoad({ fresh: true });
+  } else {
+    const gone = purge ? ids : (r.deleted_ids || ids);
+    removeItems(gone);
+    toast(purge ? `已彻底删除 ${r.ok_count != null ? r.ok_count : gone.length} 张` : `已放进回收站 ${gone.length} 张（一天后才真的删掉）`, 'ok');
+  }
   checkStatus(true);
 }
 async function restoreItems(ids) {

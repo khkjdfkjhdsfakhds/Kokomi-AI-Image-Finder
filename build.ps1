@@ -7,10 +7,11 @@
   每次编译同时生成单文件安装升级程序「发布\扣扣米原图检索器_安装升级_v版本.exe」（installer\*.cs，内嵌本次的 exe，不含任何数据），旧版本的安装包删掉。
   文件名带版本号（2026-12-03 用户要求）：程序与安装包都叫「…_v1.8.exe」这样；v1.7 及以前的程序叫「扣扣米原图检索器.exe」，部署时一并删掉。
   对外版本号 = version.txt（显示为 v1.0 等）；内部编号 = 编译时间（文件版本，安装升级程序据此判断升级 / 同版本 / 降级）。都写在 obj\BuildInfo.cs。
-  参数：-NoLaunch 编译后不启动；-NoPause 结束时不等待（供自动化调用）；-Shortcuts 没有快捷方式时新建（已有的、指向本文件夹的快捷方式每次都会自动改到新版本）
+  参数：-BuildOnly 只编译程序和安装包；-NoLaunch 部署后不启动；-NoPause 结束时不等待；-Shortcuts 没有快捷方式时新建
   注意：本文件须保存为 UTF-8 with BOM，否则 Windows PowerShell 5.1 会读错中文。
 #>
 param(
+    [switch]$BuildOnly,
     [switch]$NoLaunch,
     [switch]$NoPause,
     [switch]$Shortcuts
@@ -274,9 +275,11 @@ if (-not $csc) { Fail '未找到系统自带的 .NET Framework 4.x 编译器 csc
 
 $sources = @(Get-ChildItem -Path (Join-Path $Root 'src') -Filter '*.cs' | Sort-Object Name | ForEach-Object { $_.FullName })
 $indexHtml = Join-Path $Root 'web\index.html'
+$mobileHtml = Join-Path $Root 'web\mobile.html'
 $appIcon = Join-Path $Root 'assets\app.ico'
 if ($sources.Count -eq 0) { Fail '未找到 src\*.cs 源码文件。' }
 if (-not (Test-Path $indexHtml)) { Fail '未找到 web\index.html。' }
+if (-not (Test-Path $mobileHtml)) { Fail '未找到 web\mobile.html（手机网页）。' }
 if (-not (Test-Path $appIcon)) { Fail '未找到 assets\app.ico（可运行 tools\make_icon_from_image.ps1 用 assets\app_source.jpg 重新生成）。' }
 
 New-Item -ItemType Directory -Force -Path $ObjDir | Out-Null
@@ -285,32 +288,35 @@ if (Test-Path $TmpExe) { Remove-Item -LiteralPath $TmpExe -Force }
 # 网页脚本语法检查（装了 Node.js 才做）：页面脚本只要有一处语法错误，整页按钮和筛选都会失灵，宁可停止部署也不发出去
 $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
 if ($nodeCmd) {
-    $htmlText = [IO.File]::ReadAllText($indexHtml, [Text.Encoding]::UTF8)
-    $si = 0; $skipped = 0
-    $jsTypes = @('', 'text/javascript', 'application/javascript', 'text/ecmascript', 'application/ecmascript', 'application/x-javascript', 'module')
-    # 所有 <script ...>…</script>（含带属性的）；跳过外链脚本（src=）和非 JS 的 type（如 application/json、text/template）
-    foreach ($sm in [regex]::Matches($htmlText, '<script\b([^>]*)>([\s\S]*?)</script\s*>', [Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
-        $attrs = $sm.Groups[1].Value
-        if ($attrs -match '(^|\s)src\s*=') { $skipped++; continue }
-        $sType = ''
-        if ($attrs -match '(^|\s)type\s*=\s*["'']?\s*([^"''\s>]*)') { $sType = $Matches[2].ToLowerInvariant() }
-        if ($jsTypes -notcontains $sType) { $skipped++; continue }
-        $ext = if ($sType -eq 'module') { '.mjs' } else { '.js' }   # .mjs 让 node 按 ES 模块语法检查
-        $tmpJs = Join-Path $ObjDir ("index_script_$si$ext"); $si++
-        [IO.File]::WriteAllText($tmpJs, $sm.Groups[2].Value, (New-Object Text.UTF8Encoding $false))
-        $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-        $nodeOut = & $nodeCmd.Source --check $tmpJs 2>&1
-        $nodeCode = $LASTEXITCODE
-        $ErrorActionPreference = $prevEap
-        if ($nodeCode -ne 0) {
-            $nodeOut | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
-            Fail 'web\index.html 里的网页脚本有语法错误（见上方），已停止部署。正在运行的旧版程序未受影响。'
+    foreach ($htmlFile in @($indexHtml, $mobileHtml)) {
+        $htmlName = 'web\' + (Split-Path $htmlFile -Leaf)
+        $htmlText = [IO.File]::ReadAllText($htmlFile, [Text.Encoding]::UTF8)
+        $si = 0; $skipped = 0
+        $jsTypes = @('', 'text/javascript', 'application/javascript', 'text/ecmascript', 'application/ecmascript', 'application/x-javascript', 'module')
+        # 所有 <script ...>…</script>（含带属性的）；跳过外链脚本（src=）和非 JS 的 type（如 application/json、text/template）
+        foreach ($sm in [regex]::Matches($htmlText, '<script\b([^>]*)>([\s\S]*?)</script\s*>', [Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+            $attrs = $sm.Groups[1].Value
+            if ($attrs -match '(^|\s)src\s*=') { $skipped++; continue }
+            $sType = ''
+            if ($attrs -match '(^|\s)type\s*=\s*["'']?\s*([^"''\s>]*)') { $sType = $Matches[2].ToLowerInvariant() }
+            if ($jsTypes -notcontains $sType) { $skipped++; continue }
+            $ext = if ($sType -eq 'module') { '.mjs' } else { '.js' }   # .mjs 让 node 按 ES 模块语法检查
+            $tmpJs = Join-Path $ObjDir ("$([IO.Path]::GetFileNameWithoutExtension($htmlFile))_script_$si$ext"); $si++
+            [IO.File]::WriteAllText($tmpJs, $sm.Groups[2].Value, (New-Object Text.UTF8Encoding $false))
+            $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            $nodeOut = & $nodeCmd.Source --check $tmpJs 2>&1
+            $nodeCode = $LASTEXITCODE
+            $ErrorActionPreference = $prevEap
+            if ($nodeCode -ne 0) {
+                $nodeOut | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+                Fail "$htmlName 里的网页脚本有语法错误（见上方），已停止部署。正在运行的旧版程序未受影响。"
+            }
         }
+        # 一段都没找到 = 页面结构被改坏了（或匹配规则失效），不能当成「检查通过」
+        if ($si -eq 0) { Fail "$htmlName 里没有找到任何内联网页脚本（<script>…</script>），页面多半被改坏了，已停止部署。正在运行的旧版程序未受影响。" }
+        $skipNote = if ($skipped -gt 0) { "，跳过外链 / 非 JS 脚本 $skipped 段" } else { '' }
+        Write-Host "  $htmlName 网页脚本语法检查通过（node --check，$si 段$skipNote）"
     }
-    # 一段都没找到 = 页面结构被改坏了（或匹配规则失效），不能当成「检查通过」
-    if ($si -eq 0) { Fail 'web\index.html 里没有找到任何内联网页脚本（<script>…</script>），页面多半被改坏了，已停止部署。正在运行的旧版程序未受影响。' }
-    $skipNote = if ($skipped -gt 0) { "，跳过外链 / 非 JS 脚本 $skipped 段" } else { '' }
-    Write-Host "  网页脚本语法检查通过（node --check，$si 段$skipNote）"
 } else {
     Write-Host '  未安装 Node.js，跳过网页脚本语法检查'
 }
@@ -338,14 +344,16 @@ AsmInfo '扣扣米原图检索器 安装 / 升级' | Set-Content -LiteralPath $s
 
 # 缩略图用 WIC 解码（System.Windows.Media.Imaging）：引用与 csc.exe 同一框架目录下 WPF 子文件夹里的程序集，
 # 外加 System.Xaml（BitmapImage 实现的 IUriContext 定义在里面）。只有主程序需要，安装包不需要。
+# UIAutomationClient / UIAutomationTypes：「导入到 Takoma」用 Windows 界面自动化找浏览器标签（TakomaImport.cs），同在 WPF 子文件夹。
 $wpfDir = Join-Path (Split-Path $csc) 'WPF'
-$wpfRefs = @((Join-Path $wpfDir 'PresentationCore.dll'), (Join-Path $wpfDir 'WindowsBase.dll'))
+$wpfRefs = @((Join-Path $wpfDir 'PresentationCore.dll'), (Join-Path $wpfDir 'WindowsBase.dll'), (Join-Path $wpfDir 'UIAutomationClient.dll'), (Join-Path $wpfDir 'UIAutomationTypes.dll'))
 foreach ($wr in $wpfRefs) { if (-not (Test-Path -LiteralPath $wr)) { Fail "未找到 $wr （系统自带 .NET Framework 4.x 的 WPF 组件），无法编译。" } }
 $cscArgs = @(
     '/nologo', '/codepage:65001', '/optimize+', '/target:winexe', "/out:$TmpExe",
     '/r:System.dll', '/r:System.Core.dll', '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', '/r:System.Web.Extensions.dll',
-    '/r:System.Xaml.dll', "/r:$($wpfRefs[0])", "/r:$($wpfRefs[1])",
+    '/r:System.Xaml.dll', "/r:$($wpfRefs[0])", "/r:$($wpfRefs[1])", "/r:$($wpfRefs[2])", "/r:$($wpfRefs[3])",
     "/resource:$indexHtml,TiefseeFilterApp.web.index.html",
+    "/resource:$mobileHtml,TiefseeFilterApp.web.mobile.html",
     "/resource:$(Join-Path $Root 'assets/tokenizer/clip_merges.txt.gz'),TiefseeFilterApp.tok.clip_merges.gz",
     "/resource:$(Join-Path $Root 'assets/tokenizer/t5_vocab.txt.gz'),TiefseeFilterApp.tok.t5_vocab.gz",
     "/win32icon:$appIcon", "/resource:$appIcon,TiefseeFilterApp.app.ico"
@@ -393,6 +401,11 @@ if ($setupSources.Count -eq 0) {
             Show-PackageBanner "无法写入 发布\$SetupName（是不是正开着它？）：$copyErr"
         }
     }
+}
+
+if ($BuildOnly) {
+    if ($script:PackageFailed) { Finish 1 }
+    Finish 0
 }
 
 # ---------- 2. 关闭本文件夹的旧实例：先 HTTP 优雅退出，再只结束 exe 位于本文件夹的残留进程 ----------

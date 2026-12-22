@@ -32,7 +32,7 @@ def test(binary):
         print("SKIP library-state browser check (no local Chromium executable)")
         return
     with tempfile.TemporaryDirectory(prefix="kokomi-library-browser-") as temp:
-        home = Path(temp)
+        home = Path(temp).resolve()
         a, b, _ = make_libraries(home)
         scroll_lib = home / "滚动库"
         scroll_lib.mkdir()
@@ -155,7 +155,7 @@ def test_return_position(binary):
         ori_dir = pic / cur_month / "Ori"
         ori_dir.mkdir(parents=True)
 
-        # Create 50 images with varied aspect ratios for masonry + distinct models + QCE sender/group metadata
+        # Create 60 images with varied aspect ratios for masonry + distinct models + QCE sender/group metadata
         qce_dir = home / "qce_exports"
         qce_dir.mkdir()
         msgs_g1 = []
@@ -228,6 +228,9 @@ def test_return_position(binary):
             assert request(url, "/api/sync_health")["images"] == 60
             scan(url, other_lib)
             scan(url, pic)
+            # The fresh v2 default must show the whole drill fixture before Chrome starts.
+            visible = request(url, "/api/query", {"source": "meta", "page_size": 60})
+            assert visible["total"] == len(visible["items"]) == 60, visible["total"]
             # Wait for similarity hashes so startSimilar returns results
             wait_for(lambda: (st := request(url, "/api/scan_status")) and st.get("sim_total", 0) >= 60 and st.get("sim_done", 0) >= 60, seconds=25)
             target_md5 = hashlib.md5(b"retpos-21").hexdigest()
